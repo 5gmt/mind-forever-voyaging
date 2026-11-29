@@ -109,7 +109,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        group: [church, power, remaining, cinema-desktop, cinema-narrow, home-desktop, home-narrow]
+        group: [church, power, remaining, cinema-desktop, cinema-narrow, home-desktop, home-narrow, transit-desktop, transit-narrow]
 
     steps:
       - name: Checkout

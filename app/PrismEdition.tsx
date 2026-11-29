@@ -2,15 +2,17 @@
 
 /* eslint-disable @next/next/no-img-element -- package thumbnails are scans, not responsive artwork */
 
-import { FormEvent, KeyboardEvent, useEffect, useMemo, useRef, useState } from "react";
+import { FormEvent, KeyboardEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { INTERFACE_PORTS, ROCKVIL_LANDMARKS, InterfaceWorkbench, PackageOverlay, RockvilNavigator, SceneActions, hasUsefulSceneAction, type InteractionLevel, type MapRoutePreview, type PackageItem, type RockvilLandmark } from "./StoryTools";
+import { INTERFACE_PORTS, InterfaceWorkbench, PackageOverlay, RockvilNavigator, SceneActions, TransitCompleteNotice, TransitControls, TransitGuidance, hasUsefulSceneAction, rockvilLandmarkLabel, rockvilLandmarks, transitPlaceName, type InteractionLevel, type MapRoutePreview, type PackageItem, type RockvilLandmark, type TransitCommand } from "./StoryTools";
 import { WORLD_OBJECTS, WORLD_ROOMS, type WorldObject, type WorldRoom } from "./world-data";
-import { companionHeaderLanguage, localizeOutletLabel, localizeSimulationMapLabel, localizeSimulationPlace, navigationRouteLabel, navigationSteps, navigationUiText, plotAssignmentLabel, recordedProgress, simulationAssignment, uiText, type Locale, type UiKey } from "./localization";
+import { companionHeaderLanguage, localizeOutletLabel, localizeSimulationPlace, navigationRouteLabel, navigationSteps, navigationUiText, plotAssignmentLabel, recordedProgress, simulationAssignment, uiText, type Locale, type UiKey } from "./localization";
 import { projectPresentationHistory, reconcilePresentationHistory, type PresentationHistory } from "./presentation-history";
 import { churchEchoId, createChurchElderState, observeChurchElder } from "./church-elder";
 import { createCinemaRecordingState, observeCinemaRecording } from "./cinema-recording";
 import { createHomeRecordingState, hasStableHomeInput, observeHomeRecording } from "./home-recording";
+import { createTransitObservationState, observeTransit } from "./transit-observation";
+import { createTransitRecordingState, observeTransitRecording } from "./transit-recording";
 
 const BRIDGE_CHANNEL = "amfv:bridge";
 const MODES = ["Communications Mode", "Library Mode", "Interface Mode", "Simulation Mode", "Sleep Mode"] as const;
@@ -141,8 +143,11 @@ const actorHasDeparted = (object: WorldObject, transcript: string) => {
   return /\b(?:leaves?|left|departs?|exits?|disappears?|vanishes?|(?:walks?|hurr(?:y|ies|ied)|runs?|rushes?|trots?|stomps?|heads?|goes?|drives?)\s+(?:away|out|off))\b/i.test(departurePassage);
 };
 
+const isTubeLocation = (name: string | null | undefined) => /^(?:Tube Station|Tubecar)$/i.test(name ?? "");
+const TRANSIT_GUIDANCE_ROOMS = new Set(["ELM-AND-UNIVERSITY", "TUBE-AT-UNIVERSITY", "BROWN-TUBECAR", "TUBE-JUNCTION", "SKYBUS-TERMINAL"]);
+
 type WalkingStep = { command: string; targetId: string; target: string };
-const walkingRoute = (fromId: string | null | undefined, toId: string, year: number | null): WalkingStep[] | null => {
+const walkingRoute = (fromId: string | null | undefined, toId: string, year: number | null, groundOnly = false): WalkingStep[] | null => {
   if (!fromId) return null;
   if (fromId === toId) return [];
   const queue: Array<{ id: string; steps: WalkingStep[] }> = [{ id: fromId, steps: [] }];
@@ -152,7 +157,7 @@ const walkingRoute = (fromId: string | null | undefined, toId: string, year: num
     const source = ROOMS_BY_ID.get(current.id);
     if (!source) continue;
     for (const exit of Object.values(source.exits)) {
-      if (seen.has(exit.targetId)) continue;
+      if (seen.has(exit.targetId) || (groundOnly && isTubeLocation(ROOMS_BY_ID.get(exit.targetId)?.name))) continue;
       const steps = [...current.steps, { ...exit, target: roomNameForYear(exit.targetId, year) || exit.target }];
       if (exit.targetId === toId) return steps;
       seen.add(exit.targetId);
@@ -343,13 +348,13 @@ const recordedPassages = (transcript: string) => {
   return passages.join("\n");
 };
 
-// The first seven auxiliary estimates retain their transcript rules.
+// Six auxiliary estimates retain their transcript rules. Transit, cinema and Home use session observations.
+const TRANSIT_ASSIGNMENT_INDEX = 4;
 const FIELD_RECORDING_RULES = [
   { tableIndex: 0, pattern: /you order a bowl of hot and sour soup|decide to splurge and buy a beef burger|the waiter places/i },
   { tableIndex: 2, pattern: /cheerily comments on how well things in the city are running|grumpily complains that most of his department has been laid off/i },
   { tableIndex: 4, pattern: /^Power Station\s*$/im },
   { tableIndex: 6, pattern: /headline story in the news section|newspaper is extremely thin/i },
-  { tableIndex: 8, pattern: /tubecar glides into a station/i },
   { tableIndex: 10, pattern: /^Courthouse\s*$/im },
   { tableIndex: 12, pattern: /comments on how happy he is about the recent increase in church attendance|complains about the growth of the church of god's word/i },
 ] as const;
@@ -376,6 +381,9 @@ export default function PrismEdition() {
   const churchElderRef = useRef(createChurchElderState());
   const cinemaRecordingRef = useRef(createCinemaRecordingState());
   const homeRecordingRef = useRef(createHomeRecordingState());
+  const transitObservationRef = useRef(createTransitObservationState());
+  const transitRecordingRef = useRef(createTransitRecordingState());
+  const submittedTransitPromptRef = useRef<string | undefined>(undefined);
   const cityHallOfficialRef = useRef<CityHallOfficialPresence>("unknown");
   // The canonical interpreter stays live across QA visits. Its mode history
   // must survive wrapper resets and must never be updated by the QA story.
@@ -439,9 +447,24 @@ export default function PrismEdition() {
   const [churchElder, setChurchElder] = useState(createChurchElderState);
   const [cinemaRecorded, setCinemaRecorded] = useState(false);
   const [homeRecorded, setHomeRecorded] = useState(false);
+  const [transitObservation, setTransitObservation] = useState(createTransitObservationState);
+  const [transitRecorded, setTransitRecorded] = useState(false);
   const [homeControlsRoom, setHomeControlsRoom] = useState<string>();
   const [cinemaLineInput, setCinemaLineInput] = useState(false);
   const [cityHallOfficial, setCityHallOfficial] = useState<CityHallOfficialPresence>("unknown");
+
+  const resetTransit = useCallback(() => {
+    transitObservationRef.current = createTransitObservationState();
+    transitRecordingRef.current = createTransitRecordingState();
+    submittedTransitPromptRef.current = undefined;
+    setTransitObservation(transitObservationRef.current);
+    setTransitRecorded(false);
+  }, []);
+  const markTransitPromptSubmitted = useCallback(() => {
+    if (TRANSIT_GUIDANCE_ROOMS.has(roomRef.current?.id ?? "")) {
+      submittedTransitPromptRef.current = transitObservationRef.current.turn?.inputId;
+    }
+  }, []);
 
   const phase = phaseFor(discovery);
   const displayYear = year && ALL_YEARS.includes(year as (typeof ALL_YEARS)[number]) ? year : null;
@@ -453,7 +476,12 @@ export default function PrismEdition() {
     return normalized.lastIndexOf("select simulation year") > normalized.lastIndexOf("this simulation is based");
   }, [recentText]);
   const yearSelectorActive = selectYearPrompt && availableYears.length > 0;
-  const roomExits = useMemo(() => Object.entries(room?.exits || {}), [room]);
+  const initialFieldworkActive = discovery.simulationEntered && !discovery.partTwo;
+  const initial2041Presentation = mode === "Simulation Mode" && initialFieldworkActive && displayYear === 2041 && initialSimulationState === "active" && !qaEnabled;
+  const transitInterior = initial2041Presentation && isTubeLocation(statusLocation);
+  const confirmedTransitLocation = Boolean(initial2041Presentation && room && statusLocation?.toLowerCase() === room.name.toLowerCase());
+  const landmarks = rockvilLandmarks(confirmedTransitLocation);
+  const roomExits = useMemo(() => transitInterior ? [] : Object.entries(room?.exits || {}), [room, transitInterior]);
   const recentRooms = useMemo(() => Object.entries(visitedRooms).sort((a, b) => b[1] - a[1]).slice(0, 12), [visitedRooms]);
   const latestSceneText = useMemo(() => {
     const commands = [...recentText.matchAll(/>[ \t]*[^\r\n]+(?:\r?\n|$)/g)];
@@ -506,10 +534,11 @@ export default function PrismEdition() {
     return sorted.filter((object, index) => !sorted.slice(0, index).some((earlier) => new RegExp(`(^|\\W)${object.name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?=$|\\W)`, "i").test(earlier.name))).slice(0, 14);
   }, [activeOutletCode, latestSceneText, mode, recentText, room?.id, sceneText]);
   const describedDirections = useMemo(() => {
+    if (transitInterior) return [];
     const lower = sceneText.toLowerCase();
     return ["northeast", "northwest", "southeast", "southwest", "north", "south", "east", "west"]
       .filter((direction) => new RegExp(`\\b${direction}\\b`, "i").test(lower));
-  }, [sceneText]);
+  }, [sceneText, transitInterior]);
   const interfacePortIds = useMemo(() => {
     const marker = transcript.lastIndexOf("List of Active Ports:");
     if (marker < 0) return [];
@@ -518,13 +547,14 @@ export default function PrismEdition() {
   }, [transcript]);
   const activeOutlet = outlets.find((outlet) => outlet.code === activeOutletCode) || null;
   const mapRoutePreview = useMemo<MapRoutePreview | null>(() => {
-    const destination = ROCKVIL_LANDMARKS.find((landmark) => landmark.id === mapDestinationId);
+    const destination = landmarks.find((landmark) => landmark.id === mapDestinationId);
     if (!destination) return null;
-    const route = walkingRoute(room?.id, destination.targetId, displayYear);
+    const route = transitInterior ? null : walkingRoute(room?.id, destination.targetId, displayYear,
+      destination.id === "transit" && destination.targetId === "ELM-AND-UNIVERSITY");
     if (!route) return { destination, nextCommand: null, nextPlace: null, steps: 0, arrived: false };
     const next = route[0];
     return { destination, nextCommand: next?.command ?? null, nextPlace: next?.target ?? null, steps: route.length, arrived: route.length === 0 };
-  }, [displayYear, mapDestinationId, room?.id]);
+  }, [displayYear, landmarks, mapDestinationId, room?.id, transitInterior]);
   const travelOptions = useMemo(() => {
     const options = roomExits.length > 0
       ? roomExits.map(([direction, exit]) => ({ direction, command: exit.command, target: roomNameForYear(exit.targetId, displayYear) || exit.target }))
@@ -536,11 +566,11 @@ export default function PrismEdition() {
   }, [describedDirections, displayYear, mapRoutePreview?.nextCommand, roomExits]);
   const fieldProgress = useMemo(() => {
     const passages = recordedPassages(transcript);
-    return [...FIELD_RECORDING_RULES.map(({ pattern }) => pattern.test(passages)), cinemaRecorded, homeRecorded];
-  }, [transcript, cinemaRecorded, homeRecorded]);
+    const recorded = FIELD_RECORDING_RULES.map(({ pattern }) => pattern.test(passages));
+    recorded.splice(TRANSIT_ASSIGNMENT_INDEX, 0, transitRecorded);
+    return [...recorded, cinemaRecorded, homeRecorded];
+  }, [transcript, cinemaRecorded, homeRecorded, transitRecorded]);
   const fieldworkRecordedCount = fieldProgress.filter(Boolean).length;
-  const initialFieldworkActive = discovery.simulationEntered && !discovery.partTwo;
-  const initial2041Presentation = mode === "Simulation Mode" && initialFieldworkActive && displayYear === 2041 && initialSimulationState === "active" && !qaEnabled;
   const sceneActionObjects = useMemo(() => {
     const available = contextualObjects.filter((object) => object.id !== "GOVERNMENT-OFFICIAL"
       || (initial2041Presentation && room?.id === "CITY-HALL" && inputKind === "line" && cityHallOfficial === "present"));
@@ -557,9 +587,11 @@ export default function PrismEdition() {
   }, [churchElder.present, cityHallOfficial, contextualObjects, initial2041Presentation, inputKind, room?.id]);
   const navigationLocale = initial2041Presentation ? locale : "en";
   const navigationText = (key: Parameters<typeof navigationUiText>[1]) => navigationUiText(navigationLocale, key);
-  const navigationPlace = (name: string) => localizeSimulationPlace(navigationLocale, name, initial2041Presentation);
+  const navigationPlace = (name: string) => (initial2041Presentation && name === "Skybus Terminal"
+    ? transitPlaceName(navigationLocale, "SKYBUS-TERMINAL")
+    : undefined) ?? localizeSimulationPlace(navigationLocale, name, initial2041Presentation);
   const navigationPlaceLanguage = (name: string) => navigationPlace(name) !== name ? navigationLocale : "en";
-  const navigationDestination = mapRoutePreview ? localizeSimulationMapLabel(navigationLocale, mapRoutePreview.destination.id, mapRoutePreview.destination.label, initial2041Presentation) : "";
+  const navigationDestination = mapRoutePreview ? rockvilLandmarkLabel(navigationLocale, mapRoutePreview.destination, initial2041Presentation) : "";
   const initialInvitationPresentation = !discovery.simulationEntered && !discovery.partTwo;
   const initialSecurityPresentation = !discovery.simulationEntered && !discovery.partTwo;
   const guide = mode === "Communications Mode"
@@ -569,11 +601,22 @@ export default function PrismEdition() {
       : mode
         ? { ...MODE_COPY[mode], localized: false }
         : { label: uiText(locale, "openingGuideHeading"), copy: uiText(locale, "openingGuideCopy"), localized: true };
-  const currentFieldworkLandmark = ROCKVIL_LANDMARKS.find((landmark) => landmark.assignment !== undefined
+  const currentFieldworkLandmark = landmarks.find((landmark) => landmark.assignment !== undefined
     && (initial2041Presentation && landmark.id === "home" ? homeControlsRoom === "LIVING-ROOM" : landmark.targetId === room?.id));
   const currentFieldworkIndex = currentFieldworkLandmark?.assignment;
   const currentFieldworkAssignment = currentFieldworkIndex === undefined ? null : FIELD_ASSIGNMENTS[currentFieldworkIndex];
   const currentFieldworkComplete = currentFieldworkIndex === undefined ? false : fieldProgress[currentFieldworkIndex];
+  const showRecordingReminder = interactionLevel === "actions" && initialFieldworkActive && currentFieldworkAssignment && !currentFieldworkComplete
+    && !(initial2041Presentation && currentFieldworkIndex === TRANSIT_ASSIGNMENT_INDEX);
+  const showTransitGuidance = confirmedTransitLocation && !transitRecorded && TRANSIT_GUIDANCE_ROOMS.has(room?.id ?? "");
+  const transitCommands: TransitCommand[] = [];
+  if (confirmedTransitLocation && acceptsInput && inputKind === "line" && transitObservation.turn && transitObservation.kind !== "unknown") {
+    if (room?.id === "ELM-AND-UNIVERSITY") transitCommands.push("DOWN");
+    if (transitObservation.canWait) transitCommands.push("WAIT FOR 1 MINUTE");
+    if (transitObservation.canBoard) transitCommands.push("IN");
+    if (transitObservation.canAlight) transitCommands.push("OUT");
+    if (transitObservation.roomId === "TUBE-JUNCTION") transitCommands.push("UP");
+  }
   const yesNoPrompt = useMemo(() => {
     const current = `${latestSceneText}\n${recentText.slice(-1200)}`.replace(/\s+/g, " ").replace(/[>\s]+$/g, "");
     return /(?:do you want|would you like|are you sure|do you wish|shall i|is that (?:okay|correct))[^?]*\?\s*(?:\(y\/n\))?$/i.test(current);
@@ -585,9 +628,11 @@ export default function PrismEdition() {
       : /you can['’]t (?:see|hear) any|not here/i.test(latestSceneText)
         ? "absentObjectHelp"
         : "commandHistoryHelp";
+  const draftedDestination = aliasNotice?.key === "routeDrafted"
+    ? landmarks.find((landmark) => landmark.id === aliasNotice.destinationId) : undefined;
   const commandHelp = aliasNotice
-    ? uiText(locale, aliasNotice.key).replace(aliasNotice.key === "understoodAs" ? "{command}" : "{destination}", aliasNotice.key === "routeDrafted" && aliasNotice.destinationId
-      ? localizeSimulationMapLabel(navigationLocale, aliasNotice.destinationId, aliasNotice.value ?? "", initial2041Presentation) : aliasNotice.value ?? "")
+    ? uiText(locale, aliasNotice.key).replace(aliasNotice.key === "understoodAs" ? "{command}" : "{destination}",
+      draftedDestination ? rockvilLandmarkLabel(navigationLocale, draftedDestination, initial2041Presentation) : aliasNotice.value ?? "")
     : uiText(locale, parserCoachKey);
   const libraryDiscovered = knownModes.includes("Library Mode") || /\blibrary mode\b/i.test(transcript);
   const interfaceDiscovered = knownModes.includes("Interface Mode") || /\binterface mode\b/i.test(transcript);
@@ -639,10 +684,11 @@ export default function PrismEdition() {
         setLocalizedHost(currentLocalizedHost(activeFrame));
         return;
       }
-      if (event.data.type === "busy") { setAcceptsInput(false); return; }
+      if (event.data.type === "busy") { markTransitPromptSubmitted(); setAcceptsInput(false); return; }
       if (event.data.type === "command" && typeof event.data.command === "string") {
         const entered = event.data.command.trim();
         if (!entered) return;
+        markTransitPromptSubmitted();
         // Commands entered directly in the visible canonical iframe bypass
         // postCommand(). RESTORE is still a canonical timeline boundary, so
         // invalidate the disposable display cache on this bridge path too.
@@ -659,6 +705,7 @@ export default function PrismEdition() {
           homeRecordingRef.current = createHomeRecordingState();
           setHomeRecorded(false);
           setHomeControlsRoom(undefined);
+          resetTransit();
         }
         if (/^(?:record|ron)$/i.test(entered)) setRecording(true);
         if (/^(?:record off|roff)$/i.test(entered)) setRecording(false);
@@ -679,6 +726,12 @@ export default function PrismEdition() {
       // Rebind the portal target from the same observed lifecycle report.
       setLocalizedHost(currentLocalizedHost(activeFrame));
 
+      const nextPresentation: PresentationHistory[number]["presentation"] | null = [2, 3].includes(event.data.presentation?.version)
+        && Array.isArray(event.data.presentation.lines) ? event.data.presentation : null;
+      const nextPromptId = nextPresentation?.lines[nextPresentation.activeInput?.line ?? -1]?.id;
+      if (submittedTransitPromptRef.current && nextPromptId === submittedTransitPromptRef.current
+        && event.data.acceptsInput === true) return;
+      if (nextPromptId && event.data.acceptsInput === true) submittedTransitPromptRef.current = undefined;
       const nextTranscript = typeof event.data.text === "string" ? event.data.text : "";
       const nextRecent = typeof event.data.recentText === "string" ? event.data.recentText : nextTranscript.slice(-5000);
       const status = typeof event.data.statusText === "string" ? event.data.statusText : "";
@@ -696,7 +749,7 @@ export default function PrismEdition() {
       const priorRoom = roomRef.current;
       const first2041LivingRoom = !qaEnabled && nextYear === 2041 && initialSimulationRef.current === "active"
         && nextStatusLocation?.toLowerCase() === "living room";
-      const nextRoom = nextMode === "Simulation Mode"
+      let nextRoom = nextMode === "Simulation Mode"
         ? first2041LivingRoom ? ROOMS_BY_ID.get("LIVING-ROOM")! : detectRoom(status, priorRoom, lastCommandRef.current, nextRecent)
         : null;
       const displayedStatusLocation = nextStatusLocation && nextStatusLocation.toLowerCase() !== "(undefined)"
@@ -705,7 +758,6 @@ export default function PrismEdition() {
 
       modeRef.current = nextMode;
       yearRef.current = nextYear;
-      roomRef.current = nextRoom;
       if (freshCanonicalOpening) {
         lastPackageCueRef.current = -1;
         visitedYearsRef.current = [];
@@ -730,6 +782,7 @@ export default function PrismEdition() {
         homeRecordingRef.current = createHomeRecordingState();
         setHomeRecorded(false);
         setHomeControlsRoom(undefined);
+        resetTransit();
         setSceneText("");
         try {
           for (const key of ["amfv:designation", "amfv:modes", "amfv:years", "amfv:rooms", "amfv:discoveries", "amfv:notes", "amfv:history"]) localStorage.removeItem(key);
@@ -776,6 +829,38 @@ export default function PrismEdition() {
       }
       const initial2041Scope = !qaEnabled && nextMode === "Simulation Mode" && nextYear === 2041
         && initialSimulationRef.current === "active";
+      const transitLine = event.data.inputKind === "line";
+      const transitHasStatus = Boolean(nextStatusLocation) && /Mode:\s*Simulation Mode\b/i.test(status);
+      const transitAcceptsInput = event.data.acceptsInput === true;
+      const nextTransit = observeTransit(transitObservationRef.current, {
+        eligible: initial2041Scope && transitLine,
+        priorRoomId: priorRoom?.id,
+        statusLocation: nextStatusLocation,
+        hasStatus: transitHasStatus,
+        acceptsInput: transitAcceptsInput,
+        presentation: nextPresentation,
+      });
+      transitObservationRef.current = nextTransit;
+      setTransitObservation(nextTransit);
+      if (initial2041Scope && isTubeLocation(nextStatusLocation)) {
+        nextRoom = nextTransit.roomId ? ROOMS_BY_ID.get(nextTransit.roomId) ?? null : null;
+      }
+      roomRef.current = nextRoom;
+      transitRecordingRef.current = observeTransitRecording(transitRecordingRef.current, {
+        eligible: initial2041Scope && transitLine,
+        hasStatus: transitHasStatus,
+        acceptsInput: transitAcceptsInput,
+        recording: /\(recording\)/i.test(status),
+        presentation: nextPresentation,
+        transit: nextTransit,
+      });
+      setTransitRecorded(transitRecordingRef.current.complete);
+      // Only exact status names can scope ground copy. Tube names require the
+      // observation adapter because individual stations have the same heading.
+      const transitRoom = initial2041Scope && transitLine && transitHasStatus && nextTransit.kind !== "unknown"
+        ? isTubeLocation(nextStatusLocation) ? nextTransit.roomId
+          : nextStatusLocation?.toLowerCase() === nextRoom?.name.toLowerCase() ? nextRoom?.id : undefined
+        : undefined;
       let officialPresence = cityHallOfficialRef.current;
       if (!initial2041Scope || nextRoom?.id !== "CITY-HALL" || event.data.inputKind !== "line") {
         if (officialPresence !== "departed") officialPresence = "unknown";
@@ -811,9 +896,6 @@ export default function PrismEdition() {
       }
       setSceneText(sceneTextRef.current);
       setGridText(typeof event.data.gridText === "string" ? event.data.gridText : "");
-      const nextPresentation = [2, 3].includes(event.data.presentation?.version) && Array.isArray(event.data.presentation.lines)
-        ? event.data.presentation
-        : null;
       // Raw current response and echo identity belong to this visit; cached
       // sceneText and translated history are never presence evidence.
       const nextChurchElder = observeChurchElder(churchElderRef.current, {
@@ -855,6 +937,7 @@ export default function PrismEdition() {
             church2041: initial2041Scope ? nextRoom?.id : undefined,
             cinema2041: initial2041Scope && event.data.inputKind === "line" && Boolean(nextStatusLocation) ? nextRoom?.id : undefined,
             home2041: homeLine ? homeRoom : undefined,
+            transit2041: transitRoom,
           });
           return { history: reconciliation.history, recovering: !reconciliation.representable };
         });
@@ -911,7 +994,7 @@ export default function PrismEdition() {
     const activeFrame = qaEnabled ? qaIframeRef.current : canonicalIframeRef.current;
     activeFrame?.contentWindow?.postMessage({ channel: BRIDGE_CHANNEL, type: "request-state" }, window.location.origin);
     return () => window.removeEventListener("message", onMessage);
-  }, [qaEnabled]);
+  }, [markTransitPromptSubmitted, qaEnabled, resetTransit]);
 
   useEffect(() => {
     if (!playerReady) return;
@@ -933,6 +1016,7 @@ export default function PrismEdition() {
     if (!activeFrame?.contentWindow) return;
     const normalized = raw ? value : normalizeCommand(value);
     lastCommandRef.current = normalized.trim();
+    markTransitPromptSubmitted();
     // RESTORE may replace the canonical timeline without retaining the command
     // echo in the restored transcript. Drop the session-only display cache at
     // submission, before Parchment opens its canonical file interaction.
@@ -949,6 +1033,7 @@ export default function PrismEdition() {
       homeRecordingRef.current = createHomeRecordingState();
       setHomeRecorded(false);
       setHomeControlsRoom(undefined);
+      resetTransit();
     }
     setAcceptsInput(false);
     activeFrame.contentWindow.postMessage({ channel: BRIDGE_CHANNEL, type: "command", command: normalized }, window.location.origin);
@@ -974,6 +1059,12 @@ export default function PrismEdition() {
     setCommand(value);
     setAliasNotice({ key: "draftedFromPassage" });
     window.setTimeout(() => commandRef.current?.focus(), 40);
+  };
+
+  const useTransitCommand = (value: TransitCommand) => {
+    if (submittedTransitPromptRef.current || !transitCommands.includes(value)) return;
+    if (interactionLevel === "guided") draftSceneCommand(value);
+    else if (interactionLevel === "actions") sendCommand(value);
   };
 
   const chooseInteractionLevel = (value: InteractionLevel) => {
@@ -1151,6 +1242,7 @@ export default function PrismEdition() {
     homeRecordingRef.current = createHomeRecordingState();
     setHomeRecorded(false);
     setHomeControlsRoom(undefined);
+    resetTransit();
     setSceneText("");
     setGridText("");
     setPresentationState({ history: [], recovering: true });
@@ -1250,10 +1342,14 @@ export default function PrismEdition() {
   };
   const systemActivity = uiText(locale, acceptsInput ? (inputKind === "char" ? "keyRequested" : "awaitingInput") : (playerReady ? "processing" : "initializing"));
   const currentRoomName = displayLocationName(statusLocation) || room?.name || null;
+  const currentNavigationPlace = currentRoomName
+    ? (confirmedTransitLocation && transitPlaceName(navigationLocale, room?.id)) || navigationPlace(currentRoomName)
+    : null;
   const currentPlace = mode === "Simulation Mode" && currentRoomName
-    ? navigationPlace(currentRoomName)
+    ? currentNavigationPlace
     : mode === "Communications Mode" && activeOutlet ? localizeOutletLabel(locale, activeOutlet.code, activeOutlet.name) : null;
   const hasLocalizedCurrentPlace = locale !== "en" && currentPlace !== currentRoomName;
+  const currentNavigationLanguage = !currentRoomName || currentNavigationPlace !== currentRoomName ? navigationLocale : "en";
   const openingOrCommunications = !mode || mode === "Communications Mode";
   const assisted = interactionLevel !== "classic";
   const assistedSecurity = assisted && Boolean(securityChallenge);
@@ -1383,14 +1479,14 @@ export default function PrismEdition() {
             <div>{outlets.map((outlet) => <button type="button" key={outlet.code} className={activeOutletCode === outlet.code ? "active" : ""} onClick={() => sendCommand(outlet.code)} disabled={!acceptsInput}><span lang="en">{outlet.code}</span><strong>{localizeOutletLabel(locale, outlet.code, outlet.name)}</strong></button>)}</div>
           </section>}
 
-          {!assistedSecurity && !assistedYearSelector && assisted && inputKind === "line" && mode === "Simulation Mode" && discovery.simulationEntered && (travelOptions.length === 0 || (interactionLevel === "actions" && initialFieldworkActive && currentFieldworkAssignment && !currentFieldworkComplete)) && <section className="fieldwork-launcher" lang={initial2041Presentation ? locale : "en"} aria-label={initialFieldworkActive ? initial2041Presentation ? uiText(locale, "mapFieldworkBriefLabel") : "Rockvil map and fieldwork brief" : "Rockvil map"}>
+          {!assistedSecurity && !assistedYearSelector && assisted && inputKind === "line" && mode === "Simulation Mode" && discovery.simulationEntered && (travelOptions.length === 0 || showRecordingReminder) && <section className="fieldwork-launcher" lang={initial2041Presentation ? locale : "en"} aria-label={initialFieldworkActive ? initial2041Presentation ? uiText(locale, "mapFieldworkBriefLabel") : "Rockvil map and fieldwork brief" : "Rockvil map"}>
             {travelOptions.length === 0 && <button ref={fieldworkLauncherRef} className="open-fieldwork" type="button" onClick={() => openFieldwork("map")}><span className="fieldwork-map-icon" aria-hidden="true"><i /><i /><i /></span><span><small>{initialFieldworkActive ? initial2041Presentation ? uiText(locale, "fieldwork") : "Fieldwork" : "Navigation"}</small><strong>{initialFieldworkActive ? initial2041Presentation ? uiText(locale, "mapRecordingBrief") : "Map & recording brief" : "Rockvil map"}</strong><em>{initialFieldworkActive ? recordedProgress(initial2041Presentation ? locale : "en", fieldworkRecordedCount) : mapRoutePreview ? `Route: ${mapRoutePreview.destination.label}` : "Choose a destination"}</em></span><b>{initial2041Presentation ? uiText(locale, "open") : "Open"} <span aria-hidden="true">→</span></b></button>}
-            {interactionLevel === "actions" && initialFieldworkActive && currentFieldworkAssignment && !currentFieldworkComplete && <div className={`record-reminder ${recording ? "active" : ""}`}><span className="record-reminder-light" aria-hidden="true" /><div><small>{initial2041Presentation ? uiText(locale, recording ? "recordingNow" : "recordingOff") : recording ? "Recording now" : "Recording is off"}</small><strong>{simulationAssignment(initial2041Presentation ? locale : "en", currentFieldworkIndex!)}</strong><span>{initial2041Presentation ? uiText(locale, recording ? "recordingCompleteHint" : "recordingStartHint") : recording ? "Complete the experience; the brief will check itself." : "Start RECORD before you complete this experience."}</span></div>{recording ? <b>● RECORDING</b> : <button type="button" onClick={() => sendCommand("record")} disabled={!acceptsInput}>{initial2041Presentation ? uiText(locale, "startRecording") : "Start recording"}</button>}</div>}
+            {showRecordingReminder && <div className={`record-reminder ${recording ? "active" : ""}`}><span className="record-reminder-light" aria-hidden="true" /><div><small>{initial2041Presentation ? uiText(locale, recording ? "recordingNow" : "recordingOff") : recording ? "Recording now" : "Recording is off"}</small><strong>{simulationAssignment(initial2041Presentation ? locale : "en", currentFieldworkIndex!)}</strong><span>{initial2041Presentation ? uiText(locale, recording ? "recordingCompleteHint" : "recordingStartHint") : recording ? "Complete the experience; the brief will check itself." : "Start RECORD before you complete this experience."}</span></div>{recording ? <b>● RECORDING</b> : <button type="button" onClick={() => sendCommand("record")} disabled={!acceptsInput}>{initial2041Presentation ? uiText(locale, "startRecording") : "Start recording"}</button>}</div>}
           </section>}
 
           {!assistedSecurity && !assistedYearSelector && assisted && inputKind === "line" && mode === "Simulation Mode" && travelOptions.length > 0 && <section className={`movement-compass ${mapRoutePreview && !mapRoutePreview.arrived ? "has-route" : ""}`} lang={navigationLocale} aria-label={navigationText("directions")}>
             <div className="travel-heading">
-              <div className="travel-location"><span>{navigationText("youAreAt")}</span><strong lang={currentRoomName ? navigationPlaceLanguage(currentRoomName) : navigationLocale}>{currentRoomName ? navigationPlace(currentRoomName) : navigationText("currentScene")}</strong></div>
+              <div className="travel-location"><span>{navigationText("youAreAt")}</span><strong lang={currentNavigationLanguage}>{currentNavigationPlace ?? navigationText("currentScene")}</strong></div>
               {mapRoutePreview && !mapRoutePreview.arrived && <div className="route-thread" role="status"><span>{navigationText("routeTo")}</span><strong lang={navigationDestination !== mapRoutePreview.destination.label ? navigationLocale : "en"}>{navigationDestination}</strong><small>{mapRoutePreview.nextCommand ? navigationSteps(navigationLocale, mapRoutePreview.steps) : navigationText("continueRoute")}</small><button type="button" onClick={() => setMapDestinationId(null)} aria-label={navigationText("clearRoute")}>×</button></div>}
               <button ref={fieldworkLauncherRef} className="compact-map-button" type="button" onClick={() => openFieldwork("map")}><span className="mini-map" aria-hidden="true">⌁</span><span><strong>{navigationText(mapRoutePreview && !mapRoutePreview.arrived ? "changeRoute" : "mapRoutes")}</strong>{initialFieldworkActive && <small>{recordedProgress(navigationLocale, fieldworkRecordedCount, true)}</small>}</span></button>
             </div>
@@ -1420,7 +1516,8 @@ export default function PrismEdition() {
               <div className="command-meta" id="command-help"><span>{commandHelp}</span><span className={recording ? "recording-live" : ""}>{recording ? "● RECORDING" : ""}</span></div>
             </form>
             {assisted && <div className="quick-actions" lang={locale} aria-label={uiText(locale, "commonActions")}>{baseActions.map(([label, value]) => <button type="button" key={`${mode}-${label}`} onClick={() => sendCommand(value)} disabled={!acceptsInput} lang={mode === "Simulation Mode" ? initial2041Presentation ? locale : "en" : ["look", "display outlets", "enter library mode", "enter interface mode"].includes(value) ? locale : "en"}>{label}</button>)}</div>}
-            {mode !== "Library Mode" && mode !== "Interface Mode" && mode !== "Sleep Mode" && (mode !== "Communications Mode" || activeOutlet) && <SceneActions objects={sceneActionObjects} roomId={mode === "Communications Mode" && activeOutletCode ? OUTLET_SOURCE_ROOMS[activeOutletCode] : room?.id} level={interactionLevel} locale={locale} initial2041={initial2041Presentation} lineInput={inputKind === "line" && (room?.id !== "CINEMA" || cinemaLineInput)} homeControlsRoom={homeControlsRoom} sendCommand={sendCommand} draftCommand={draftSceneCommand} disabled={!acceptsInput} />}
+            <TransitControls locale={locale} level={interactionLevel} commands={transitCommands} guidance={showTransitGuidance} onCommand={useTransitCommand} />
+            {mode !== "Library Mode" && mode !== "Interface Mode" && mode !== "Sleep Mode" && !transitInterior && (mode !== "Communications Mode" || activeOutlet) && <SceneActions objects={sceneActionObjects} roomId={mode === "Communications Mode" && activeOutletCode ? OUTLET_SOURCE_ROOMS[activeOutletCode] : room?.id} level={interactionLevel} locale={locale} initial2041={initial2041Presentation} lineInput={inputKind === "line" && (room?.id !== "CINEMA" || cinemaLineInput)} homeControlsRoom={homeControlsRoom} sendCommand={sendCommand} draftCommand={draftSceneCommand} disabled={!acceptsInput} />}
           </>)}
         </section>
       </section>
@@ -1436,7 +1533,7 @@ export default function PrismEdition() {
 
           {activePanel === "context" && mode === "Interface Mode" && <section className="companion-section systems-section" lang="en"><span className="section-kicker">Interface Mode</span><h2>Active ports</h2><p>Status requests are read-only. Settings and schedules take effect immediately.</p><button className="context-primary" type="button" onClick={() => sendCommand("read list of active ports")} disabled={!acceptsInput}>Refresh active ports</button><InterfaceWorkbench portIds={interfacePortIds} sendCommand={sendCommand} disabled={!acceptsInput} /></section>}
 
-          {activePanel === "context" && mode === "Simulation Mode" && <section className="companion-section map-section" lang={navigationLocale}><span className="section-kicker">Rockvil</span><h2 lang={currentRoomName ? navigationPlaceLanguage(currentRoomName) : navigationLocale}>{currentRoomName ? navigationPlace(currentRoomName) : navigationText("directions")}</h2><p>{room ? navigationText("contextHelp") : describedDirections.length ? navigationText("contextFallback") : navigationText("contextEmpty")}</p><button className="context-primary" type="button" onClick={() => openFieldwork("map")}>{navigationText("openPlanner")}</button>{roomExits.length > 0 ? <div className="exit-list">{roomExits.map(([direction, exit]) => <button type="button" key={direction} onClick={() => sendCommand(exit.command)} disabled={!acceptsInput}><span>{DIRECTION_LABELS[direction] || direction}</span><strong lang={navigationPlaceLanguage(roomNameForYear(exit.targetId, displayYear) || exit.target)}>{navigationPlace(roomNameForYear(exit.targetId, displayYear) || exit.target)}</strong><small>{exit.command}</small></button>)}</div> : describedDirections.length > 0 ? <div className="exit-list described-exits">{describedDirections.map((direction) => <button type="button" key={direction} onClick={() => sendCommand(direction)} disabled={!acceptsInput}><span>{DIRECTION_LABELS[direction.toUpperCase()] || direction.toUpperCase()}</span><strong>{navigationLocale === "ja" ? `${direction}へ進む` : `Go ${direction}`}</strong></button>)}</div> : <div className="empty-map"><span>⌁</span><p>{navigationText("emptyExits")}</p></div>}<SceneActions objects={sceneActionObjects} roomId={room?.id} level={interactionLevel} locale={locale} initial2041={initial2041Presentation} lineInput={inputKind === "line" && (room?.id !== "CINEMA" || cinemaLineInput)} homeControlsRoom={homeControlsRoom} sendCommand={sendCommand} draftCommand={draftSceneCommand} disabled={!acceptsInput} /></section>}
+          {activePanel === "context" && mode === "Simulation Mode" && <section className="companion-section map-section" lang={navigationLocale}><span className="section-kicker">Rockvil</span><h2 lang={currentNavigationLanguage}>{currentNavigationPlace ?? navigationText("directions")}</h2><p>{room && !transitInterior ? navigationText("contextHelp") : describedDirections.length ? navigationText("contextFallback") : navigationText("contextEmpty")}</p><button className="context-primary" type="button" onClick={() => openFieldwork("map")}>{navigationText("openPlanner")}</button>{roomExits.length > 0 ? <div className="exit-list">{roomExits.map(([direction, exit]) => <button type="button" key={direction} onClick={() => sendCommand(exit.command)} disabled={!acceptsInput}><span>{DIRECTION_LABELS[direction] || direction}</span><strong lang={navigationPlaceLanguage(roomNameForYear(exit.targetId, displayYear) || exit.target)}>{navigationPlace(roomNameForYear(exit.targetId, displayYear) || exit.target)}</strong><small>{exit.command}</small></button>)}</div> : describedDirections.length > 0 ? <div className="exit-list described-exits">{describedDirections.map((direction) => <button type="button" key={direction} onClick={() => sendCommand(direction)} disabled={!acceptsInput}><span>{DIRECTION_LABELS[direction.toUpperCase()] || direction.toUpperCase()}</span><strong>{navigationLocale === "ja" ? `${direction}へ進む` : `Go ${direction}`}</strong></button>)}</div> : <div className="empty-map"><span>⌁</span><p>{navigationText("emptyExits")}</p></div>}<TransitControls locale={locale} level={interactionLevel} commands={transitCommands} guidance={showTransitGuidance} onCommand={useTransitCommand} />{!transitInterior && <SceneActions objects={sceneActionObjects} roomId={room?.id} level={interactionLevel} locale={locale} initial2041={initial2041Presentation} lineInput={inputKind === "line" && (room?.id !== "CINEMA" || cinemaLineInput)} homeControlsRoom={homeControlsRoom} sendCommand={sendCommand} draftCommand={draftSceneCommand} disabled={!acceptsInput} />}</section>}
 
           {activePanel === "context" && (!mode || mode === "Sleep Mode") && <section className="companion-section" lang={mode === "Sleep Mode" ? "en" : locale}><span className="section-kicker">{mode === "Sleep Mode" ? "Sleep Mode" : uiText(locale, "incoming")}</span><h2>{mode === "Sleep Mode" ? "Background processing" : uiText(locale, "openingTransmission")}</h2><p>{mode === "Sleep Mode" ? "Time is passing. Return to Communications Mode when you are ready." : uiText(locale, "openingContextCopy")}</p></section>}
 
@@ -1452,11 +1549,11 @@ export default function PrismEdition() {
 
       {fieldworkOpen && <div className="fieldwork-drawer-backdrop">
         <section className={`fieldwork-drawer ${initialFieldworkActive ? "with-brief" : "map-only"}`} lang={initial2041Presentation ? locale : "en"} role="dialog" aria-modal="true" aria-labelledby="fieldwork-title" data-fieldwork-view={fieldworkView}>
-          <header className="fieldwork-drawer-header"><div><span className="section-kicker">{initialFieldworkActive ? initial2041Presentation ? uiText(locale, "fieldworkConsole") : "Perelman’s fieldwork console" : "Rockvil navigation"}</span><h2 id="fieldwork-title">{initialFieldworkActive ? initial2041Presentation ? uiText(locale, "mapRecordingBrief") : "Map & recording brief" : "Rockvil map"}</h2><p>{currentRoomName ? <><span lang={navigationPlaceLanguage(currentRoomName)}>{navigationPlace(currentRoomName)}</span>{displayYear ? ` · ${displayYear}` : ""}</> : initialFieldworkActive && initial2041Presentation ? uiText(locale, "chooseDestinationOriginalMap") : "Choose a destination on the original map."}</p></div><div className="fieldwork-drawer-status">{initialFieldworkActive && <span>{recordedProgress(initial2041Presentation ? locale : "en", fieldworkRecordedCount)}</span>}{recording && <strong>● RECORDING</strong>}{interactionLevel === "actions" && initialFieldworkActive && currentFieldworkAssignment && !currentFieldworkComplete && !recording && <button type="button" onClick={() => sendCommand("record")} disabled={!acceptsInput}>{initial2041Presentation ? uiText(locale, "startRecord") : "Start RECORD"}</button>}<button ref={fieldworkCloseRef} className="fieldwork-close" type="button" onClick={closeFieldwork} aria-label={initialFieldworkActive ? initial2041Presentation ? uiText(locale, "closeFieldwork") : "Close map and fieldwork brief" : "Close Rockvil map"}>×</button></div></header>
+          <header className="fieldwork-drawer-header"><div><span className="section-kicker">{initialFieldworkActive ? initial2041Presentation ? uiText(locale, "fieldworkConsole") : "Perelman’s fieldwork console" : "Rockvil navigation"}</span><h2 id="fieldwork-title">{initialFieldworkActive ? initial2041Presentation ? uiText(locale, "mapRecordingBrief") : "Map & recording brief" : "Rockvil map"}</h2><p>{currentNavigationPlace ? <><span lang={currentNavigationLanguage}>{currentNavigationPlace}</span>{displayYear ? ` · ${displayYear}` : ""}</> : initialFieldworkActive && initial2041Presentation ? uiText(locale, "chooseDestinationOriginalMap") : "Choose a destination on the original map."}</p></div><div className="fieldwork-drawer-status">{initialFieldworkActive && <span>{recordedProgress(initial2041Presentation ? locale : "en", fieldworkRecordedCount)}</span>}{recording && <strong lang="en">● RECORDING</strong>}{showRecordingReminder && !recording && <button type="button" onClick={() => sendCommand("record")} disabled={!acceptsInput}>{initial2041Presentation ? uiText(locale, "startRecord") : "Start RECORD"}</button>}<button ref={fieldworkCloseRef} className="fieldwork-close" type="button" onClick={closeFieldwork} aria-label={initialFieldworkActive ? initial2041Presentation ? uiText(locale, "closeFieldwork") : "Close map and fieldwork brief" : "Close Rockvil map"}>×</button></div></header>
           {initialFieldworkActive && <div className="fieldwork-drawer-tabs" role="tablist" aria-label={initial2041Presentation ? uiText(locale, "fieldworkViews") : "Fieldwork views"}><button type="button" role="tab" aria-selected={fieldworkView === "map"} onClick={() => setFieldworkView("map")}>{initial2041Presentation ? uiText(locale, "mapRoute") : "Map & route"}</button><button type="button" role="tab" aria-selected={fieldworkView === "brief"} onClick={() => setFieldworkView("brief")}>{initial2041Presentation ? uiText(locale, "brief") : "Brief"} <span>{fieldworkRecordedCount}/{FIELD_ASSIGNMENTS.length}</span></button></div>}
           <div className={`fieldwork-drawer-body ${initialFieldworkActive ? "with-brief" : "map-only"}`}>
-            <RockvilNavigator currentRoomId={room?.id ?? null} routePreview={mapRoutePreview} onSelect={selectMapLandmark} onStep={useMapRouteStep} onClear={() => setMapDestinationId(null)} stepLabel={navigationText(interactionLevel === "guided" ? "draftStep" : "takeStep")} disabled={!acceptsInput} lang={navigationLocale} home2041={initial2041Presentation} />
-            {initialFieldworkActive && <section className="fieldwork-checklist" aria-label={initial2041Presentation ? uiText(locale, "fieldworkChecklist") : "Fieldwork checklist"}><div className="checklist-heading"><div><span>{initial2041Presentation ? uiText(locale, "perelmanBrief") : "Perelman’s brief"}</span><strong>{recordedProgress(initial2041Presentation ? locale : "en", fieldworkRecordedCount)}</strong></div><small>{initial2041Presentation ? uiText(locale, "checklistEstimate") : "RECORD must be active during the experience. Checks follow the same Release 79 triggers as the game."}</small></div><ol>{FIELD_ASSIGNMENTS.map((assignment, index) => { const displayedAssignment = simulationAssignment(initial2041Presentation ? locale : "en", index); const destination = ROCKVIL_LANDMARKS.find((landmark) => landmark.assignment === index); const complete = fieldProgress[index]; const current = currentFieldworkIndex === index; return <li key={assignment} className={`${complete ? "complete" : ""} ${current ? "current" : ""}`}><span aria-hidden="true">{complete ? "✓" : String(index + 1).padStart(2, "0")}</span><div><strong>{displayedAssignment}</strong>{destination && <small><span lang={localizeSimulationMapLabel(navigationLocale, destination.id, destination.label, initial2041Presentation) !== destination.label ? navigationLocale : "en"}>{localizeSimulationMapLabel(navigationLocale, destination.id, destination.label, initial2041Presentation)}</span>{current && destination.targetId === room?.id && <> · {initial2041Presentation ? uiText(locale, "youAreHere") : "you are here"}</>}</small>}</div>{destination && <button type="button" onClick={() => plotFieldworkAssignment(destination)} aria-label={plotAssignmentLabel(initial2041Presentation ? locale : "en", displayedAssignment)}>{initial2041Presentation ? uiText(locale, mapDestinationId === destination.id ? "routePlotted" : "showOnMap") : mapDestinationId === destination.id ? "Route plotted" : "Show on map"}</button>}</li>; })}</ol></section>}
+            <RockvilNavigator currentRoomId={room?.id ?? null} routePreview={mapRoutePreview} onSelect={selectMapLandmark} onStep={useMapRouteStep} onClear={() => setMapDestinationId(null)} stepLabel={navigationText(interactionLevel === "guided" ? "draftStep" : "takeStep")} disabled={!acceptsInput} lang={navigationLocale} home2041={initial2041Presentation} landmarks={landmarks} />
+            {initialFieldworkActive && <section className="fieldwork-checklist" aria-label={initial2041Presentation ? uiText(locale, "fieldworkChecklist") : "Fieldwork checklist"}><div className="checklist-heading"><div><span>{initial2041Presentation ? uiText(locale, "perelmanBrief") : "Perelman’s brief"}</span><strong>{recordedProgress(initial2041Presentation ? locale : "en", fieldworkRecordedCount)}</strong></div><small>{initial2041Presentation ? uiText(locale, "checklistEstimate") : "RECORD must be active during the experience. Checks follow the same Release 79 triggers as the game."}</small></div><ol>{FIELD_ASSIGNMENTS.map((assignment, index) => { const displayedAssignment = simulationAssignment(initial2041Presentation ? locale : "en", index); const destination = landmarks.find((landmark) => landmark.assignment === index); const complete = fieldProgress[index]; const current = currentFieldworkIndex === index; return <li key={assignment} className={`${complete ? "complete" : ""} ${current ? "current" : ""}`}><span aria-hidden="true">{complete ? "✓" : String(index + 1).padStart(2, "0")}</span><div><strong>{displayedAssignment}</strong>{destination && <small><span lang={rockvilLandmarkLabel(navigationLocale, destination, initial2041Presentation) !== destination.label ? navigationLocale : "en"}>{rockvilLandmarkLabel(navigationLocale, destination, initial2041Presentation)}</span>{current && destination.targetId === room?.id && <> · {initial2041Presentation ? uiText(locale, "youAreHere") : "you are here"}</>}</small>}{initial2041Presentation && index === TRANSIT_ASSIGNMENT_INDEX && !complete && <TransitGuidance locale={locale} />}</div>{destination && <button type="button" onClick={() => plotFieldworkAssignment(destination)} aria-label={plotAssignmentLabel(initial2041Presentation ? locale : "en", displayedAssignment)}>{initial2041Presentation ? uiText(locale, mapDestinationId === destination.id ? "routePlotted" : "showOnMap") : mapDestinationId === destination.id ? "Route plotted" : "Show on map"}</button>}</li>; })}</ol>{initial2041Presentation && transitRecorded && fieldworkRecordedCount === FIELD_ASSIGNMENTS.length && <TransitCompleteNotice locale={locale} />}</section>}
           </div>
         </section>
       </div>}

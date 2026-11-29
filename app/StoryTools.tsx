@@ -33,6 +33,82 @@ export const ROCKVIL_LANDMARKS: RockvilLandmark[] = [
   { id: "home", label: "Your apartment", targetId: "PARKVIEW-APARTMENTS", x: 25.5, y: 69, kind: "fieldwork", assignment: 8 },
 ];
 
+const UNIVERSITY_TUBE_LANDMARKS = ROCKVIL_LANDMARKS.map((landmark) => landmark.id === "transit"
+  ? { ...landmark, label: "University Tube entrance", targetId: "ELM-AND-UNIVERSITY", x: 26.8, y: 64.9 }
+  : landmark);
+
+export const rockvilLandmarks = (initialTransit: boolean) => initialTransit ? UNIVERSITY_TUBE_LANDMARKS : ROCKVIL_LANDMARKS;
+
+const isUniversityTubeEntrance = (landmark: RockvilLandmark) => landmark.id === "transit" && landmark.targetId === "ELM-AND-UNIVERSITY";
+export const rockvilLandmarkLabel = (locale: Locale, landmark: RockvilLandmark, home2041: boolean) =>
+  locale === "ja" && isUniversityTubeEntrance(landmark) ? "大学前チューブ駅入口"
+    : localizeSimulationMapLabel(locale, landmark.id, landmark.label, home2041);
+
+const TRANSIT_PLACE_NAMES = {
+  "TUBE-AT-UNIVERSITY": { en: "University Tube Station", ja: "大学前チューブ駅" },
+  "BROWN-TUBECAR": { en: "Brownline tubecar", ja: "ブラウン線の車内" },
+  "TUBE-JUNCTION": { en: "Junction Tube Station", ja: "ジャンクション駅" },
+  "SKYBUS-TERMINAL": { en: "Skybus Terminal", ja: "スカイバス・ターミナル" },
+} as const;
+
+export const transitPlaceName = (locale: Locale, roomId?: string) =>
+  TRANSIT_PLACE_NAMES[roomId as keyof typeof TRANSIT_PLACE_NAMES]?.[locale];
+
+const TRANSIT_ACTION_LABELS = {
+  DOWN: { en: "Go down to the University Tube Station", ja: "階段を下りて大学前チューブ駅に入る" },
+  "WAIT FOR 1 MINUTE": { en: "Wait one minute", ja: "1分待つ" },
+  IN: { en: "Board the Brownline train", ja: "ブラウン線に乗る" },
+  OUT: { en: "Get off at Junction", ja: "ジャンクション駅で降りる" },
+  UP: { en: "Go up to Skybus Terminal", ja: "階段を上ってスカイバス・ターミナルへ" },
+} as const;
+
+export type TransitCommand = keyof typeof TRANSIT_ACTION_LABELS;
+const TRANSIT_SECTION = { en: "Tube travel", ja: "チューブでの移動" };
+const TRANSIT_GUIDANCE = {
+  en: [
+    "From Elm & University, go down to the Tube station. Wait for a Brownline train to arrive and open its doors, then board with recording off.",
+    "After boarding, watch for the train to depart. With recording off, wait one minute twice, using two separate commands. Count only commands sent after the departure message.",
+    "Start recording while the train is still between stations. Then wait one more minute with a single command.",
+    "When the train arrives at Junction and opens its doors, get off immediately with recording still on, then stop recording.",
+    "Go up to Skybus Terminal. Head southeast, then southwest, to return to Kennedy Park.",
+  ],
+  ja: [
+    "エルム通りとユニバーシティ大通りの交差点から、階段を下りてチューブ駅に入ります。ブラウン線の車両が着いて扉が開いたら、録画を停止したまま乗ります。",
+    "車内で発車を確認したあと、録画を停止したまま、1分待つ操作を別々に2回行います。発車したときの入力は、この2回に含めません。",
+    "車両がまだ走行中のうちに録画を始めます。そのあと、1分待つ操作を1回行います。",
+    "ジャンクション駅に着いて扉が開いたら、録画したまますぐに降ります。ホームに降りたら録画を停止します。",
+    "階段を上ってスカイバス・ターミナルへ出ます。南東、南西の順に進むとケネディ公園に戻ります。",
+  ],
+};
+
+export function TransitGuidance({ locale }: { locale: Locale }) {
+  return <details className="transit-guidance" lang={locale}>
+    <summary>{TRANSIT_SECTION[locale]}</summary>
+    {TRANSIT_GUIDANCE[locale].map((step) => <p key={step}>{step}</p>)}
+  </details>;
+}
+
+export function TransitControls({ locale, level, commands, guidance, onCommand }: {
+  locale: Locale; level: InteractionLevel; commands: readonly TransitCommand[];
+  guidance: boolean; onCommand: (command: TransitCommand) => void;
+}) {
+  if (level === "classic" || (!guidance && !commands.length)) return null;
+  return <section className="transit-controls" lang={locale} aria-label={TRANSIT_SECTION[locale]}>
+    {commands.length > 0 && <>
+      <p>{cinemaActionUiText(locale, level === "guided" ? "guidedInstruction" : "actionsInstruction")}</p>
+      <div className="transit-actions">{commands.map((command) =>
+        <button key={command} type="button" className="transit-control" data-command={command} onClick={() => onCommand(command)}>{TRANSIT_ACTION_LABELS[command][locale]}</button>)}</div>
+    </>}
+    {guidance && <TransitGuidance locale={locale} />}
+  </section>;
+}
+
+export function TransitCompleteNotice({ locale }: { locale: Locale }) {
+  return <p className="transit-complete-notice" lang={locale}>{locale === "ja"
+    ? <>このリーダーの録画要項では9件すべてにチェックが付きました。チェックは原作の応答をもとにした推定です。現在も <span lang="en">Simulation Mode</span> にいます。</>
+    : "All nine recording tasks are marked in this reader. The checkmarks are estimates from the story’s responses. You are still in Simulation Mode."}</p>;
+}
+
 export const INTERFACE_PORTS = [
   { id: "simulation", name: "Simulation Controller", match: /Simulation Controller/i },
   { id: "hvac", name: "HVAC Controller", match: /HVAC Controller/i },
@@ -228,18 +304,21 @@ export function SceneActions({ objects, roomId, level, locale, initial2041 = fal
   );
 }
 
-export function RockvilNavigator({ currentRoomId, routePreview, onSelect, onStep, onClear, stepLabel, disabled, lang = "en", home2041 = false }: { currentRoomId: string | null; routePreview: MapRoutePreview | null; onSelect: (landmark: RockvilLandmark) => void; onStep: () => void; onClear?: () => void; stepLabel?: string; disabled: boolean; lang?: Locale; home2041?: boolean }) {
+export function RockvilNavigator({ currentRoomId, routePreview, onSelect, onStep, onClear, stepLabel, disabled, lang = "en", home2041 = false, landmarks = ROCKVIL_LANDMARKS }: { currentRoomId: string | null; routePreview: MapRoutePreview | null; onSelect: (landmark: RockvilLandmark) => void; onStep: () => void; onClear?: () => void; stepLabel?: string; disabled: boolean; lang?: Locale; home2041?: boolean; landmarks?: readonly RockvilLandmark[] }) {
   const text = (key: Parameters<typeof navigationUiText>[1]) => navigationUiText(lang, key);
-  const label = (landmark: RockvilLandmark) => localizeSimulationMapLabel(lang, landmark.id, landmark.label, home2041);
+  const label = (landmark: RockvilLandmark) => rockvilLandmarkLabel(lang, landmark, home2041);
   const labelLanguage = (landmark: RockvilLandmark) => label(landmark) !== landmark.label ? lang : "en";
   const nextPlace = routePreview?.nextPlace;
-  const displayedNextPlace = nextPlace ? localizeSimulationPlace(lang, nextPlace, home2041) : null;
+  const displayedNextPlace = nextPlace
+    ? (home2041 && nextPlace === "Skybus Terminal" ? transitPlaceName(lang, "SKYBUS-TERMINAL") : undefined)
+      ?? localizeSimulationPlace(lang, nextPlace, home2041)
+    : null;
   return <section className="rockvil-navigator" aria-label={text("landmark")} lang={lang}>
     <div className="navigator-heading"><div><span>{text("heading")}</span><strong>{text("chooseDestination")}</strong></div><small>{text("headingNote")}</small></div>
     <div className="navigator-map-scroll"><div className="navigator-map-stage"><img src="/package/rockvil-map-back.jpg" alt={text("mapAlt")} />
-      <div className="map-hotspots navigator-hotspots" aria-label={text("destinations")}>{ROCKVIL_LANDMARKS.map((landmark) => <button type="button" key={landmark.id} className={`${landmark.kind === "fieldwork" ? "fieldwork" : "landmark"} ${currentRoomId === landmark.targetId ? "current" : ""} ${routePreview?.destination.id === landmark.id ? "selected" : ""}`} style={{ "--map-x": `${landmark.x}%`, "--map-y": `${landmark.y}%` } as CSSProperties} onClick={() => onSelect(landmark)} lang={labelLanguage(landmark)} aria-label={`${label(landmark)}${landmark.kind === "fieldwork" ? navigationUiText(labelLanguage(landmark), "fieldworkSuffix") : ""}${currentRoomId === landmark.targetId ? navigationUiText(labelLanguage(landmark), "currentSuffix") : ""}`}><span lang={labelLanguage(landmark)}>{label(landmark)}</span></button>)}</div>
+      <div className="map-hotspots navigator-hotspots" aria-label={text("destinations")}>{landmarks.map((landmark) => <button type="button" key={landmark.id} className={`${landmark.kind === "fieldwork" ? "fieldwork" : "landmark"} ${currentRoomId === landmark.targetId ? "current" : ""} ${routePreview?.destination.id === landmark.id ? "selected" : ""}`} style={{ "--map-x": `${landmark.x}%`, "--map-y": `${landmark.y}%` } as CSSProperties} onClick={() => onSelect(landmark)} lang={labelLanguage(landmark)} aria-label={`${label(landmark)}${landmark.kind === "fieldwork" ? navigationUiText(labelLanguage(landmark), "fieldworkSuffix") : ""}${currentRoomId === landmark.targetId ? navigationUiText(labelLanguage(landmark), "currentSuffix") : ""}`}><span lang={labelLanguage(landmark)}>{label(landmark)}</span></button>)}</div>
     </div></div>
-    {routePreview ? <div className="navigator-route"><div><span>{text("routeTo")}</span><strong lang={labelLanguage(routePreview.destination)}>{label(routePreview.destination)}</strong>{routePreview.arrived ? <small>{home2041 && routePreview.destination.id === "home" ? homeMapArrivalText(lang) : text("arrived")}</small> : routePreview.nextCommand ? <small>{navigationSteps(lang, routePreview.steps, routePreview.nextCommand)}{nextPlace && <>{lang === "ja" ? "（" : " toward "}<span lang={displayedNextPlace !== nextPlace ? lang : "en"}>{displayedNextPlace}</span>{lang === "ja" ? "方面）" : ""}</>}</small> : <small>{text("noStart")}</small>}</div><div className="navigator-route-actions">{routePreview.nextCommand && !routePreview.arrived && <button type="button" onClick={onStep} disabled={disabled}>{stepLabel ?? text("takeStep")}</button>}{onClear && <button className="route-clear" type="button" onClick={onClear}>{text("clear")}</button>}</div></div> : <p className="navigator-empty">{text("empty")}</p>}
+    {routePreview ? <div className="navigator-route"><div><span>{text("routeTo")}</span><strong lang={labelLanguage(routePreview.destination)}>{label(routePreview.destination)}</strong>{routePreview.arrived ? <small>{home2041 && routePreview.destination.id === "home" ? homeMapArrivalText(lang) : isUniversityTubeEntrance(routePreview.destination) ? (lang === "ja" ? "大学前チューブ駅入口に着きました。" : "You have reached the University Tube entrance.") : text("arrived")}</small> : routePreview.nextCommand ? <small>{navigationSteps(lang, routePreview.steps, routePreview.nextCommand)}{nextPlace && <>{lang === "ja" ? "（" : " toward "}<span lang={displayedNextPlace !== nextPlace ? lang : "en"}>{displayedNextPlace}</span>{lang === "ja" ? "方面）" : ""}</>}</small> : <small>{text("noStart")}</small>}</div><div className="navigator-route-actions">{routePreview.nextCommand && !routePreview.arrived && <button type="button" onClick={onStep} disabled={disabled}>{stepLabel ?? text("takeStep")}</button>}{onClear && <button className="route-clear" type="button" onClick={onClear}>{text("clear")}</button>}</div></div> : <p className="navigator-empty">{text("empty")}</p>}
   </section>;
 }
 

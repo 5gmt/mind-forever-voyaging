@@ -145,8 +145,11 @@ test("preserves the historical source and derives modern context from it", async
   assert.match(shell, /RockvilNavigator/);
   assert.match(shell, /Perelman’s brief/);
   assert.match(shell, /FIELD_RECORDING_RULES/);
-  for (const tableIndex of [0, 2, 4, 6, 8, 10, 12]) assert.match(shell, new RegExp(`tableIndex: ${tableIndex}`));
-  assert.match(shell, /pattern\.test\(passages\)\), cinemaRecorded, homeRecorded\]/);
+  for (const tableIndex of [0, 2, 4, 6, 10, 12]) assert.match(shell, new RegExp(`tableIndex: ${tableIndex}`));
+  assert.match(shell, /const TRANSIT_ASSIGNMENT_INDEX = 4/);
+  assert.match(shell, /recorded\.splice\(TRANSIT_ASSIGNMENT_INDEX, 0, transitRecorded\)/);
+  assert.match(shell, /FIELD_RECORDING_RULES\.map\(\(\{ pattern \}\) => pattern\.test\(passages\)\)/);
+  assert.match(shell, /return \[\.\.\.recorded, cinemaRecorded, homeRecorded\]/);
   assert.match(shell, /WARNING: Deactivating record feature/);
   assert.match(shell, /\\\(recording\\\)/);
   assert.match(shell, /uiText\(locale, "mapRecordingBrief"\)/);
@@ -279,7 +282,8 @@ test("limits the Simulation UI packet to the first 2041 entry and preserves Engl
   assert.match(shell, /className="decoder-seal" lang="en"/);
   assert.match(shell, /localizeSimulationPlace\(navigationLocale, name, initial2041Presentation\)/);
   assert.match(shell, /navigationPlace\(name\) !== name \? navigationLocale : "en"/);
-  assert.match(shell, /lang=\{navigationPlaceLanguage\(currentRoomName\)\}/);
+  assert.match(shell, /const currentNavigationLanguage = !currentRoomName \|\| currentNavigationPlace !== currentRoomName \? navigationLocale : "en"/);
+  assert.match(shell, /<span lang=\{currentNavigationLanguage\}>\{currentNavigationPlace\}<\/span>/);
 });
 
 test("localizes the approved opening and Communications companion copy", () => {
@@ -3042,4 +3046,298 @@ test("credits home recording only after a fresh recorded living-room LOOK and co
   assert.equal(observe(looked, off, { roomId: "PARKVIEW-HALL" }).complete, false);
   assert.equal(observe(looked, strip(off, (_line, i) => i !== 1)).complete, false);
   assert.deepEqual(observe(looked, look), looked);
+});
+
+test("transit copy stays within the adopted first-2041 scope", async () => {
+  const data = JSON.parse(await readFile(new URL("./fixtures/parchment-transit-runtime-observed.json", import.meta.url), "utf8"));
+  const packet = await readFile(new URL("../docs/transit-copy-packet.md", import.meta.url), "utf8");
+  const tables = packet.split("## 地上から University ホームへ")[1].split("## 看板と履歴")[0];
+  const sessions = { S1: data.sessions[0], S2: data.sessions[1], P1: data.probes[0], P2: data.probes[1] };
+  const codes = (cell) => [...cell.matchAll(/\x60([^\x60]+)\x60/g)].map((match) => match[1]);
+  const stored = (presentation, room, history = []) =>
+    reconcilePresentationHistory(history, presentation, { transit2041: room }).history;
+  const render = (presentation, room, locale = "ja") => projectPresentationHistory(stored(presentation, room), locale)[0].blocks;
+  const transitBlock = (block) => block.contentId?.startsWith("part1.simulation.transit.");
+
+  let verified = 0;
+  for (const row of tables.split("\n").filter((line) => /^\| \x60/.test(line))) {
+    const [, [id], refs, [english], [japanese], [room], [approvedCommands]] = row.split("|").map(codes);
+    for (const reference of refs) {
+      const [session, indices, line] = reference.split(":");
+      const [start, end = start] = indices.split("–").map(Number);
+      const sourceLine = Number(line);
+      for (let index = start; index <= end; index++) {
+        const turn = sessions[session].observations[index];
+        const { presentation } = turn;
+        assert.ok(approvedCommands.split(" / ").includes(turn.command.toUpperCase()), reference);
+        assert.equal(presentation.lines[sourceLine].text, english, reference);
+        const blocks = render(presentation, room);
+        const block = blocks.find(({ sourceLines }) => sourceLines.length === 1 && sourceLines[0] === sourceLine);
+        assert.equal(block?.canonicalText, english, reference);
+        if (japanese === "英語表示") {
+          assert.equal(block?.text, english, reference);
+          assert.equal(block?.contentId, undefined, reference);
+        } else {
+          assert.equal(block?.text, japanese, reference);
+          assert.equal(block?.contentId, "part1.simulation.transit." + id, reference);
+          assert.equal(block?.kind, id.endsWith("-heading") ? "title" : "prose", reference);
+          const englishBlock = render(presentation, room, "en").find(({ sourceLines }) => sourceLines.length === 1 && sourceLines[0] === sourceLine);
+          assert.equal(englishBlock?.text, english, reference);
+        }
+        assert.equal(render(presentation, undefined).some(transitBlock), false, reference);
+        assert.equal(render(presentation, "TUBE-AT-PARK").some(transitBlock), false, reference);
+        verified++;
+      }
+    }
+  }
+  assert.equal(verified, 129);
+
+  const withEcho = (presentation, command) => {
+    const copy = structuredClone(presentation);
+    copy.lines[0].text = `>${command}`;
+    copy.lines[0].runs.find((run) => run.classes.includes("Style_input")).text = command;
+    return copy;
+  };
+  const { observations } = data.sessions[0];
+  for (const [index, room, command, id] of [
+    [111, "ELM-AND-PARK", "SouthWest", "elm-park-heading"],
+    [112, "ELM-AND-UNIVERSITY", "west", "university-street-heading"],
+    [134, "MAIN-AND-KENNEDY", "SouthEast", "main-kennedy-heading"],
+    [135, "KENNEDY-PARK", "southwest", "kennedy-park-heading"],
+  ]) {
+    const alias = render(withEcho(observations[index].presentation, command), room);
+    assert.equal(alias[1].contentId, "part1.simulation.transit." + id);
+  }
+
+  const { presentation: arrival } = observations[130];
+  const { presentation: platform } = observations[131];
+  const { presentation: skybus } = observations[133];
+  const inDeparture = withEcho(observations[126].presentation, "IN");
+  const departureLeaf = inDeparture.lines[3].text;
+  const departureBlocks = render(inDeparture, "BROWN-TUBECAR");
+  assert.ok(departureBlocks.some(({ text }) => text.includes(departureLeaf)));
+  assert.equal(departureBlocks.some(transitBlock), false);
+
+  const unknownSign = structuredClone(arrival);
+  unknownSign.lines[4].text = "         Skybus Terminal";
+  const unmatched = render(unknownSign, "BROWN-TUBECAR")[4];
+  assert.deepEqual([unmatched.contentId, unmatched.text, unmatched.canonicalText], [undefined, "         Skybus Terminal", "         Skybus Terminal"]);
+  assert.equal(render(withEcho(arrival, "wait"), "BROWN-TUBECAR").some(transitBlock), false);
+  assert.equal(render(withEcho(arrival, "wait  for 1 minute"), "BROWN-TUBECAR").some(transitBlock), false);
+  assert.equal(render(observations[125].presentation, "RED-TUBECAR").some(transitBlock), false);
+
+  const first = stored(arrival, "BROWN-TUBECAR");
+  assert.deepEqual(stored(arrival, "TUBE-JUNCTION", first), first);
+  assert.equal(stored(arrival, "BROWN-TUBECAR", stored(arrival, undefined))[0].transit2041, undefined);
+  const enriched = structuredClone(arrival);
+  enriched.lines.unshift({ ...enriched.lines[1], id: "older-output", text: "An older response." });
+  enriched.terminalLine++;
+  enriched.activeInput.line++;
+  let history = stored(enriched, "TUBE-JUNCTION", first);
+  assert.equal(history.length, 1);
+  assert.equal(history[0].presentation, enriched);
+  history = stored(platform, "TUBE-JUNCTION", history);
+  history = stored(skybus, "SKYBUS-TERMINAL", history);
+  history = stored(observations[135].presentation, "KENNEDY-PARK", history);
+  assert.deepEqual(history.map((entry) => entry.transit2041), ["BROWN-TUBECAR", "TUBE-JUNCTION", "SKYBUS-TERMINAL", "KENNEDY-PARK"]);
+
+  const japanese = projectPresentationHistory(history, "ja");
+  assert.deepEqual(japanese[0].blocks.map(({ kind }) => kind), ["command", "prose", "spacer", "prose", "prose", "prose", "prose", "spacer"]);
+  assert.equal(japanese[0].blocks[4].contentId, "part1.simulation.transit.brown-junction-sign-terminal");
+  assert.equal(japanese[1].blocks[3].contentId, "part1.simulation.transit.junction-sign-terminal");
+  assert.equal(japanese[2].blocks[1].contentId, "part1.simulation.transit.skybus-heading");
+  assert.equal(projectPresentationHistory(history, "en")[0].blocks[4].text, "          Skybus Terminal");
+  assert.deepEqual(projectPresentationHistory(history, "ja"), japanese);
+});
+
+const readTransitUnitFixture = async () => JSON.parse(await readFile(
+  new URL("./fixtures/parchment-transit-runtime-observed.json", import.meta.url), "utf8",
+));
+
+const editTransitTurn = (turn, editLines) => {
+  const result = structuredClone(turn);
+  const p = result.presentation;
+  editLines(p.lines);
+  p.terminalLine = p.activeInput.line = p.lines.length - 1;
+  return result;
+};
+
+const addTransitLeaves = (turn, ...texts) => editTransitTurn(turn, lines => {
+  lines.splice(-1, 0, ...texts.map((text, index) => ({ ...lines[1], id: "test-leaf-" + index, text })));
+});
+
+test("transit observation rejects ambiguous or stale station evidence", async () => {
+  const { createTransitObservationState, observeTransit } = await import("../app/transit-observation.ts");
+  const { sessions: [{ observations: turns }], probes } = await readTransitUnitFixture();
+  const observe = (state, turn, changes = {}) => observeTransit(state, {
+    eligible: true, priorRoomId: state.roomId, statusLocation: turn.status.location.toUpperCase(),
+    hasStatus: true, acceptsInput: true, presentation: turn.presentation, ...changes,
+  });
+  const initial = createTransitObservationState();
+  const university = observe(initial, turns[113], { priorRoomId: "ELM-AND-UNIVERSITY" });
+  assert.equal(university.roomId, "TUBE-AT-UNIVERSITY");
+  assert.equal(university.canWait, true);
+  assert.equal(university.canBoard, false);
+
+  // T1 capture admits the source's already-waiting carriage on the entry turn.
+  const waitingCar = "A tubecar, its doors open, is waiting on the tracks to the southeast.";
+  const universityDeparture = turns[126].presentation.lines[3].text;
+  const enter = turn => observe(initial, turn, { priorRoomId: "ELM-AND-UNIVERSITY" });
+  assert.equal(enter(addTransitLeaves(turns[113], waitingCar)).canBoard, true);
+  const trainLeftOnEntry = enter(addTransitLeaves(turns[113], waitingCar, universityDeparture));
+  assert.equal(trainLeftOnEntry.roomId, "TUBE-AT-UNIVERSITY");
+  assert.equal(trainLeftOnEntry.canWait, true);
+  assert.equal(trainLeftOnEntry.canBoard, false);
+  const otherTracks = addTransitLeaves(turns[113], waitingCar.replace("southeast", "southwest"));
+  assert.equal(enter(otherTracks).canBoard, false);
+
+  const beforeTrain = turns.slice(114, 124).reduce((state, turn) => observe(state, turn), university);
+  const train = observe(beforeTrain, turns[124]);
+  assert.equal(train.roomId, "TUBE-AT-UNIVERSITY");
+  assert.equal(train.canBoard, true);
+  assert.equal(train.doorsOpen, true);
+  assert.equal(observe(train, turns[124]).kind, "duplicate");
+  assert.equal(observe(train, turns[124]).event, undefined);
+  assert.equal(observe(train, turns[123]).canBoard, false);
+
+  for (const changes of [
+    { priorRoomId: "SKYBUS-TERMINAL" },
+    { eligible: false }, { hasStatus: false },
+    { statusLocation: "Tubecar" }, { acceptsInput: false },
+  ]) {
+    assert.equal(observe(initial, turns[113], { priorRoomId: "ELM-AND-UNIVERSITY", ...changes }).roomId, undefined);
+  }
+  const wrongUniversity = editTransitTurn(turns[113], lines => { lines[4].text = "  (Eastbound Terminus)"; });
+  assert.equal(observe(initial, wrongUniversity, { priorRoomId: "ELM-AND-UNIVERSITY" }).roomId, undefined);
+  const samePrompt = editTransitTurn(turns[124], lines => { lines.at(-1).id = lines[0].id; });
+  assert.equal(observe(beforeTrain, samePrompt).canBoard, false);
+  const charInput = structuredClone(turns[124]);
+  charInput.presentation.activeInput.kind = "char";
+  assert.equal(observe(beforeTrain, charInput).roomId, undefined);
+  const statusGap = observe(train, turns[124], { hasStatus: false });
+  assert.equal(observe(statusGap, turns[124]).canBoard, false);
+
+  const staleWindow = editTransitTurn(turns[125], lines => {
+    lines.unshift(...turns[124].presentation.lines.slice(0, -1));
+    const echo = lines.findLast(line => line.text === ">IN");
+    echo.text = ">LOOK";
+    echo.runs.find(run => run.classes.includes("Style_input")).text = "LOOK";
+  });
+  assert.equal(observe(train, staleWindow).roomId, undefined);
+  assert.equal(observe(beforeTrain, turns[125]).roomId, undefined);
+  const onboard = observe(train, turns[125]);
+  assert.equal(onboard.roomId, "BROWN-TUBECAR");
+  assert.equal(onboard.atStation, "TUBE-AT-UNIVERSITY");
+  assert.equal(onboard.canWait, true);
+  const moving = observe(onboard, turns[126]);
+  assert.equal(moving.event, "departed-university-onboard");
+  assert.equal(moving.atStation, false);
+  assert.equal(moving.doorsOpen, false);
+  assert.equal(moving.canWait, true);
+  assert.equal(moving.canAlight, false);
+  const sameInDeparture = observe(train, addTransitLeaves(turns[125], universityDeparture));
+  assert.equal(sameInDeparture.event, "departed-university-onboard");
+  assert.equal(sameInDeparture.atStation, false);
+  assert.equal(sameInDeparture.turn.command, "IN");
+  const closedCar = editTransitTurn(turns[125], lines => { lines[2].text = lines[2].text.replace("open.", "closed."); });
+  assert.equal(observe(train, closedCar).roomId, undefined);
+  assert.equal(observe(train, addTransitLeaves(closedCar, universityDeparture)).event, "departed-university-onboard");
+
+  const stationOnly = probes[0].observations;
+  const stationStart = observe(initial, stationOnly[9], { priorRoomId: "ELM-AND-UNIVERSITY" });
+  const platformDeparture = stationOnly.slice(10, 17).reduce((state, turn) => observe(state, turn), stationStart);
+  assert.equal(platformDeparture.roomId, "TUBE-AT-UNIVERSITY");
+  assert.equal(platformDeparture.event, "departed-university-platform");
+  assert.equal(platformDeparture.canBoard, false);
+  const staleBoard = observe(
+    stationOnly.slice(10, 15).reduce((state, turn) => observe(state, turn), stationStart),
+    stationOnly[15],
+  );
+  assert.equal(staleBoard.canBoard, false);
+
+  const beforeArrival = turns.slice(127, 130).reduce((state, turn) => observe(state, turn), moving);
+  const wrongJunction = editTransitTurn(turns[130], lines => { lines[4].text = "  Other Station"; });
+  assert.equal(observe(beforeArrival, wrongJunction).roomId, undefined);
+  const missingDoors = editTransitTurn(turns[130], lines => { lines.splice(6, 1); });
+  assert.equal(observe(beforeArrival, missingDoors).canAlight, false);
+  const arrival = observe(beforeArrival, turns[130]);
+  assert.equal(arrival.roomId, "BROWN-TUBECAR");
+  assert.equal(arrival.atStation, "TUBE-JUNCTION");
+  assert.equal(arrival.event, "arrived-junction-onboard");
+  assert.equal(arrival.canAlight, true);
+  assert.equal(arrival.canWait, false);
+  const gap = observe(arrival, turns[131], { acceptsInput: false });
+  assert.equal(gap.canAlight, false);
+  assert.equal(observe(gap, turns[130]).canAlight, false);
+  assert.equal(observe(gap, turns[131]).roomId, undefined);
+  assert.equal(observe(beforeArrival, turns[131]).roomId, undefined);
+  const exit = observe(arrival, turns[131]);
+  assert.equal(exit.roomId, "TUBE-JUNCTION");
+  assert.equal(exit.event, "alighted-junction");
+  assert.equal(exit.canBoard, false);
+  const off = observe(exit, turns[132]);
+  assert.equal(off.roomId, "TUBE-JUNCTION");
+  assert.equal(off.canBoard, false);
+});
+
+test("transit recording requires a new onboard arrival and explicit stop", async () => {
+  const { createTransitObservationState, observeTransit } = await import("../app/transit-observation.ts");
+  const { createTransitRecordingState, observeTransitRecording } = await import("../app/transit-recording.ts");
+  const { sessions: [{ observations: turns }], probes } = await readTransitUnitFixture();
+  const initial = { transit: createTransitObservationState(), recording: createTransitRecordingState() };
+  const observe = (state, turn, changes = {}) => {
+    const input = {
+      eligible: true, priorRoomId: state.transit.roomId, statusLocation: turn.status.location, hasStatus: true,
+      acceptsInput: true, recording: turn.status.mode.includes("(recording)"), presentation: turn.presentation, ...changes,
+    };
+    const transit = observeTransit(state.transit, input);
+    return { transit, recording: observeTransitRecording(state.recording, { ...input, transit }) };
+  };
+  const entry = observe(initial, turns[113], { priorRoomId: "ELM-AND-UNIVERSITY" });
+  const beforeStart = turns.slice(114, 129).reduce((state, turn) => observe(state, turn), entry);
+  const started = observe(beforeStart, turns[129]);
+  const arrived = observe(started, turns[130]);
+  const exited = observe(arrived, turns[131]);
+  assert.equal(exited.recording.complete, false);
+  const complete = observe(exited, turns[132]);
+  assert.equal(complete.recording.complete, true);
+  assert.equal(observe(complete, turns[133], { eligible: false }).recording.complete, true);
+  assert.equal(observe(observe(started, turns[129]), turns[130]).recording.complete, false);
+  assert.equal(observe(observe(observe(started, turns[130]), turns[130]), turns[131]).recording.complete, false);
+  assert.equal(observe(observe(observe(observe(started, turns[130]), turns[130]), turns[131]), turns[132]).recording.complete, true);
+  assert.equal(createTransitRecordingState().complete, false);
+
+  const finish = state => observe(observe(state, turns[131]), turns[132]).recording.complete;
+  for (const changes of [
+    { recording: false }, { hasStatus: false }, { acceptsInput: false },
+    { presentation: null }, { eligible: false }, { statusLocation: "Tube Station" },
+  ]) {
+    assert.equal(finish(observe(started, turns[130], changes)), false, JSON.stringify(changes));
+  }
+  assert.equal(finish(observe(observe(started, turns[130], { hasStatus: false }), turns[130])), false);
+  assert.equal(finish(observe(observe(beforeStart, turns[129], { recording: false }), turns[130])), false);
+  assert.equal(finish(observe(observe(beforeStart, turns[129], { presentation: null }), turns[130])), false);
+  const arrivalWithRecord = addTransitLeaves(turns[129], ...turns[130].presentation.lines.slice(3, 7).map(line => line.text));
+  assert.equal(finish(observe(observe(beforeStart, arrivalWithRecord), turns[130])), false);
+  const departureAfterArrival = addTransitLeaves(turns[130], "The doors of the brown tubecar slide shut, and it glides out of the station.");
+  assert.equal(finish(observe(started, departureAfterArrival)), false);
+
+  const half = "WARNING: Record buffer is now half-full.";
+  const full = "WARNING: Record buffer full. Auto-deactivation of record feature.";
+  assert.equal(finish(observe(started, addTransitLeaves(turns[130], half))), true);
+  assert.equal(finish(observe(started, addTransitLeaves(turns[130], full))), false);
+  assert.equal(observe(observe(arrived, addTransitLeaves(turns[131], full)), turns[132]).recording.complete, false);
+  assert.equal(observe(exited, addTransitLeaves(turns[132], full)).recording.complete, false);
+  assert.equal(observe(exited, turns[132], { recording: true }).recording.complete, false);
+  const noExplicitStop = editTransitTurn(turns[132], lines => { lines.splice(1, 1); });
+  assert.equal(observe(exited, noExplicitStop).recording.complete, false);
+  assert.equal(observe(observe(arrived, turns[131], { recording: false }), turns[132]).recording.complete, false);
+
+  const nonrecorded = [turns[129], turns[130], turns[131], turns[132]].reduce(
+    (state, turn) => observe(state, turn, { recording: false }), beforeStart,
+  );
+  assert.equal(nonrecorded.recording.complete, false);
+  const platformTurns = probes[0].observations;
+  const platform = observe(initial, platformTurns[9], { priorRoomId: "ELM-AND-UNIVERSITY" });
+  assert.equal(platformTurns.slice(10, 18).reduce((state, turn) => observe(state, turn), platform).recording.complete, false);
 });

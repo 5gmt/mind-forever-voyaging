@@ -56,7 +56,7 @@ CLIが使えないレビュー環境では、同じhead /baseの全差分分類�
 1. PRの最新head SHAとtarget branchの最新base SHAを確認し、headがbaseを含むことを確認する。
 2. Actionsの `CI` → `Run workflow` でPRのbranchを選び、40桁の `head_sha` /`base_sha` を入力する。
 3. 証拠が必要なときは容量と監査日程を確認して `save_evidence=true` を指定する。通常はfalse。
-4. `Full CI <head> / <base>` というrun名、全7群と `ci-gate` の成功を確認し、受入確認コマンドを実行する。
+4. `Full CI <head> / <base>` というrun名を確認し、受入確認コマンドで同一run / attemptの全9群と `ci-gate` の成功を確認する。
 
 ```sh
 gh workflow run ci.yml --ref PR_BRANCH \
@@ -72,7 +72,7 @@ ForkのPRはfast検証まで行えるが、手動Fullはbase repository内のレ
 
 ## ブラウザー検証の分配
 
-完全検証は `verify` の成功後、独立した7 runnerで実行する。
+完全検証は `verify` の成功後、独立した9 runnerで実行する。
 各runnerの `workers: 1`、`fullyParallel: false`、`retries: 0` は従来どおりである。
 同じ自然セッションの途中を分割したり、既存assertionを省略したりしない。
 
@@ -85,9 +85,12 @@ ForkのPRはfast検証まで行えるが、手動Fullはbase repository内のレ
 | cinema-narrow | `cinema-narrow.spec.ts`。390px正例3件 | 3 | 約8分 |
 | home-desktop | `home-fieldwork.spec.ts`。正例3件、自然負例2件、controlled 3件 | 8 | H3の最終手動Fullで記録 |
 | home-narrow | `home-narrow.spec.ts`。390px正例3件 | 3 | H3の最終手動Fullで記録 |
+| transit-desktop | `transit-fieldwork.spec.ts`。正例3件、自然負例2件、controlled 3件 | 8 | T3の最終手動Fullで記録 |
+| transit-narrow | `transit-narrow.spec.ts`。390px正例3件 | 3 | T3の最終手動Fullで記録 |
 
-既存5群の時間は分散前のログから求めた参考値である。
-既存73件とHomeの11件を合わせた84件のテストIDを各群と照合し、欠落と重複があれば `verify` を失敗させる。
+表の上5群の時間は分散前のログから求めた参考値である。
+既存84件と交通の11件を合わせた95件を含め、Playwrightが列挙する全テストIDを各群の一覧と照合する。
+欠落か重複があれば `verify` は失敗する。
 ブラウザーjobの上限は全群35分である。
 Matrix の `fail-fast` は無効にして他群の診断結果も得る。
 映画館の自然経路は96送信または94送信の全体を一群に所属させ、途中分割や保存状態からの再開をしない。
@@ -98,7 +101,7 @@ node --test tests/ci/*.test.mjs
 bash scripts/lint-workflows.sh
 node scripts/ci-e2e.mjs --check
 node scripts/ci-e2e.mjs church
-# power / remaining / cinema-desktop / cinema-narrow / home-desktop / home-narrow も同じ形式。
+# ほかの群も群名を引数に指定する。
 # 従来の npm run test:e2e は全件を実行する。
 ```
 
@@ -110,7 +113,7 @@ node scripts/ci-e2e.mjs church
 
 1. 保存容量を確認し、監査担当者が1日以内に確認できる時点を選ぶ。他リポジトリとPackagesもartifact枠を使う。
 2. 上記の最終Fullを `save_evidence=true` で起動する。
-3. 同一成功run /attemptの7群すべてを取得する。名前は `playwright-<group>-<runId>-<runAttempt>`。
+3. 同一成功run / attemptの全9群のZIPを取得する。名前は `playwright-<group>-<runId>-<runAttempt>`。
 4. 各ZIPの `ci-provenance.json` の `commit` /`base` /`runId` /`runAttempt` /`group` をレビュー対象とartifact名に照合する。
 5. 受入記録の群別対応表からJSON /PNG /TXTとpath添付の実体を監査し、実expiryを記録する。期限内に監査できなければ先に退避する。
 

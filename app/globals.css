@@ -4684,6 +4684,11 @@ summary:focus-visible {
 
   .fieldwork-drawer .fieldwork-checklist ol {
     max-height: none;
+    padding-block-end: 2px;
+  }
+
+  .fieldwork-drawer .fieldwork-checklist li:last-child {
+    scroll-margin-block-end: 4px;
   }
 
   .fieldwork-drawer .navigator-heading,
@@ -4851,4 +4856,49 @@ summary:focus-visible {
   letter-spacing: normal;
   text-transform: none;
   margin: 6px 0;
+}
+
+.transit-controls {
+  margin-top: 0.4rem;
+  padding: 0.5rem 0.65rem;
+  border: 1px solid var(--line);
+}
+
+.transit-controls p,
+.transit-guidance,
+.transit-complete-notice {
+  color: var(--paper);
+  font-size: 0.82rem;
+  line-height: 1.5;
+}
+
+.transit-controls p {
+  margin: 0 0 0.35rem;
+}
+
+.transit-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+}
+
+.transit-actions button {
+  min-height: 44px;
+  padding: 0.4rem 0.65rem;
+  border: 1px solid var(--line-strong);
+  background: #081410;
+  color: var(--paper);
+  cursor: pointer;
+  font: inherit;
+}
+
+.transit-guidance summary {
+  display: list-item;
+  min-height: 44px;
+  padding-block: 0.65rem;
+  cursor: pointer;
+}
+
+.transit-guidance p {
+  margin: 0.3rem 0;
 }

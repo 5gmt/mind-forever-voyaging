@@ -716,6 +716,83 @@ const HOME_OBSERVED_STORY_CATALOG = [
 type HomeStoryContentId = `part1.simulation.home.${typeof HOME_OBSERVED_STORY_CATALOG[number][0]}`;
 
 
+// T2-approved leaves from the adopted Release 79 transit observations.
+// The English sign lines retain their exact indentation for matching.
+const TRANSIT_OBSERVED_STORY_CATALOG = [
+  ["ELM-AND-PARK", ["SW", "SOUTHWEST"], [
+    ["elm-park-heading", "Elm & Park", localizeSimulationPlace("ja", "Elm & Park"), "title"],
+    ["elm-park-crowded", "This is the intersection of the north-south Park Street and the east-west Elm Street. A park entrance is on the northeast corner, and large, old-fashioned edifices occupy the other three corners of the intersection. The sidewalks and street are crowded with people.", "ここは南北に走るパーク通りと東西に走るエルム通りの交差点だ。北東の角には公園の入口があり、残る三つの角には古風な大建築が建っている。歩道も車道も人で混み合っている。"],
+  ]],
+  ["ELM-AND-UNIVERSITY", ["W", "WEST"], [
+    ["university-street-heading", "Elm & University", localizeSimulationPlace("ja", "Elm & University"), "title"],
+    ["university-street", "University Avenue forks off to the northwest, meandering into the campus which spans the north side of Elm Street here. A tall apartment complex is on the south side of the street. The top of some steps indicate an entrance to the Tubes.", "ユニバーシティ大通りが北西へ枝分かれし、このあたりではエルム通りの北側に広がるキャンパスの中へ、曲がりくねって延びている。通りの南側には高層の集合住宅がある。階段の上端が、地下交通網チューブへの入口の目印になっている。"],
+  ]],
+  ["TUBE-AT-UNIVERSITY", ["DOWN"], [
+    ["university-heading", "Tube Station", "大学前チューブ駅", "title"],
+    ["university-platform", "You are on a platform between two sets of tracks which lie to the northwest and southeast. On the wall is a brown sign which reads:", "北西側と南東側の線路に挟まれたホームにいる。壁の茶色い看板には、こうある。"],
+    ["university-sign-streets", "  Elm Street and University Avenue", "\u00a0".repeat(2) + "エルム通りとユニバーシティ大通り"],
+    ["university-sign-campus", "            (Rockvil U)", "\u00a0".repeat(12) + "（ロックヴィル大学）"],
+    ["university-sign-terminus", "     (Brown Tubeline Terminus)", "\u00a0".repeat(5) + "（ブラウン線終点）"],
+    ["university-stairs", "A stairway leads up out of the station.", "駅の外へ出る上り階段がある。"],
+  ]],
+  ["TUBE-AT-UNIVERSITY", ["WAIT FOR 1 MINUTE"], [
+    ["university-wait", "Time passes...", "時間が過ぎていく……"],
+    ["university-car-arrives", "A brown tubecar, marked \"University\" whooshes into the station on the southeast set of tracks. As the sign changes to \"Airport,\" the doors open and people begin boarding and debarking.", "「大学前」と表示したブラウン線の車両が、南東側の線路を勢いよくホームに入ってくる。行先表示が「空港」に変わると扉が開き、人々が乗り降りを始める。"],
+    ["university-car-departs", "The doors of the brown tubecar slide shut, and it glides out of the station in the same direction that it came from.", "ブラウン線の車両の扉がすっと閉まり、車両は来た方へ滑るように駅を出ていく。"],
+  ]],
+  ["TUBE-AT-UNIVERSITY", ["IN"], [
+    ["university-in-refused", "There's no train here at the moment.", "いま、ここに列車は来ていない。"],
+  ]],
+  ["TUBE-AT-UNIVERSITY", ["RECORD"], [
+    ["university-record-on", "Record feature activated.", "記録機能を起動しました。"],
+  ]],
+  ["TUBE-AT-UNIVERSITY", ["RECORD OFF"], [
+    ["university-record-off", "Record feature deactivated.", "記録機能を停止しました。"],
+  ]],
+  ["BROWN-TUBECAR", ["IN"], [
+    ["brown-car-heading", "Tubecar", "ブラウン線の車内", "title"],
+    ["brown-car-open", "This is a typical tubecar, clean and free of graffiti. The doors of the car are open.", "よくあるチューブの車両だ。車内はきれいで、落書きもない。扉は開いている。"],
+  ]],
+  ["BROWN-TUBECAR", ["WAIT FOR 1 MINUTE"], [
+    ["brown-wait", "Time passes...", "時間が過ぎていく……"],
+    ["brown-departs-university", "The doors of the brown tubecar slide shut, and it glides out of the station in the same direction that it came from.", "ブラウン線の車両の扉がすっと閉まり、車両は来た方へ滑るように駅を出ていく。"],
+    ["brown-arrival", "The tubecar glides into a station, and you can make out a sign reading:", "車両が滑るように駅に入り、看板の文字が見えてくる。"],
+    ["brown-junction-sign-terminal", "          Skybus Terminal", "\u00a0".repeat(10) + "スカイバス・ターミナル"],
+    ["brown-junction-sign-transfer", "  (Transfer Between Brown and Red)", "\u00a0".repeat(2) + "（ブラウン線とレッド線の乗り換え）"],
+    ["brown-junction-doors-open", "The car comes to a stop and the doors slide open.", "車両が止まり、扉がすっと開く。"],
+  ]],
+  ["BROWN-TUBECAR", ["RECORD"], [
+    ["brown-record-on", "Record feature activated.", "記録機能を起動しました。"],
+  ]],
+  ["BROWN-TUBECAR", ["OUT"], [
+    ["brown-out-refused", "You can't leave the tubecar between stations!", "駅と駅のあいだでは車両から降りられない！"],
+  ]],
+  ["TUBE-JUNCTION", ["OUT"], [
+    ["junction-heading", "Tube Station", "ジャンクション駅", "title"],
+    ["junction-platform", "You are on a central platform between four sets of tracks. On the wall is a sign, in brown and red:", "4本の線路に囲まれた中央ホームにいる。壁の茶色と赤の看板には、こうある。"],
+    ["junction-sign-terminal", "          Skybus Terminal", "\u00a0".repeat(10) + "スカイバス・ターミナル"],
+    ["junction-sign-transfer", "  (Transfer Between Brown and Red)", "\u00a0".repeat(2) + "（ブラウン線とレッド線の乗り換え）"],
+    ["junction-tracks", "Tracks for the Brownline tubecars lie to the southeast and northwest. Another pair of tracks, for the Redline, lie down some steps to the southwest and northeast. A stairway leads up out of the station.", "ブラウン線の線路は南東と北西にある。階段を少し下りると、南西と北東にレッド線の線路がある。駅の外へは階段を上る。"],
+    ["junction-car-waiting", "A tubecar is sitting on the tracks to the southeast.", "南東側の線路に車両が停まっている。"],
+  ]],
+  ["TUBE-JUNCTION", ["RECORD OFF"], [
+    ["junction-record-off", "Record feature deactivated.", "記録機能を停止しました。"],
+    ["junction-car-departs", "The doors of the brown tubecar slide shut, and it glides out of the station.", "ブラウン線の車両の扉がすっと閉まり、車両は滑るように駅を出ていく。"],
+  ]],
+  ["SKYBUS-TERMINAL", ["UP"], [
+    ["skybus-heading", "Skybus Terminal", "スカイバス・ターミナル", "title"],
+    ["skybus-terminal", "This is part of the Commuter Skybus System (CSS), built during the 2010's by the now-defunct Federal Energy Independence Agency. Skybuses depart from this terminal for many suburban points. The boarding platforms lie to the northwest, and the exit to the street is southeast. A stairway leads downward.", "ここは通勤用スカイバス網（CSS）の施設だ。いまは廃止された連邦エネルギー自立庁が2010年代に建設した。このターミナルから、郊外の各地へスカイバスが出る。乗り場は北西にあり、通りへの出口は南東にある。下へ通じる階段がある。"],
+  ]],
+  ["MAIN-AND-KENNEDY", ["SE", "SOUTHEAST"], [
+    ["main-kennedy-heading", "Main & Kennedy", localizeSimulationPlace("ja", "Main & Kennedy"), "title"],
+  ]],
+  ["KENNEDY-PARK", ["SW", "SOUTHWEST"], [
+    ["kennedy-park-heading", "Kennedy Park", localizeSimulationPlace("ja", "Kennedy Park"), "title"],
+  ]],
+] as const;
+
+type TransitStoryContentId = `part1.simulation.transit.${typeof TRANSIT_OBSERVED_STORY_CATALOG[number][2][number][0]}`;
+
 // Intentionally tiny and exact: this PoC only presents deterministic translations
 // of the canonical opening. Anything not listed remains verbatim English.
 const OPENING_TRANSLATIONS: ReadonlyArray<readonly [string | RegExp, string]> = [
@@ -735,6 +812,7 @@ export const localizeStoryTranscript = (rawEnglish: string, locale: Locale) => {
 
 export type StoryContentId =
   | HomeStoryContentId
+  | TransitStoryContentId
   | "part1.initial.incoming-message"
   | "part1.initial.release"
   | "part1.initial.communications"
@@ -1334,3 +1412,17 @@ for (const [id, room, commands, leaf, text, kind] of HOME_OBSERVED_STORY_CATALOG
 
 export const observedHomeLeafTranslation = (leaf: string, locale: Locale, command: string, room?: string) =>
   locale === "ja" && room ? HOME_OBSERVED_STORY_INDEX.get(`${room}\u0000${command.toUpperCase()}\u0000${leaf}`) : undefined;
+
+const TRANSIT_OBSERVED_STORY_INDEX = new Map<string, ObservedStoryTranslation>();
+for (const [room, commands, leaves] of TRANSIT_OBSERVED_STORY_CATALOG) {
+  for (const command of commands) {
+    for (const [id, leaf, text, kind] of leaves) {
+      const identity = `${room}\u0000${command}\u0000${leaf}`;
+      if (TRANSIT_OBSERVED_STORY_INDEX.has(identity)) throw new Error(`Duplicate observed transit story identity: ${identity}`);
+      TRANSIT_OBSERVED_STORY_INDEX.set(identity, { contentId: `part1.simulation.transit.${id}`, text, kind });
+    }
+  }
+}
+
+export const observedTransitLeafTranslation = (leaf: string, command: string, room: string) =>
+  TRANSIT_OBSERVED_STORY_INDEX.get(`${room}\u0000${command.toUpperCase()}\u0000${leaf}`);

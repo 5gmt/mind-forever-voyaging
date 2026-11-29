@@ -386,6 +386,7 @@ export async function acceptHomeMilestone(page: Page, controls: Controls, testIn
   await attachEvidence(testInfo, "home-runtime-observations", JSON.stringify({ provenance: "fresh Release 79, observed live bridge v3 and actual commands", startedAt,
     finishedAt: new Date().toISOString(), controls, viewport: page.viewportSize(), recordHome, prefixInputId, trace, turns, warnings,
     clock: narrow ? "The narrow window emits no time or date." : "Raw time/date in turn status.", checklist: assisted ? recordHome ? 8 : 7 : null }));
+  return { frame, presentation, canonical, input, blocks, send, locale, snapshot, rawTrace };
 }
 
 
