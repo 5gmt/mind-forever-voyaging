@@ -80,6 +80,47 @@ Chromium 151.0.7922.34 の自然経路では、デスクトップの Guided が2
 自然経路の入力 ID、最終状態、43組の添付を再照合した。
 本番ビルド、単体60件、型検査、lint、CI 制御15件、95件の配分、原作のチェックサムも再確認した。
 
+## 初回 Full CI の障害と再検証
+
+初回 Full の attempt 1 は、head `9b6eaeb44dbc97da019383672adb2bb1dbfc9e88`、base `c217b1f105db55ee66df3bc0a2b05eec9bfbfe5e` で実行した。
+`home-desktop` は7件成功・1件失敗、`transit-desktop` は35分のジョブ上限で打ち切られた。 [Full CI #46256992303](https://github.com/5gmt/mind-forever-voyaging/actions/runs/46256992303)
+
+### Home Actions の本文
+
+失敗した Home Actions は5.4分で、居間の `RECORD` 応答を確認する箇所で停止した。
+同じターンで Jill が本を取りソファで読み始める一文が出て、DOM は原文と `lang="en"` を返していた。
+この一文は原作の時刻に応じた割込みで、承認済みの訳文は居間の `LOOK` に適用される。
+テストの期待値が原文だけをキーにしていたため、録画開始時にも日本語を要求していた。 [ジョブログ](https://github.com/5gmt/mind-forever-voyaging/actions/runs/46256992303/job/141328322823) [英日文案](home-copy-packet.md) [原作の割込み](../source/interrupts.zil)
+
+文案の原文・観測時の部屋・実際のコマンドから期待値を引き、本文と `lang` の両方を引き続き検証する。
+既存の単体テストと Home の履歴制御試験で、同じ原文を伴う `RECORD` と `LOOK` を比較した。
+制御試験では前者の英語と後者の日本語を照合した。
+修正後の Home Actions の自然経路はローカルの静的 export で215.7秒、111送信で公園に帰着し、補助8/9を確認した。
+
+失敗ジョブは artifact #15309431649（956,610,190 bytes）を保存した。
+GitHub コネクタの512 MiB上限と実行環境の直接接続制限により、ZIP 内の失敗 trace は未確認。
+原因の特定にはジョブログの呼び出し位置・DOM 出力、文案、単体テストと制御試験による再現を用いた。 [home-desktop の artifact](https://github.com/5gmt/mind-forever-voyaging/actions/runs/46256992303/artifacts/15309431649)
+
+### Transit Guided の実行時間
+
+同じ Full の `transit-desktop` では、Classic が5.9分で成功し、Guided が9.8分と記録されて失敗した。
+Actions は8.7分、非録画経路は7.7分で成功した。
+Playwright が失敗の詳細を出力する前にジョブの35分上限に達し、`transit-desktop` の artifact は作成されなかった。
+Playwright の表示時間には後処理も含まれるため、9.8分の表示だけでは Guided の失敗箇所を確定できない。 [ジョブログ](https://github.com/5gmt/mind-forever-voyaging/actions/runs/46256992303/job/141328322811)
+
+修正前のローカル単独実行は開発サーバーと失敗時 trace 保存を使用し、先行111送信から録画中の Junction 到着まで進んだ。
+到着時の3回目の言語チェックポイントで、テストの540秒上限とローカルのディスク枯渇（`ENOSPC`）を記録した。
+この実行ではローカルのディスク枯渇と時間超過が重なった。
+
+空き容量のある別領域で、修正後の Guided だけを開発サーバーと同じ trace 設定で再実行した。
+現行の540秒上限で通過し、Playwright の表示は8.8分、保存した観測の開始から終了までは523.8秒だった。
+先行111送信を含む136送信で公園に帰着し、補助9/9と18組のチェックポイントを確認した。
+この単独実行は Node.js 24.19.0 を使用した。初回 Full の Node.js は22.23.5だった。
+
+承認に従い `transit-desktop` のジョブ上限を45分とし、他の8群は35分とした。
+個別テストは既存の上限、再試行0回、既存の証拠保存条件で実行する。
+本番ビルド、単体60件、CI 制御16件、ブラウザー95件の配分、lint、型検査、原作のチェックサムを確認した。
+
 ## 最終 CI と独立監査
 
 独立 Sol の通常レビュー後、最終 head と base を指定して手動 Full を実行する。

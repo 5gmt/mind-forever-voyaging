@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { execFileSync } from "node:child_process";
@@ -114,4 +114,12 @@ test("partition covers each test once and includes newly added specs", () => {
   assert.doesNotThrow(() => assertPartition(all, [[all[0]], [all[1]]]));
   assert.throws(() => assertPartition(all, [[all[0]]]));
   assert.throws(() => assertPartition(all, [[all[0]], [all[0]], [all[1]]]));
+});
+
+test("only transit-desktop gets a 45-minute Full browser job", () => {
+  const workflow = readFileSync(new URL("../../.github/workflows/ci.yml", import.meta.url), "utf8");
+  const browserJob = workflow.match(/^ {2}browser-e2e:\n([\s\S]*?)(?=^ {2}\S)/m)?.[1];
+  assert.ok(browserJob);
+  const limit = browserJob.match(/^ {4}timeout-minutes: (.+)$/m)?.[1];
+  assert.equal(limit, "${{ matrix.group == 'transit-desktop' && 45 || 35 }}");
 });

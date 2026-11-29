@@ -171,10 +171,11 @@ T1 の最終 Full は **57 unit /84 browser /15 CI制御**、既存7群が成功
 
 - 計画PRは説明文書のみのDocs分類でFast。T1 fixtureとT2 packetはFull分類。開発者の一律ローカルFullは要求せず、Solが修正確定後のhead/baseで手動Fullを起動する。
 - T3では111送信を越す新規自然経路をremaining / home群へ積み増さず、`transit-desktop` / `transit-narrow` を追加して **9群** とする。既存7群の所有specを変えない。群追加はwall-clock対策であり、runner-minutesやusage削減と呼ばない。
-- `scripts/ci-e2e.mjs`、`.github/workflows/ci.yml`、`tests/ci/policy.test.mjs` / `readiness.test.mjs` を同期する。`transit-fieldwork.spec.ts` → transit-desktop、`transit-narrow.spec.ts` → transit-narrow。未知specはremaining、全件列挙による欠落/重複拒否、1 worker / retry 0 / 各35分、開始・終了head/base guardを保持する。
+- `scripts/ci-e2e.mjs`、`.github/workflows/ci.yml`、`tests/ci/policy.test.mjs` / `readiness.test.mjs` を同期する。`transit-fieldwork.spec.ts` → transit-desktop、`transit-narrow.spec.ts` → transit-narrow。未知specはremainingに割り当て、全件列挙で欠落と重複を拒否する。各群1 worker、retry 0とし、開始時と終了時にhead / baseを照合する。
 - Readinessは同一run / attemptの9群すべてを要求し、新群欠落・失敗・skip、過去7群だけの成功を拒否する。T3 の AGENTS / CI運用 / status / 本計画 / 受入記録を9群に同期する。
 - 最終Fullは `save_evidence=true`。起動前に容量と1日以内の監査予定を確認する。旧保護artifactを無断削除せず、容量不足なら別の明示的保守で解決する。成功後に証拠のためだけの重複Fullをしない。
 - Workが同一成功run / attemptの **全9 ZIP** のbytes / digest / CRC、`ci-provenance.json` のhead / base / runId / runAttempt / group、索引と添付実体を独立監査する。通常Fullは保存なし。既に監査済みの不変artifactを理由なく再取得しない。
-- T3の各群 / 全体時間、artifact容量を実測して記録する。35分超過見込みは事前に配分を再検討し、timeout延長、retry、assertion・添付省略で隠さない。証拠の重複除去やコメント起動は別保守のままにする。
+- T3の各群の所要時間、Full全体の所要時間、artifact容量を実測して記録する。初回のFullでは `transit-desktop` が35分のjob上限に達したため、承認を得て同群の上限を45分にした。他の8群の上限は35分とする。[初回Full](https://github.com/5gmt/mind-forever-voyaging/actions/runs/46256992303)
+- 各群が上限を超える見込みなら配分を再検討する。retry、assertionや添付の省略で補わない。証拠の重複除去やコメント起動は別保守のままにする。
 
 実saved-game RESTORE、実screen reader音声、原作の正式九課題評価と帰還、全路線、後続年の自然完走、本番配備は今回の受入対象外と明記する。T1の成功採択とT2承認の範囲内の修正はSolで完結させ、採択経路・canonical authority・history/recovery/accessibility・observation/rendering境界・完成条件を変える場合だけWorkへ戻す。

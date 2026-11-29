@@ -2955,6 +2955,8 @@ test("keeps newly approved cinema return aliases scoped to their observed rooms"
 });
 
 test("projects approved home leaves by exact command and stored observation room", async () => {
+  const { readHomeCopy } = await import("./e2e/home-copy-expectations.ts");
+  const expectedCopy = await readHomeCopy();
   const data = JSON.parse(await readFile(new URL("./fixtures/parchment-home-runtime-observed.json", import.meta.url), "utf8"));
   const packet = await readFile(new URL("../docs/home-copy-packet.md", import.meta.url), "utf8");
   const section = packet.split("## 初回2041年の原作本文")[1].split("## 既承認")[0];
@@ -2973,6 +2975,7 @@ test("projects approved home leaves by exact command and stored observation room
       assert.equal(turn.roomId, room[0]);
       assert.equal(turn.presentation.lines[line].text, english[0]);
       assert.ok(commands.includes(turn.command.toUpperCase()));
+      assert.equal(expectedCopy(english[0], turn.roomId, turn.command), japanese[0], reference);
       const block = render(turn).find(({ sourceLines }) => sourceLines.length === 1 && sourceLines[0] === Number(line));
       assert.equal(block?.text, japanese[0], reference);
       assert.equal(block?.contentId, "part1.simulation.home." + id[0]);
@@ -2992,6 +2995,22 @@ test("projects approved home leaves by exact command and stored observation room
   const generic = structuredClone(target);
   generic.presentation.lines[0].text = ">OPEN DOOR";
   assert.ok(render(generic).some(({ text }) => text === "The door opens."));
+
+  const recordedLook = sessions.S2.observations[103];
+  const readingLine = recordedLook.presentation.lines[8];
+  const readingTranslation = "ジルが本を手に取り、ソファに腰を下ろして読み始める。";
+  const recordingStarted = structuredClone(sessions.S2.observations[102]);
+  const recordingPresentation = recordingStarted.presentation;
+  // Full CI observed this timed interrupt on RECORD. Reuse the fixture leaf
+  // to reproduce the command boundary without depending on the story clock.
+  recordingPresentation.lines.splice(-1, 0, readingLine, recordedLook.presentation.lines[9]);
+  recordingPresentation.terminalLine = recordingPresentation.activeInput.line = recordingPresentation.lines.length - 1;
+  const readingBlock = (turn) => render(turn).find(({ canonicalText }) => canonicalText === readingLine.text);
+  assert.equal(readingBlock(recordingStarted)?.text, readingLine.text);
+  assert.equal(expectedCopy(readingLine.text, recordingStarted.roomId, recordingStarted.command), undefined);
+  assert.equal(readingBlock(recordedLook)?.text, readingTranslation);
+  assert.equal(expectedCopy(readingLine.text, recordedLook.roomId, recordedLook.command), readingTranslation);
+  assert.equal(expectedCopy(readingLine.text, "PARKVIEW-HALL", recordedLook.command), undefined);
   assert.equal(localizeSimulationPlace("ja", "Living Room"), "Living Room");
   assert.equal(localizeSimulationPlace("ja", "Living Room", true), "居間");
 });

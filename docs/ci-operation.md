@@ -91,7 +91,7 @@ ForkのPRはfast検証まで行えるが、手動Fullはbase repository内のレ
 表の上5群の時間は分散前のログから求めた参考値である。
 既存84件と交通の11件を合わせた95件を含め、Playwrightが列挙する全テストIDを各群の一覧と照合する。
 欠落か重複があれば `verify` は失敗する。
-ブラウザーjobの上限は全群35分である。
+ブラウザーjobの上限は `transit-desktop` が45分、ほかの8群が35分である。
 Matrix の `fail-fast` は無効にして他群の診断結果も得る。
 映画館の自然経路は96送信または94送信の全体を一群に所属させ、途中分割や保存状態からの再開をしない。
 映画の5群化後の件数、browser step /job /全体時間、retry /skip、通常artifact数の実測は [PR #118](https://github.com/5gmt/mind-forever-voyaging/pull/118) の最終head検証欄を正本とする。
