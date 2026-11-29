@@ -7,7 +7,7 @@
 **Architecture:** 既存2a+2bとexact observed-leaf catalogを使う。同名の駅・車両についてだけ、新しいraw turnと直前の確実な観測を使う限定adapterを追加し、観測時scopeをhistoryに保存する。運行時計や車両位置を独自にシミュレートしない。
 **Tech Stack:** Next.js / React / TypeScript、Release 79 / Parchment、bridge-v3、Node test runner、Playwright / Chromium。
 **Spec:** 本書の「選定」「候補経路と採択gate」「観測と操作の契約」「受入境界」。[憲章](../../PROJECT_CHARTER.md)、[AGENTS.md](../../AGENTS.md)、[CI運用](../ci-operation.md)を保持する。
-**Status:** #131 は失敗証拠と Work の設計判断を収録してマージ済み。[交通候補Aの再実測](../transit-runtime-evidence.md#候補-a-の実測)で111入力を保持した新規2セッションが、録画中のJunction到着・降車、明示OFF、公園帰着まで完走した。別probesと看板構造の実測を提出し、独立Solの成功採択と最終Fullを待つ。T2とT3は保留。
+**Status:** T1 は交通候補 A、有限待機と観測・操作契約を独立 Sol が採択し、[PR #132](https://github.com/5gmt/mind-forever-voyaging/pull/132) が `ec40d4478afdc752b1fb9e90cc739fb0cb15961b` でマージされた。[T2 の英日 copy packet](../transit-copy-packet.md) を提出し、独立 Sol の文言承認と最終 Full・readiness を待つ。T3 は T2 のマージ後に開始する。
 **Baseline:** Homeの[PR #126](https://github.com/5gmt/mind-forever-voyaging/pull/126)、merge `76f2c438e69a81d13dfba6c8fa2ab42b5598f4b9`。実行時には最新target branch `codex/modern-amfv` を含める。
 **Execution root:** [#29](https://github.com/5gmt/mind-forever-voyaging/issues/29)。2026-11-28 JSTのownerによる次期milestone設計・タスク作成依頼に基づく。
 
@@ -124,7 +124,7 @@ Full / auto-deactivation、途中OFF、missing status / 不安定input、未知�
 
 初回フォーム試行は131送信目で停止した。先行111送信、実乗車、録画開始、Junction 到着と開扉までは [失敗 fixture](../../tests/fixtures/parchment-transit-runtime-failure.json) に残した。到着後の録画継続を満たさないため、第二試行、別 probes、降車・帰着、成功 fixture と成功回帰は保留した。
 
-[交通候補A](../transit-recording-window-decision.md) のフォームと現行UI併用が各136入力で完走した。発車確認後の2回、録画後の1回を、それぞれ別の入力として観測した。旧失敗fixtureは保持した。採取側で旧地図ラベルを待って止まった最初の試行も別fixtureに保存した。Localized hostではカタログの試験値で看板の行順と字下げを確認した。合否条件・操作契約の採択はSolのレビューを待つ。
+[交通候補A](../transit-recording-window-decision.md) のフォームと現行UI併用が各136入力で完走した。発車確認後の2回、録画後の1回を、それぞれ別の入力として観測した。旧失敗fixtureは保持した。採取側で旧地図ラベルを待って止まった最初の試行も別fixtureに保存した。Localized hostではカタログの試験値で看板の行順と字下げを確認した。Sol は候補 A と観測・操作契約を採択した。看板の制御試験は既存の方式で字下げを保持できることの確認であり、実際に接続した文言と履歴・言語のブラウザー検証は T3 が担う。 [T1 採択](https://github.com/5gmt/mind-forever-voyaging/pull/132#pullrequestreview-6098290460) [最終確認](https://github.com/5gmt/mind-forever-voyaging/pull/132#pullrequestreview-6101515121) [Full CI](https://github.com/5gmt/mind-forever-voyaging/actions/runs/46217567010)
 
 **Files:** Create `scripts/capture-transit-runtime.mjs`, `tests/fixtures/parchment-transit-runtime-observed.json`, `docs/transit-runtime-evidence.md`。旧試行の失敗は `tests/fixtures/parchment-transit-runtime-failure.json` に保持し、候補Aの途中記録は別ファイルに保存する。Modify `tests/rendered-html.test.mjs`、本計画、`PROJECT_STATUS.md`。
 **Consumes:** Homeの採択fixture / capture手順と本書の候補。**Produces:** 2以上の `sessions` と別 `probes`、全submittedCommands、stable bridge lines/runs/status/input、実UI method、roomの根拠、録画窓、時刻とwait回数、成功/失敗区分。既存fixture形式を再利用し、交通特有のidentity evidenceを文書化する。
@@ -135,17 +135,18 @@ Full / auto-deactivation、途中OFF、missing status / 不安定input、未知�
 - [x] Unit `retains two complete transit sessions after the accepted home prefix` を実fixtureで固定する。111 prefix、実command/input対応、停車と車内到着の別、録画ON/OFF、return、容量、負例をassertする。待機回数は実測した契約に従い、決め打ち総数のために観測を削らない。
 - [x] `node --test --test-name-pattern='transit sessions' tests/rendered-html.test.mjs`、適用checks、checksumを実行。必須/可変leaf、3 roomの同定根拠、DOWN/IN/OUT/UPの既存UI不足、copy候補、未検証境界を台帳へ残す。
 - [x] 失敗の実測と停止後の入力を `retains the transit capacity failure after the accepted home prefix` に固定し、[失敗実測](../transit-runtime-evidence.md) に記録する。
-- [ ] 独立Solが成功経路・有限待機・観測/操作契約を採択する。境界変更が必要ならWorkへ戻す。最新head/baseのFull / readinessを経てmergeし、T2を解除する。
+- [x] 独立Solが成功経路・有限待機・観測/操作契約を採択する。境界変更が必要ならWorkへ戻す。最新head/baseのFull / readinessを経てmergeし、T2を解除する。
 
 ### T2: 本文・駅・乗降支援copy
 
 **Files:** Create `docs/transit-copy-packet.md`。Modify本計画と `PROJECT_STATUS.md`。
 **Consumes:** 採択済みT1のexact leaf / observation ID / command / raw status。**Produces:** 原文、日本語、必須/optional/fallback、command / room / phase scope、visible label / accessible name / lang、map到着先と動的値の対応表。
 
-- [ ] 3 roomの本文・駅看板・移動イベント・拒否、Skybus地上出口、短時間wait、録画表示を原文に照合する。同文でもcommand / 観測時roomの境界を明示する。
-- [ ] T1成功採択後、発車確認後の2回の1分待機と録画開始を静的な英日案内へ含める。普通のWAITと区別し、自動待機・カウントダウン・残容量推定を追加しない。
-- [ ] 課題文とmap `transit`、駅と車両、入口到着と実乗車を区別する。専用5操作、main / companion、navigator / compass、live status、drawerの最終9/9説明まで監査する。既存共通copyは再利用し、変更が必要なら影響を明記する。
-- [ ] `git diff --check`、fixtureと全引用の対応、リンクを確認し、独立Solのcopy approval、Full / readinessを経てmergeする。Packetは実行入力としてFull分類を維持する。
+- [x] 3 roomの本文・駅看板・移動イベント・拒否、Skybus地上出口、短時間wait、録画表示を原文に照合する。同文でもcommand / 観測時roomの境界を明示する。
+- [x] T1成功採択後、発車確認後の2回の1分待機と録画開始を静的な英日案内へ含める。普通のWAITと区別し、自動待機・カウントダウン・残容量推定を追加しない。
+- [x] 課題文とmap `transit`、駅と車両、入口到着と実乗車を区別する。専用5操作、main / companion、navigator / compass、live status、drawerの最終9/9説明まで監査する。既存共通copyは再利用し、変更が必要なら影響を明記する。
+- [x] `git diff --check`、fixture と全引用の対応、リンク、地図・操作・読み上げの台帳を確認する。
+- [ ] 独立Solの copy approval、最終 Full / readiness を経て merge する。Packet は実行入力として Full 分類を維持する。
 
 ### T3: 観測・presentation・操作・受入
 
@@ -164,7 +165,9 @@ Full / auto-deactivation、途中OFF、missing status / 不安定input、未知�
 
 ## CIとレビュー負荷
 
-現baselineは **55 unit /84 browser /15 CI制御**。H3最終Full [46000628519](https://github.com/5gmt/mind-forever-voyaging/actions/runs/46000628519)の7群は全成功。Browser時間はchurch 15.6分 / power 11.2分 / remaining 16.4分 / cinema-desktop 14.6分 / cinema-narrow 8.7分 / home-desktop 22.0分 / home-narrow 12.1分。全7 ZIPは991,929,960 bytesでWork監査済み。この実測は将来の時間やアカウント空き容量を保証しない。
+T1 の最終 Full は **57 unit /84 browser /15 CI制御**、既存7群が成功した。 [T1 最終 Full](https://github.com/5gmt/mind-forever-voyaging/actions/runs/46217567010)
+
+計画時の baseline は **55 unit /84 browser /15 CI制御**。H3最終Full [46000628519](https://github.com/5gmt/mind-forever-voyaging/actions/runs/46000628519)の7群は全成功。Browser時間はchurch 15.6分 / power 11.2分 / remaining 16.4分 / cinema-desktop 14.6分 / cinema-narrow 8.7分 / home-desktop 22.0分 / home-narrow 12.1分。全7 ZIPは991,929,960 bytesでWork監査済み。この実測は将来の時間やアカウント空き容量を保証しない。
 
 - 計画PRは説明文書のみのDocs分類でFast。T1 fixtureとT2 packetはFull分類。開発者の一律ローカルFullは要求せず、Solが修正確定後のhead/baseで手動Fullを起動する。
 - T3では111送信を越す新規自然経路をremaining / home群へ積み増さず、`transit-desktop` / `transit-narrow` を追加して **9群** とする。既存7群の所有specを変えない。群追加はwall-clock対策であり、runner-minutesやusage削減と呼ばない。

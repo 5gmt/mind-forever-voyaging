@@ -100,14 +100,14 @@ PR更新とmerge後のpushは `CI fast` の短い検証を行い、Fullが必要
 
 次のmilestoneは **公共交通に実乗車して録画し、降車後Kennedy Parkへ戻る** こと。[Transit計画 PR #130](https://github.com/5gmt/mind-forever-voyaging/pull/130) は独立Solの採択後にマージ済み。[Transit計画](./docs/plans/2041-transit-fieldwork.md)
 T1 の最初のフォーム試行で、Home の111入力を保持し、Elm & University から Brownline に乗車して録画した。Skybus Terminal 側の Junction 到着と同じ入力で録画バッファが満杯になり、自動停止した。[失敗実測](./docs/transit-runtime-evidence.md)
-Workが承認した[交通候補A（発車後録画）](./docs/transit-recording-window-decision.md)は、111入力と先行録画窓を保持した新規2件で完走した。発車後に非録画で1分待機を2回送り、録画中のJunction到着と実降車、明示OFF、Kennedy Parkの通常入力を観測した。別probesと看板の制御試験を含め、T1の成功採択は独立Solのレビュー待ち。[候補Aの実測](./docs/transit-runtime-evidence.md#候補-a-の実測)
-公共交通の日本語copyと補助9/9は未実装・未受入。原作の正式評価とSimulationからの帰還は別の後続milestone候補とする。
+Work が承認した交通候補 A は、111入力と先行録画窓を保持した新規2件で完走した。発車後の非録画1分待機2回、録画中の Junction 到着と降車、明示 OFF、Kennedy Park の通常入力を確認した。T1 #127 は独立 Sol の採択と [PR #132](https://github.com/5gmt/mind-forever-voyaging/pull/132) のマージ（`ec40d4478afdc752b1fb9e90cc739fb0cb15961b`）を経て完了した。 [候補 A の実測](./docs/transit-runtime-evidence.md#候補-a-の実測) [最終確認](https://github.com/5gmt/mind-forever-voyaging/pull/132#pullrequestreview-6101515121)
+[T2 の英日 copy packet](./docs/transit-copy-packet.md) を提出し、独立 Sol の文言承認を待つ。公共交通の訳文、操作と補助9/9の production 受入は T3 が担う。原作の正式評価と Simulation からの帰還は後続候補。
 
 ## 基本的な作業順
 
-1. [PR #131](https://github.com/5gmt/mind-forever-voyaging/pull/131) の失敗証拠とWork判断はSolの文書差分レビューと[7群Full](https://github.com/5gmt/mind-forever-voyaging/actions/runs/46138318495)を経てマージ済み。[T1 #127](https://github.com/5gmt/mind-forever-voyaging/issues/127) の候補Aは別PRで2件の完走、別probes、看板構造を提出し、Solによる成功採択と最終Full・readinessを待つ。
-2. [T2 #128](https://github.com/5gmt/mind-forever-voyaging/issues/128): T1採択後、本文・駅/車両・map入口・専用操作・最終補助9/9表示の英日copy packetをSolが承認する。
-3. [T3 #129](https://github.com/5gmt/mind-forever-voyaging/issues/129): T1/T2後、限定観測adapter、presentation、操作と交通の補助実績を統合。Sol通常レビュー、最終Full、Work全体受入と全ZIP監査、merge・#29報告まで行う。
+1. [T1 #127](https://github.com/5gmt/mind-forever-voyaging/issues/127) は完了。旧経路の失敗証拠と Work 判断は [PR #131](https://github.com/5gmt/mind-forever-voyaging/pull/131)、採択した候補 A と別 probes は PR #132 にある。[T1 最終 Full](https://github.com/5gmt/mind-forever-voyaging/actions/runs/46217567010)
+2. [T2 #128](https://github.com/5gmt/mind-forever-voyaging/issues/128) の英日文言、看板、地図上の入口、専用操作と読み上げを Sol がレビューする。承認、最終 Full と readiness、マージの順に進める。
+3. [T3 #129](https://github.com/5gmt/mind-forever-voyaging/issues/129) は T2 のマージ後に開始し、限定観測、表示と操作、交通の補助実績を統合する。Sol の通常レビュー、最終 Full、Work の全体受入と全 ZIP 監査を経てマージし、#29 に報告する。
 
 Codex Cloud実装、通常PRは独立Chat Sol、最終統合だけWorkの分担を継続する。
 現CIは7群。T3で長い自然経路用にtransit-desktop / transit-narrowを追加し9群とする計画で、現時点では追加していない。
