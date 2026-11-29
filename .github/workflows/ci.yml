@@ -105,11 +105,11 @@ jobs:
     needs: [changes, verify]
     if: needs.changes.outputs.scope == 'full'
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: ${{ matrix.group == 'transit-desktop' && 45 || 35 }}
     strategy:
       fail-fast: false
       matrix:
-        group: [church, power, remaining, cinema-desktop, cinema-narrow, home-desktop, home-narrow]
+        group: [church, power, remaining, cinema-desktop, cinema-narrow, home-desktop, home-narrow, transit-desktop, transit-narrow]
 
     steps:
       - name: Checkout

@@ -7,7 +7,7 @@
 **Architecture:** 既存2a+2bとexact observed-leaf catalogを使う。同名の駅・車両についてだけ、新しいraw turnと直前の確実な観測を使う限定adapterを追加し、観測時scopeをhistoryに保存する。運行時計や車両位置を独自にシミュレートしない。
 **Tech Stack:** Next.js / React / TypeScript、Release 79 / Parchment、bridge-v3、Node test runner、Playwright / Chromium。
 **Spec:** 本書の「選定」「候補経路と採択gate」「観測と操作の契約」「受入境界」。[憲章](../../PROJECT_CHARTER.md)、[AGENTS.md](../../AGENTS.md)、[CI運用](../ci-operation.md)を保持する。
-**Status:** T1 は交通候補 A、有限待機と観測・操作契約を独立 Sol が採択し、[PR #132](https://github.com/5gmt/mind-forever-voyaging/pull/132) が `ec40d4478afdc752b1fb9e90cc739fb0cb15961b` でマージされた。[T2 の英日 copy packet](../transit-copy-packet.md) を提出し、独立 Sol の文言承認と最終 Full・readiness を待つ。T3 は T2 のマージ後に開始する。
+**Status:** T1 は交通候補 A、有限待機と観測・操作契約を独立 Sol が採択し、[PR #132](https://github.com/5gmt/mind-forever-voyaging/pull/132) が `ec40d4478afdc752b1fb9e90cc739fb0cb15961b` でマージされた。[T2 の英日文案](../transit-copy-packet.md)は[独立 Sol の最終承認](https://github.com/5gmt/mind-forever-voyaging/pull/133#pullrequestreview-6101657195)を経て、[PR #133](https://github.com/5gmt/mind-forever-voyaging/pull/133) の `c217b1f105db55ee66df3bc0a2b05eec9bfbfe5e` でマージされた。T3 は実装 PR の提出段階。[受入記録](../transit-fieldwork-acceptance.md)を参照。
 **Baseline:** Homeの[PR #126](https://github.com/5gmt/mind-forever-voyaging/pull/126)、merge `76f2c438e69a81d13dfba6c8fa2ab42b5598f4b9`。実行時には最新target branch `codex/modern-amfv` を含める。
 **Execution root:** [#29](https://github.com/5gmt/mind-forever-voyaging/issues/29)。2026-11-28 JSTのownerによる次期milestone設計・タスク作成依頼に基づく。
 
@@ -146,21 +146,21 @@ Full / auto-deactivation、途中OFF、missing status / 不安定input、未知�
 - [x] T1成功採択後、発車確認後の2回の1分待機と録画開始を静的な英日案内へ含める。普通のWAITと区別し、自動待機・カウントダウン・残容量推定を追加しない。
 - [x] 課題文とmap `transit`、駅と車両、入口到着と実乗車を区別する。専用5操作、main / companion、navigator / compass、live status、drawerの最終9/9説明まで監査する。既存共通copyは再利用し、変更が必要なら影響を明記する。
 - [x] `git diff --check`、fixture と全引用の対応、リンク、地図・操作・読み上げの台帳を確認する。
-- [ ] 独立Solの copy approval、最終 Full / readiness を経て merge する。Packet は実行入力として Full 分類を維持する。
+- [x] 独立Solの copy approval、最終 Full / readiness を経て merge する。Packet は実行入力として Full 分類を維持する。 [T2 最終 Full](https://github.com/5gmt/mind-forever-voyaging/actions/runs/46229622711)
 
 ### T3: 観測・presentation・操作・受入
 
-**Files:** Create `app/transit-observation.ts`, `app/transit-recording.ts`, `tests/e2e/transit-acceptance.ts`, `tests/e2e/transit-fieldwork.spec.ts`, `tests/e2e/transit-narrow.spec.ts`, `docs/transit-fieldwork-acceptance.md`。Modify `app/localization.ts`, `app/story-presentation.ts`, `app/presentation-history.ts`, `app/PrismEdition.tsx`, `app/StoryTools.tsx`, `tests/rendered-html.test.mjs`, `tests/e2e/home-acceptance.ts`、本計画 / status。CI変更は次節に限定する。
+**Files:** Create `app/transit-observation.ts`, `app/transit-recording.ts`, `tests/e2e/transit-acceptance.ts`, `tests/e2e/transit-fieldwork.spec.ts`, `tests/e2e/transit-narrow.spec.ts`, `docs/transit-fieldwork-acceptance.md`。Modify `app/localization.ts`, `app/story-presentation.ts`, `app/presentation-history.ts`, `app/PrismEdition.tsx`, `app/StoryTools.tsx`, `app/globals.css`, `tests/rendered-html.test.mjs`, `tests/e2e/home-acceptance.ts`、本計画 / status。CI変更は次節に限定する。
 **Consumes:** 採択T1 / 承認T2、既存 `BridgePresentation`、Home helperの全prefix。**Produces:** 初回2041年の限定観測 / copy / 操作、`transit2041?: string` history scope、補助交通実績、自然6正例・2負例・controlled3件と証拠索引。
 
-- [ ] Unitで `transit observation rejects ambiguous or stale station evidence`、`transit recording requires a new onboard arrival and explicit stop`、`transit copy stays within the adopted first-2041 scope` を先に追加し、未実装の対象caseが失敗することを確認する。
-- [ ] `createTransitObservationState()` / `observeTransit(previous, observation)` を `app/transit-observation.ts` に実装する。Inputは `{ eligible, priorRoomId, statusLocation, hasStatus, acceptsInput, presentation: BridgePresentation | null }`。Outputは観測済み `roomId?`, `atStation?`, `doorsOpen?`, `seenTurns` を持つsession stateとし、具体的なliteral unionと保持/失効表をT1台帳から定義する。未知をfalseの確信へ変えず、旅客位置・到着駅・ドアの確実性を区別する。
-- [ ] `createTransitRecordingState()` / `observeTransitRecording(previous, observation)` を `app/transit-recording.ts` に実装する。既存Homeと同様のeligible / raw recording / status / stable presentationに、検証済み交通観測を渡す。成功開始、車内到着、実降車、OFFのpendingをsession内だけ保持し、上記補助実績契約とresetを満たす。
-- [ ] Approved catalog `part1.simulation.transit.*`、観測時scope、限定room lookup、map入口adapter、専用操作と交通index 4を接続する。Main / companion / direction surfacesのguardをそろえ、共有static worldや他課題の判定を変更しない。
-- [ ] `acceptTransitMilestone(page, controls, testInfo, recordTransit = true)` を作る。`acceptHomeMilestone(..., true)` は既存assertion / 添付の完了後に元contextを返す最小変更だけ行い、`frame / presentation / canonical / input / blocks / send / locale / snapshot / rawTrace` を再利用する。自然sessionを途中で分割しない。
-- [ ] Desktop specに3正例・非録画全経路・短い駅のみ負例・controlled3件、narrow specに3正例を実装する。既存84件を保持し **少なくとも95 browser cases** とする。別probeやunitでcoveredの境界を、理由なく全長経路へ重複展開しない。
-- [ ] 同一checkpointのreading / focus / locale / live status / drawerをJSON / PNG / accessibilityとして添付し、受入条件と実ファイルの索引を作る。Controlled証拠のprovenanceを自然runtimeと分ける。
-- [ ] 短いunit / controlled、影響する自然経路、lint / tsc / `npm test` / checksum、CI制御 / partitionの順で検証する。失敗・再実行・環境制約・実測時間を受入記録へ残す。
+- [x] Unitで `transit observation rejects ambiguous or stale station evidence`、`transit recording requires a new onboard arrival and explicit stop`、`transit copy stays within the adopted first-2041 scope` を先に追加し、未実装の対象caseが失敗することを確認する。
+- [x] `createTransitObservationState()` / `observeTransit(previous, observation)` を `app/transit-observation.ts` に実装する。Inputは `{ eligible, priorRoomId, statusLocation, hasStatus, acceptsInput, presentation: BridgePresentation | null }`。Outputは観測済み `roomId?`, `atStation?`, `doorsOpen?`, `seenTurns` を持つsession stateとし、具体的なliteral unionと保持/失効表をT1台帳から定義する。未知をfalseの確信へ変えず、旅客位置・到着駅・ドアの確実性を区別する。
+- [x] `createTransitRecordingState()` / `observeTransitRecording(previous, observation)` を `app/transit-recording.ts` に実装する。既存Homeと同様のeligible / raw recording / status / stable presentationに、検証済み交通観測を渡す。成功開始、車内到着、実降車、OFFのpendingをsession内だけ保持し、上記補助実績契約とresetを満たす。
+- [x] Approved catalog `part1.simulation.transit.*`、観測時scope、限定room lookup、map入口adapter、専用操作と交通index 4を接続する。Main / companion / direction surfacesのguardをそろえ、共有static worldや他課題の判定を変更しない。
+- [x] `acceptTransitMilestone(page, controls, testInfo, recordTransit = true)` を作る。`acceptHomeMilestone(..., true)` は既存assertion / 添付の完了後に元contextを返す最小変更だけ行い、`frame / presentation / canonical / input / blocks / send / locale / snapshot / rawTrace` を再利用する。自然sessionを途中で分割しない。
+- [x] Desktop specに3正例・非録画全経路・短い駅のみ負例・controlled3件、narrow specに3正例を実装する。既存84件を保持し **少なくとも95 browser cases** とする。別probeやunitでcoveredの境界を、理由なく全長経路へ重複展開しない。
+- [x] 同一checkpointのreading / focus / locale / live status / drawerをJSON / PNG / accessibilityとして添付し、受入条件と実ファイルの索引を作る。Controlled証拠のprovenanceを自然runtimeと分ける。
+- [x] 短いunit / controlled、影響する自然経路、lint / tsc / `npm test` / checksum、CI制御 / partitionを検証した。失敗、再実行、環境制約、実測時間は[受入記録](../transit-fieldwork-acceptance.md)に記載した。
 - [ ] Sol通常レビュー後、最終head/baseのFullで全検証と証拠保存を兼ねる。Workへ受入対応表と全ZIPを渡し、merge後Fast、#29報告、T3 closeまで行う。最終CI / merge SHAはPRのレビュー記録を正本にし、自己参照の文書commitでFullを無効にしない。
 
 ## CIとレビュー負荷
@@ -171,10 +171,11 @@ T1 の最終 Full は **57 unit /84 browser /15 CI制御**、既存7群が成功
 
 - 計画PRは説明文書のみのDocs分類でFast。T1 fixtureとT2 packetはFull分類。開発者の一律ローカルFullは要求せず、Solが修正確定後のhead/baseで手動Fullを起動する。
 - T3では111送信を越す新規自然経路をremaining / home群へ積み増さず、`transit-desktop` / `transit-narrow` を追加して **9群** とする。既存7群の所有specを変えない。群追加はwall-clock対策であり、runner-minutesやusage削減と呼ばない。
-- `scripts/ci-e2e.mjs`、`.github/workflows/ci.yml`、`tests/ci/policy.test.mjs` / `readiness.test.mjs` を同期する。`transit-fieldwork.spec.ts` → transit-desktop、`transit-narrow.spec.ts` → transit-narrow。未知specはremaining、全件列挙による欠落/重複拒否、1 worker / retry 0 / 各35分、開始・終了head/base guardを保持する。
-- Readinessは同一run / attemptの9群すべてを要求し、新群欠落・失敗・skip、過去7群だけの成功を拒否する。AGENTS / CI運用 / status / 本計画 / 受入記録の現行群数をT3で同期する。今の計画PRでは実運用を7群のまま記述する。
+- `scripts/ci-e2e.mjs`、`.github/workflows/ci.yml`、`tests/ci/policy.test.mjs` / `readiness.test.mjs` を同期する。`transit-fieldwork.spec.ts` → transit-desktop、`transit-narrow.spec.ts` → transit-narrow。未知specはremainingに割り当て、全件列挙で欠落と重複を拒否する。各群1 worker、retry 0とし、開始時と終了時にhead / baseを照合する。
+- Readinessは同一run / attemptの9群すべてを要求し、新群欠落・失敗・skip、過去7群だけの成功を拒否する。T3 の AGENTS / CI運用 / status / 本計画 / 受入記録を9群に同期する。
 - 最終Fullは `save_evidence=true`。起動前に容量と1日以内の監査予定を確認する。旧保護artifactを無断削除せず、容量不足なら別の明示的保守で解決する。成功後に証拠のためだけの重複Fullをしない。
 - Workが同一成功run / attemptの **全9 ZIP** のbytes / digest / CRC、`ci-provenance.json` のhead / base / runId / runAttempt / group、索引と添付実体を独立監査する。通常Fullは保存なし。既に監査済みの不変artifactを理由なく再取得しない。
-- T3の各群 / 全体時間、artifact容量を実測して記録する。35分超過見込みは事前に配分を再検討し、timeout延長、retry、assertion・添付省略で隠さない。証拠の重複除去やコメント起動は別保守のままにする。
+- T3の各群の所要時間、Full全体の所要時間、artifact容量を実測して記録する。初回のFullでは `transit-desktop` が35分のjob上限に達したため、承認を得て同群の上限を45分にした。他の8群の上限は35分とする。[初回Full](https://github.com/5gmt/mind-forever-voyaging/actions/runs/46256992303)
+- 各群が上限を超える見込みなら配分を再検討する。retry、assertionや添付の省略で補わない。証拠の重複除去やコメント起動は別保守のままにする。
 
 実saved-game RESTORE、実screen reader音声、原作の正式九課題評価と帰還、全路線、後続年の自然完走、本番配備は今回の受入対象外と明記する。T1の成功採択とT2承認の範囲内の修正はSolで完結させ、採択経路・canonical authority・history/recovery/accessibility・observation/rendering境界・完成条件を変える場合だけWorkへ戻す。

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { execFileSync } from "node:child_process";
@@ -84,26 +84,42 @@ test("fast checks can finish without browsers but cannot satisfy the Full gate",
 });
 
 test("partition covers each test once and includes newly added specs", () => {
-  assert.deepEqual(groups, ["church", "power", "remaining", "cinema-desktop", "cinema-narrow", "home-desktop", "home-narrow"]);
-  assert.equal(groupForFile("church-fieldwork.spec.ts"), "church");
-  assert.equal(groupForFile("power-station-fieldwork.spec.ts"), "power");
-  assert.equal(groupForFile("cinema-fieldwork.spec.ts"), "cinema-desktop");
-  assert.equal(groupForFile("cinema-narrow.spec.ts"), "cinema-narrow");
-  assert.equal(groupForFile("home-fieldwork.spec.ts"), "home-desktop");
-  assert.equal(groupForFile("home-narrow.spec.ts"), "home-narrow");
-  assert.equal(groupForFile("new-cinema.spec.ts"), "remaining");
-  const files = ["church-fieldwork.spec.ts", "power-station-fieldwork.spec.ts", "cinema-fieldwork.spec.ts", "cinema-narrow.spec.ts", "home-fieldwork.spec.ts", "home-narrow.spec.ts", "restaurant-projection.spec.ts", "nested/new.spec.ts"];
-  for (const file of files) {
-    const owners = groups.filter(group => filtersForGroup(files, group).some(filter => new RegExp(filter).test(`/checkout/tests/e2e/${file}`)));
-    assert.deepEqual(owners, [groupForFile(file)], file);
+  assert.deepEqual(groups, ["church", "power", "remaining", "cinema-desktop", "cinema-narrow", "home-desktop", "home-narrow", "transit-desktop", "transit-narrow"]);
+  const rootDir = join(tmpdir(), "amfv checkout (test)", "tests", "e2e");
+  const expected = {
+    "church-fieldwork.spec.ts": "church",
+    "power-station-fieldwork.spec.ts": "power",
+    "cinema-fieldwork.spec.ts": "cinema-desktop",
+    "cinema-narrow.spec.ts": "cinema-narrow",
+    "home-fieldwork.spec.ts": "home-desktop",
+    "home-narrow.spec.ts": "home-narrow",
+    "transit-fieldwork.spec.ts": "transit-desktop",
+    "transit-narrow.spec.ts": "transit-narrow",
+    "restaurant-projection.spec.ts": "remaining",
+    "nested/transit-fieldwork.spec.ts": "remaining",
+    "Transit-narrow.spec.ts": "remaining",
+    "nested/new.spec.ts": "remaining",
+  };
+  const files = Object.keys(expected);
+  const filters = Object.fromEntries(groups.map(group => [group, filtersForGroup(files, group, rootDir)]));
+  for (const [file, owner] of Object.entries(expected)) {
+    assert.equal(groupForFile(file), owner, file);
+    const owners = groups.filter(group => filters[group].some(filter => filter.test(join(rootDir, file))));
+    assert.deepEqual(owners, [owner], file);
   }
-  const filters = filtersForGroup(["church-fieldwork.spec.ts", "power-station-fieldwork.spec.ts", "nested/new.spec.ts"], "remaining");
-  assert.ok(new RegExp(filters[0]).test("/checkout/tests/e2e/nested/new.spec.ts"));
-  assert.ok(!new RegExp(filters[0]).test("/checkout/tests/e2e/nested/newXspec.ts"));
-  assert.throws(() => filtersForGroup([], "remaining"));
-  assert.throws(() => filtersForGroup(["new.spec.ts"], "unknown"));
+  assert.ok(filters.remaining.every(filter => !filter.test(join(rootDir, "nested/newXspec.ts"))));
+  assert.throws(() => filtersForGroup([], "remaining", rootDir));
+  assert.throws(() => filtersForGroup(["new.spec.ts"], "unknown", rootDir));
   const all = [{ id: "a" }, { id: "b" }];
   assert.doesNotThrow(() => assertPartition(all, [[all[0]], [all[1]]]));
   assert.throws(() => assertPartition(all, [[all[0]]]));
   assert.throws(() => assertPartition(all, [[all[0]], [all[0]], [all[1]]]));
+});
+
+test("only transit-desktop gets a 45-minute Full browser job", () => {
+  const workflow = readFileSync(new URL("../../.github/workflows/ci.yml", import.meta.url), "utf8");
+  const browserJob = workflow.match(/^ {2}browser-e2e:\n([\s\S]*?)(?=^ {2}\S)/m)?.[1];
+  assert.ok(browserJob);
+  const limit = browserJob.match(/^ {4}timeout-minutes: (.+)$/m)?.[1];
+  assert.equal(limit, "${{ matrix.group == 'transit-desktop' && 45 || 35 }}");
 });

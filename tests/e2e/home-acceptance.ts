@@ -3,13 +3,14 @@ import { readFile } from "node:fs/promises";
 import type { BridgePresentation } from "../../app/story-presentation";
 import { acceptCinemaMilestone } from "./cinema-acceptance";
 import { attachEvidence } from "./evidence-attachments";
+import { readHomeCopy } from "./home-copy-expectations";
 import { clickRouteStep } from "./navigation-acceptance";
 import { readingTrace } from "./reading-observations";
 
 type Controls = "classic" | "guided" | "actions";
 type RawTurn = { command: string; previousInputId: string; inputId: string; status: string; presentation: BridgePresentation };
 type HomeFixture = {
-  sessions: [{ submittedCommands: string[]; startup: { before: { presentation: BridgePresentation } }; observations: RawTurn[] }];
+  sessions: Array<{ submittedCommands: string[]; startup: { before: { presentation: BridgePresentation } }; observations: RawTurn[] }>;
   lockedDoorProbe: { observations: RawTurn[] };
 };
 const homeFixture = async (): Promise<HomeFixture> => JSON.parse(await readFile(new URL("../fixtures/parchment-home-runtime-observed.json", import.meta.url), "utf8"));
@@ -18,12 +19,12 @@ const destination = "パークビュー・アパートの入口";
 const assignment = "自分の家、または居住区を訪れること";
 const keyCommand = "OPEN DOOR WITH KEY";
 const locations = {
-  "Elm & Park": "エルム通りとパーク通り",
-  "Southway & Park": "サウスウェイ通りとパーク通り",
-  "Parkview Apartments": "パークビュー・アパート",
-  "Hall Near Your Apartment": "自宅前の廊下",
-  "Living Room": "居間",
-  "Kennedy Park": "ケネディ公園",
+  "Elm & Park": ["エルム通りとパーク通り", "ELM-AND-PARK"],
+  "Southway & Park": ["サウスウェイ通りとパーク通り", "SOUTHWAY-AND-PARK"],
+  "Parkview Apartments": ["パークビュー・アパート", "PARKVIEW-APARTMENTS"],
+  "Hall Near Your Apartment": ["自宅前の廊下", "PARKVIEW-HALL"],
+  "Living Room": ["居間", "LIVING-ROOM"],
+  "Kennedy Park": ["ケネディ公園", "KENNEDY-PARK"],
 } as const;
 type Location = keyof typeof locations;
 const directions: Record<string, string> = { N: "NORTH", S: "SOUTH", E: "EAST", W: "WEST" };
@@ -31,13 +32,6 @@ const shorts: Record<string, string> = { NORTH: "N", SOUTH: "S", EAST: "E", WEST
 const normalize = (command: string) => shorts[command.trim().toUpperCase()] ?? command.trim().toUpperCase();
 const rawLocation = (status: string) => status.match(/Location:\s*([\s\S]*?)(?:Date:|$)/i)?.[1].trim();
 const capacityFailure = /record buffer (?:is )?full|auto-deactivation|deactivating record feature|not currently active/i;
-const readCopy = async () => {
-  const packet = await readFile(new URL("../../docs/home-copy-packet.md", import.meta.url), "utf8");
-  return new Map(packet.split("\n").filter(line => /^\| \x60[\w-]+\x60 \| \x60(?:S1|S2|P):/.test(line)).flatMap(line => {
-    const [, , , english, japanese] = line.split("|").map(cell => cell.trim());
-    return japanese.startsWith("\x60") ? [[english.slice(1, -1), japanese.slice(1, -1)] as const] : [];
-  }));
-};
 
 const keyLabel = (room: "building" | "apartment", language: "日本語" | "English") => language === "日本語"
   ? room === "building" ? "建物入口の扉を鍵で開ける" : "住居の扉を鍵で開ける"
@@ -123,7 +117,7 @@ function sliceTurn(command: string, previousInputId: string, p: BridgePresentati
 export async function acceptHomeMilestone(page: Page, controls: Controls, testInfo: TestInfo, recordHome = true) {
   const startedAt = new Date().toISOString();
   const { frame, presentation, canonical, input, blocks, send, locale, snapshot, rawTrace } = await acceptCinemaMilestone(page, controls, testInfo, true);
-  const fixture = await homeFixture(), copy = await readCopy(), assisted = controls !== "classic";
+  const fixture = await homeFixture(), copy = await readHomeCopy(), assisted = controls !== "classic";
   const turns: RawTurn[] = [];
   const beforeHome = await rawTrace();
   expect(beforeHome.requests).toHaveLength(97);
@@ -142,7 +136,8 @@ export async function acceptHomeMilestone(page: Page, controls: Controls, testIn
     expect(rawLocation(status)).toBe(place);
     expect(/\(recording\)/i.test(status)).toBe(recording);
     expect(turn.presentation.lines.at(-1)!.text.trim()).toBe(">");
-    await expect(page.locator(".location-block strong")).toHaveText(locations[place]);
+    const [localizedPlace, roomId] = locations[place];
+    await expect(page.locator(".location-block strong")).toHaveText(localizedPlace);
     await expect(page.locator(".location-block strong")).toHaveAttribute("lang", "ja");
     const response = turn.presentation.lines.slice(1, -1);
     const responseText = response.map(line => line.text);
@@ -150,12 +145,13 @@ export async function acceptHomeMilestone(page: Page, controls: Controls, testIn
     const acknowledgement = { [keyCommand]: "The door opens.", RECORD: "Record feature activated.", "RECORD OFF": "Record feature deactivated." }[command];
     if (acknowledgement) expect(responseText).toContain(acknowledgement);
     for (const [i, line] of response.entries()) {
-      const block = blocks.nth(blockStart + i + 1), translated = copy.get(line.text);
+      const block = blocks.nth(blockStart + i + 1), translated = copy(line.text, roomId, turn.command);
+      const check = expect(block, `Home response to ${turn.command.toUpperCase()} in ${roomId}, line ${i + 1}`);
       if (translated) {
-        await expect(block).toHaveText(translated);
+        await check.toHaveText(translated);
         expect(await block.evaluate(el => el.closest("[lang]")?.getAttribute("lang"))).toBe("ja");
-      } else if (!line.text.trim()) await expect(block).toHaveClass("story-presentation-spacer");
-      else { await expect(block).toHaveText(line.text); await expect(block).toHaveAttribute("lang", "en"); }
+      } else if (!line.text.trim()) await check.toHaveClass("story-presentation-spacer");
+      else { await check.toHaveText(line.text); await check.toHaveAttribute("lang", "en"); }
     }
     turns.push(turn);
     return { turn, blockStart };
@@ -263,12 +259,11 @@ export async function acceptHomeMilestone(page: Page, controls: Controls, testIn
   const lastHomeLine = read.turn.presentation.lines[lastBody].text;
   await expect(page.locator(".scene-home")).toHaveCount(0);
 
-  const recoverReading = async (stage: "living-room" | "return", anchor: Locator, english: string, count: number) => {
+  const recoverReading = async (stage: "living-room" | "return", anchor: Locator, english: string, localized: string, count: number) => {
     const { requests } = await rawTrace(), id = activeId((await snapshot()).presentation);
     const raw = await canonical.innerText(), historyCount = await blocks.count();
     const evidence: unknown[] = [];
     await input.fill("LOOK");
-    const localized = copy.get(english) ?? english;
     const englishLine = canonical.locator(".BufferLine").filter({ hasText: english }).last();
 
     // Compare the actual metrics of the existing reading sizes at each checkpoint.
@@ -351,16 +346,20 @@ export async function acceptHomeMilestone(page: Page, controls: Controls, testIn
     await input.fill("");
   };
 
-  await recoverReading("living-room", blocks.nth(read.blockStart + lastBody), lastHomeLine, 7);
+  const livingRoomId = locations["Living Room"][1];
+  const localizedHomeLine = copy(lastHomeLine, livingRoomId, read.turn.command) ?? lastHomeLine;
+  await recoverReading("living-room", blocks.nth(read.blockStart + lastBody), lastHomeLine, localizedHomeLine, 7);
   if (recordHome) await act("RECORD OFF", "Living Room", false, quick("録画停止"));
   await inspectMap(false, recordHome ? 8 : 7, "living-room-after-off");
   for (const [short, place] of [["S", "Hall Near Your Apartment"], ["E", "Parkview Apartments"], ["E", "Southway & Park"], ["N", "Elm & Park"], ["NE", "Kennedy Park"]] as const) {
     await act(direction(short), place, false, compass(short));
-    await expect(presentation).toContainText(copy.get(requiredLiving[3])!);
+    await expect(presentation).toContainText(copy(requiredLiving[3], livingRoomId, read.turn.command)!);
   }
   const final = turns.at(-1)!;
   const finalLeaf = final.presentation.lines.findLastIndex((line, i, array) => i < array.length - 1 && Boolean(line.text.trim()));
-  await recoverReading("return", blocks.nth(await blocks.count() - (final.presentation.lines.length - 1 - finalLeaf)), final.presentation.lines[finalLeaf].text, recordHome ? 8 : 7);
+  const finalText = final.presentation.lines[finalLeaf].text;
+  const localizedReturn = copy(finalText, locations["Kennedy Park"][1], final.command) ?? finalText;
+  await recoverReading("return", blocks.nth(await blocks.count() - (final.presentation.lines.length - 1 - finalLeaf)), finalText, localizedReturn, recordHome ? 8 : 7);
 
   const trace = await rawTrace(), actual = trace.requests.slice(1);
   const expected = fixture.sessions[0].submittedCommands.filter((_, i) => recordHome || (i !== 103 && i !== 105));
@@ -386,6 +385,7 @@ export async function acceptHomeMilestone(page: Page, controls: Controls, testIn
   await attachEvidence(testInfo, "home-runtime-observations", JSON.stringify({ provenance: "fresh Release 79, observed live bridge v3 and actual commands", startedAt,
     finishedAt: new Date().toISOString(), controls, viewport: page.viewportSize(), recordHome, prefixInputId, trace, turns, warnings,
     clock: narrow ? "The narrow window emits no time or date." : "Raw time/date in turn status.", checklist: assisted ? recordHome ? 8 : 7 : null }));
+  return { frame, presentation, canonical, input, blocks, send, locale, snapshot, rawTrace };
 }
 
 
@@ -509,12 +509,13 @@ export async function probeHomeBoundary(page: Page, testInfo: TestInfo, scenario
   const post = (payload: Record<string, unknown>) => frame.locator("body").evaluate((_body, data) => {
     (window as typeof window & { homePost?: typeof window.parent.postMessage }).homePost?.({ channel: "amfv:bridge", ...data }, location.origin);
   }, payload);
-  const fixture = await homeFixture(), copy = await readCopy();
+  const fixture = await homeFixture(), copy = await readHomeCopy();
   const observed = fixture.sessions[0].observations;
   const [entrance, firstDoor, hall, secondDoor, entry, on, look, off, , , , , park] = observed.slice(97, 110).map(turn => turn.presentation);
   const host = frame.locator("#amfv-localized-presentation-host");
   const input = page.locator("#command-input");
-  const rawBody = look.lines[2].text, jaBody = copy.get(rawBody)!;
+  const livingRoomId = locations["Living Room"][1];
+  const rawBody = look.lines[2].text, jaBody = copy(rawBody, livingRoomId, observed[103].command)!;
   let sequence = 0;
   const reports: unknown[] = [];
   const liveAnnouncements: string[] = [];
@@ -576,7 +577,20 @@ export async function probeHomeBoundary(page: Page, testInfo: TestInfo, scenario
     await expect(host.getByText("扉が開く。", { exact: true })).toHaveCount(1);
     await report(secondDoor, { place: "Hall Near Your Apartment" });
     await expect(host.getByText("扉が開く。", { exact: true })).toHaveCount(2);
-    await report(look);
+    const recordedLook = fixture.sessions[1].observations[103];
+    const readingLine = recordedLook.presentation.lines[8];
+    const recordingWithInterrupt = structuredClone(on);
+    // CI saw the same timed narration after RECORD. Reuse the real leaf on a
+    // controlled report to exercise both language branches deterministically.
+    recordingWithInterrupt.lines.splice(-1, 0, readingLine, recordedLook.presentation.lines[9]);
+    recordingWithInterrupt.terminalLine = recordingWithInterrupt.activeInput!.line = recordingWithInterrupt.lines.length - 1;
+    await report(recordingWithInterrupt, { recording: true });
+    await expect(host.getByText(readingLine.text, { exact: true })).toHaveAttribute("lang", "en");
+    await report(recordedLook.presentation, { recording: true });
+    const readingTranslation = copy(readingLine.text, livingRoomId, recordedLook.command)!;
+    const localizedReading = host.getByText(readingTranslation, { exact: true });
+    await expect(localizedReading).toHaveText(readingTranslation);
+    expect(await localizedReading.evaluate(el => el.closest("[lang]")?.getAttribute("lang"))).toBe("ja");
     await expect(qualifiedProse()).toHaveCount(1);
     await report(look, { place: "Kennedy Park" });
     await expect(qualifiedProse()).toHaveCount(1);

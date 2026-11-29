@@ -1,4 +1,4 @@
-import { localizeStoryContent, localizeStoryLeaves, localizeStoryTranscript, observedHomeLeafTranslation, observedStoryLeafTranslation, type Locale, type StoryContentId } from "./localization.ts";
+import { localizeStoryContent, localizeStoryLeaves, localizeStoryTranscript, observedHomeLeafTranslation, observedStoryLeafTranslation, observedTransitLeafTranslation, type Locale, type StoryContentId } from "./localization.ts";
 
 export type BridgePresentationLine = {
   id?: string;
@@ -240,8 +240,8 @@ export const securityPromptPresentation = (presentation: BridgePresentation | nu
 // order/boundaries and semantic classes. Catalog membership supplies identity;
 // no command or passage-specific recognizer is involved. The whole turn fails
 // closed to the canonical fallback unless at least one observed leaf translates.
-export const observedOrdinaryTurnPresentation = (presentation: BridgePresentation | null, locale: Locale, home2041?: string): StoryPresentationBlock[] | null => {
-  if (locale === "en" || !presentation || presentation.version !== 3 || presentation.activeInput?.kind !== "line") return null;
+export const observedOrdinaryTurnPresentation = (presentation: BridgePresentation | null, locale: Locale, home2041?: string, transit2041?: string): StoryPresentationBlock[] | null => {
+  if (!presentation || presentation.version !== 3 || presentation.activeInput?.kind !== "line" || (locale === "en" && !transit2041)) return null;
   const end = presentation.activeInput.line;
   if (end === null || end !== presentation.terminalLine || end !== presentation.lines.length - 1) return null;
   const commandIndex = presentation.lines.slice(0, end).findLastIndex((line) => {
@@ -258,7 +258,11 @@ export const observedOrdinaryTurnPresentation = (presentation: BridgePresentatio
   const response = presentation.lines.slice(commandIndex + 1, end);
   const responseText = response.map((line) => clean(line.text)).join("\n");
   if (responseText.includes("list of things to record:") || responseText.includes("Security Code corresponding to:")) return null;
-  const translations = response.map((line) => observedHomeLeafTranslation(line.text, locale, command, home2041)
+  const transitCommand = commandLine.text.replace(/^>\s*/, "");
+  const transitLeaves = transit2041 ? response.map((line) => observedTransitLeafTranslation(line.text, transitCommand, transit2041)) : [];
+  const hasTransitCopy = transitLeaves.some(Boolean);
+  const translations = locale === "en" ? transitLeaves : response.map((line, offset) => transitLeaves[offset]
+    ?? observedHomeLeafTranslation(line.text, locale, command, home2041)
     ?? observedStoryLeafTranslation(clean(line.text), locale, command));
   if (!translations.some(Boolean)) return null;
 
@@ -268,24 +272,24 @@ export const observedOrdinaryTurnPresentation = (presentation: BridgePresentatio
   }];
   response.forEach((line, offset) => {
     const sourceLine = commandIndex + offset + 1;
-    const canonicalText = clean(line.text);
-    if (!canonicalText && blank(line)) {
-      blocks.push(spacer(sourceLine));
+    const normalized = clean(line.text);
+    if (!normalized) {
+      if (blank(line)) blocks.push(spacer(sourceLine));
       return;
     }
-    if (!canonicalText) return;
+    const canonicalText = hasTransitCopy ? line.text : normalized;
     const translation = translations[offset];
     const semanticClasses = [...line.classes, ...line.runs.flatMap((run) => run.classes)];
     const kind = translation?.kind === "title" || semanticClasses.some((name) => HEADING_STYLE_PATTERN.test(name)) ? "title" : "prose";
-    blocks.push({ kind, text: translation?.text ?? canonicalText, canonicalText, contentId: translation?.contentId, sourceLines: [sourceLine] });
+    blocks.push({ kind, text: locale === "en" ? canonicalText : translation?.text ?? canonicalText, canonicalText, contentId: translation?.contentId, sourceLines: [sourceLine] });
   });
   return blocks;
 };
 
 // Preserve the richer, evidence-backed passage projections first. The generic
 // prototype is deliberately last so catalog leaf matches cannot supersede them.
-export const storyPresentation = (presentation: BridgePresentation | null, locale: Locale, home2041?: string) => openingPresentation(presentation, locale)
+export const storyPresentation = (presentation: BridgePresentation | null, locale: Locale, home2041?: string, transit2041?: string) => openingPresentation(presentation, locale)
   ?? initialLineTurnPresentation(presentation, locale)
   ?? assignmentBriefPresentation(presentation, locale)
   ?? securityPromptPresentation(presentation, locale)
-  ?? observedOrdinaryTurnPresentation(presentation, locale, home2041);
+  ?? observedOrdinaryTurnPresentation(presentation, locale, home2041, transit2041);
