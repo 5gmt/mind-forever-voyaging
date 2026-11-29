@@ -43,6 +43,21 @@ const isSafeObservation = (presentation: BridgePresentation | null): presentatio
     && presentation.activeInput.line !== null
     && presentation.activeInput.line === presentation.terminalLine);
 
+const commandEchoIndex = (lines: BridgePresentation["lines"]) => lines.findLastIndex((line) =>
+  /^>\s*\S/.test(clean(line.text))
+    || line.runs.some((run) => run.classes.some((name) => /Style_input/i.test(name))));
+
+const activeTurnSignature = ({ version, lines, activeInput }: BridgePresentation) => {
+  if (version !== 3 || activeInput?.kind !== "line" || activeInput.line === null || activeInput.line !== lines.length - 1) return null;
+  const end = activeInput.line;
+  const echoIndex = commandEchoIndex(lines.slice(0, end));
+  const echoId = lines[echoIndex]?.id;
+  const input = lines[end];
+  if (!echoId || !input?.id || echoId === input.id || clean(input.text) !== ">") return null;
+  // Leave the older rolling prefix and window geometry out of the comparison.
+  return JSON.stringify([activeInput.classes, lines.slice(echoIndex)]);
+};
+
 export const reconcilePresentationHistory = (
   previous: PresentationHistory,
   presentation: BridgePresentation | null,
@@ -60,7 +75,12 @@ export const reconcilePresentationHistory = (
   const restartedOpening = pristineOpening && previous.some((entry) => entry.presentation.activeInput?.kind === "line");
   const existingIndex = restartedOpening ? -1 : previous.findIndex((entry) => entry.id === id);
   if (existingIndex >= 0) {
-    if (observationRichness(presentation) <= observationRichness(previous[existingIndex].presentation)) return { history: previous, representable: true };
+    const existing = previous[existingIndex];
+    if (existing.transit2041) {
+      const acceptedTurn = activeTurnSignature(existing.presentation);
+      if (acceptedTurn === null || activeTurnSignature(presentation) !== acceptedTurn) return { history: previous, representable: false };
+    }
+    if (observationRichness(presentation) <= observationRichness(existing.presentation)) return { history: previous, representable: true };
     return {
       history: previous.map((entry, index) => index === existingIndex ? { ...entry, presentation } : entry),
       representable: true,
@@ -91,11 +111,7 @@ export const fallbackTurnPresentation = (
   if (presentation.activeInput?.kind !== "line" || presentation.activeInput.line === null) return null;
   const end = presentation.activeInput.line;
   const lines = presentation.lines.slice(0, end);
-  const commandIndex = lines.findLastIndex((line) => {
-    const text = clean(line.text);
-    return /^>\s*\S/.test(text)
-      || line.runs.some((run) => run.classes.some((name) => /Style_input/i.test(name)));
-  });
+  const commandIndex = commandEchoIndex(lines);
   if (commandIndex < 0) return null;
   const rawCommand = clean(lines[commandIndex].text).replace(/^>\s*/, "");
   if (!rawCommand) return null;

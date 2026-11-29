@@ -38,21 +38,25 @@ export function observeTransitRecording(
   if (transit.kind === "duplicate" || pending?.inputId === turn.inputId) {
     return pending?.inputId === turn.inputId && previous.recording === recording ? previous : reset;
   }
-  if (roomId === "BROWN-TUBECAR" && recording && !previous.recording && turn.command === "RECORD"
-    && (transit.atStation === false || transit.atStation === "TUBE-AT-UNIVERSITY")
-    && turn.response.includes(TRANSIT_RECORD_ACTIVATED)) {
+  const onboard = roomId === "BROWN-TUBECAR";
+  const beforeArrival = onboard && (transit.atStation === false || transit.atStation === "TUBE-AT-UNIVERSITY");
+  const activated = turn.response.includes(TRANSIT_RECORD_ACTIVATED);
+  const deactivated = turn.response.includes(TRANSIT_RECORD_DEACTIVATED);
+  if (beforeArrival && recording && !previous.recording && turn.command === "RECORD" && activated) {
     return { ...reset, pending: { stage: "started", inputId: turn.inputId } };
   }
-  if (pending?.inputId !== turn.echoId || !previous.recording) return reset;
+  if (pending?.inputId !== turn.echoId || !previous.recording || activated) return reset;
 
-  if (pending.stage === "started" && recording && event === "arrived-junction-onboard") {
-    return { ...reset, pending: { stage: "arrived", inputId: turn.inputId } };
+  if (pending.stage === "started" && onboard && recording && !deactivated) {
+    if (event === "arrived-junction-onboard") {
+      return { ...reset, pending: { stage: "arrived", inputId: turn.inputId } };
+    }
+    if (beforeArrival) return { ...reset, pending: { stage: "started", inputId: turn.inputId } };
   }
   if (pending.stage === "arrived" && recording && event === "alighted-junction") {
     return { ...reset, pending: { stage: "alighted", inputId: turn.inputId } };
   }
-  if (pending.stage === "alighted" && roomId === "TUBE-JUNCTION" && !recording && turn.command === "RECORD OFF"
-    && turn.response.includes(TRANSIT_RECORD_DEACTIVATED)) {
+  if (pending.stage === "alighted" && roomId === "TUBE-JUNCTION" && !recording && turn.command === "RECORD OFF" && deactivated) {
     return { complete: true, recording: false };
   }
   return reset;

@@ -11,7 +11,7 @@ import { projectPresentationHistory, reconcilePresentationHistory, type Presenta
 import { churchEchoId, createChurchElderState, observeChurchElder } from "./church-elder";
 import { createCinemaRecordingState, observeCinemaRecording } from "./cinema-recording";
 import { createHomeRecordingState, hasStableHomeInput, observeHomeRecording } from "./home-recording";
-import { createTransitObservationState, observeTransit } from "./transit-observation";
+import { createTransitObservationState, observeTransit, readTransitTurn } from "./transit-observation";
 import { createTransitRecordingState, observeTransitRecording } from "./transit-recording";
 
 const BRIDGE_CHANNEL = "amfv:bridge";
@@ -383,6 +383,7 @@ export default function PrismEdition() {
   const homeRecordingRef = useRef(createHomeRecordingState());
   const transitObservationRef = useRef(createTransitObservationState());
   const transitRecordingRef = useRef(createTransitRecordingState());
+  const transitDirectionsBlockedRef = useRef(false);
   const submittedTransitPromptRef = useRef<string | undefined>(undefined);
   const cityHallOfficialRef = useRef<CityHallOfficialPresence>("unknown");
   // The canonical interpreter stays live across QA visits. Its mode history
@@ -449,6 +450,7 @@ export default function PrismEdition() {
   const [homeRecorded, setHomeRecorded] = useState(false);
   const [transitObservation, setTransitObservation] = useState(createTransitObservationState);
   const [transitRecorded, setTransitRecorded] = useState(false);
+  const [transitDirectionsBlocked, setTransitDirectionsBlocked] = useState(false);
   const [homeControlsRoom, setHomeControlsRoom] = useState<string>();
   const [cinemaLineInput, setCinemaLineInput] = useState(false);
   const [cityHallOfficial, setCityHallOfficial] = useState<CityHallOfficialPresence>("unknown");
@@ -478,7 +480,7 @@ export default function PrismEdition() {
   const yearSelectorActive = selectYearPrompt && availableYears.length > 0;
   const initialFieldworkActive = discovery.simulationEntered && !discovery.partTwo;
   const initial2041Presentation = mode === "Simulation Mode" && initialFieldworkActive && displayYear === 2041 && initialSimulationState === "active" && !qaEnabled;
-  const transitInterior = initial2041Presentation && isTubeLocation(statusLocation);
+  const transitInterior = mode === "Simulation Mode" && transitDirectionsBlocked;
   const confirmedTransitLocation = Boolean(initial2041Presentation && room && statusLocation?.toLowerCase() === room.name.toLowerCase());
   const landmarks = rockvilLandmarks(confirmedTransitLocation);
   const roomExits = useMemo(() => transitInterior ? [] : Object.entries(room?.exits || {}), [room, transitInterior]);
@@ -746,10 +748,11 @@ export default function PrismEdition() {
       const nextYear = nextMode === "Simulation Mode" ? detectYear(status, nextRecent, yearRef.current) : null;
       const locationMatch = status.match(/Location:\s*([\s\S]*?)(?:Date:|$)/i);
       const nextStatusLocation = locationMatch?.[1].replace(/\s+/g, " ").trim();
+      const tubeStatus = isTubeLocation(nextStatusLocation);
       const priorRoom = roomRef.current;
       const first2041LivingRoom = !qaEnabled && nextYear === 2041 && initialSimulationRef.current === "active"
         && nextStatusLocation?.toLowerCase() === "living room";
-      let nextRoom = nextMode === "Simulation Mode"
+      let nextRoom = nextMode === "Simulation Mode" && !tubeStatus
         ? first2041LivingRoom ? ROOMS_BY_ID.get("LIVING-ROOM")! : detectRoom(status, priorRoom, lastCommandRef.current, nextRecent)
         : null;
       const displayedStatusLocation = nextStatusLocation && nextStatusLocation.toLowerCase() !== "(undefined)"
@@ -782,6 +785,7 @@ export default function PrismEdition() {
         homeRecordingRef.current = createHomeRecordingState();
         setHomeRecorded(false);
         setHomeControlsRoom(undefined);
+        transitDirectionsBlockedRef.current = false;
         resetTransit();
         setSceneText("");
         try {
@@ -842,9 +846,26 @@ export default function PrismEdition() {
       });
       transitObservationRef.current = nextTransit;
       setTransitObservation(nextTransit);
-      if (initial2041Scope && isTubeLocation(nextStatusLocation)) {
+
+      const reportedTurn = nextMode === "Simulation Mode" && !tubeStatus && transitLine && transitAcceptsInput
+        ? nextTransit.turn ?? readTransitTurn(nextPresentation)
+        : undefined;
+      const heading = reportedTurn?.response[0]?.toLowerCase();
+      // A Tube heading alone can suppress routes, but cannot confirm a room.
+      // Restore ground routes only when a fresh heading corroborates status.
+      if (tubeStatus || isTubeLocation(heading) || isTubeLocation(nextRoom?.name)) {
+        transitDirectionsBlockedRef.current = true;
         nextRoom = nextTransit.roomId ? ROOMS_BY_ID.get(nextTransit.roomId) ?? null : null;
+      } else if (transitDirectionsBlockedRef.current && nextMode === "Simulation Mode") {
+        const confirmedGround = nextRoom && transitHasStatus && (!initial2041Scope || nextTransit.kind === "fresh")
+          && (heading === nextStatusLocation?.toLowerCase() || heading === nextRoom.name.toLowerCase());
+        if (confirmedGround) {
+          transitDirectionsBlockedRef.current = false;
+        } else {
+          nextRoom = null;
+        }
       }
+      setTransitDirectionsBlocked(transitDirectionsBlockedRef.current);
       roomRef.current = nextRoom;
       transitRecordingRef.current = observeTransitRecording(transitRecordingRef.current, {
         eligible: initial2041Scope && transitLine,
@@ -858,7 +879,7 @@ export default function PrismEdition() {
       // Only exact status names can scope ground copy. Tube names require the
       // observation adapter because individual stations have the same heading.
       const transitRoom = initial2041Scope && transitLine && transitHasStatus && nextTransit.kind !== "unknown"
-        ? isTubeLocation(nextStatusLocation) ? nextTransit.roomId
+        ? tubeStatus ? nextTransit.roomId
           : nextStatusLocation?.toLowerCase() === nextRoom?.name.toLowerCase() ? nextRoom?.id : undefined
         : undefined;
       let officialPresence = cityHallOfficialRef.current;
@@ -1242,6 +1263,8 @@ export default function PrismEdition() {
     homeRecordingRef.current = createHomeRecordingState();
     setHomeRecorded(false);
     setHomeControlsRoom(undefined);
+    transitDirectionsBlockedRef.current = false;
+    setTransitDirectionsBlocked(false);
     resetTransit();
     setSceneText("");
     setGridText("");

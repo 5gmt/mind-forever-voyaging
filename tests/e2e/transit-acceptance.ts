@@ -736,7 +736,7 @@ export async function probeTransitBoundary(page: Page, testInfo: TestInfo, scena
   }, payload);
   const turn = (index: number) => fixture.sessions[0].observations[index].presentation;
   const ground = turn(112), university = turn(113), plain = turn(114), train = turn(124), boarded = turn(125),
-    departure = turn(126), on = turn(129), arrive = turn(130), out = turn(131), off = turn(132), park = turn(135);
+    departure = turn(126), on = turn(129), arrive = turn(130), out = turn(131), off = turn(132), skybus = turn(133), park = turn(135);
   const fallback = fixture.probes[1].observations[17].presentation;
   const host = frame.locator("#amfv-localized-presentation-host");
   const reports: Record<string, unknown>[] = [], observations: Record<string, unknown>[] = [];
@@ -792,12 +792,15 @@ export async function probeTransitBoundary(page: Page, testInfo: TestInfo, scena
     await expect(currentPlace(page)).toHaveText(names.university[2]);
     return platform;
   };
-  const ride = async () => {
+  const board = async () => {
     await station();
     await report(train, { place: "university" });
     await report(boarded);
-    await report(departure);
     await expect(currentPlace(page)).toHaveText(names.brown[2]);
+  };
+  const ride = async () => {
+    await board();
+    await report(departure);
   };
   const progress = async (count: number) => {
     await expect(mapButton(page).getByText(new RegExp(`^(?:${count}/9 (?:録画|recorded)|9件中${count}件を録画|${count} of 9 recorded)$`))).toBeVisible();
@@ -808,20 +811,26 @@ export async function probeTransitBoundary(page: Page, testInfo: TestInfo, scena
     else await expect(task).not.toHaveClass(/complete/);
     await closeDrawer(page);
   };
-  const commands = async (expected: TransitCommand[], checkCompanion = true, suppressDirections = true) => {
+  const commands = async (expected: TransitCommand[], checkCompanion = true) => {
     for (const other of checkCompanion ? [false, true] : [false]) {
       if (other) await openCompanion(page, true);
       const region = controlsRegion(page, other);
       await expect(region.locator(".transit-control")).toHaveCount(expected.length);
       for (const command of expected) await expect(region.getByRole("button", { name: labels[command][1], exact: true })).toBeEnabled();
-      if (suppressDirections) {
-        for (const direction of ["DN", "IN", "OUT", "UP"]) {
-          const button = other ? companion(page).locator(".exit-list button").filter({ has: page.getByText(direction, { exact: true }) }) : compassButton(page, direction);
-          await expect(button).toHaveCount(0);
-        }
-      }
+      await expect(other ? companion(page).locator(".exit-list button") : page.locator(".compass-exit")).toHaveCount(0);
       if (other) await closeCompanion(page);
     }
+  };
+  const unavailableTransitRoute = async () => {
+    await mapButton(page).click();
+    const map = drawer(page).locator(".rockvil-navigator");
+    const legacy = map.getByRole("button", { name: /^Transit, fieldwork destination/ });
+    await expect(legacy).toHaveAttribute("lang", "en");
+    expect(await legacy.evaluate(el => (el as HTMLElement).style.getPropertyValue("--map-x"))).toBe("39.5%");
+    await legacy.click();
+    await expect(map.locator(".navigator-route strong")).toHaveText("Transit");
+    await expect(map.locator(".navigator-route-actions button:not(.route-clear)")).toHaveCount(0);
+    await closeDrawer(page);
   };
   const fallbackPlace = async (place: "Tube Station" | "Tubecar", year = 2041) => {
     await expect(currentPlace(page)).toHaveText(place);
@@ -847,11 +856,24 @@ export async function probeTransitBoundary(page: Page, testInfo: TestInfo, scena
   };
   try {
     if (scenario === "identity-history") {
-      await station();
+      const accepted = await station();
       await expect(signLine()).toHaveCount(1);
       expect(await signLine().textContent()).toBe(jaSign);
-      // A historical University sign in rolling prose cannot identify a different platform.
       const otherName = "          (Red Tubeline Terminus)";
+      const conflicting = appendReportLines(replaceLine(accepted.presentation!, 5, otherName), train, 3, 4);
+      conflicting.lines.at(-2)!.id = "transit-conflicting-extra-line";
+      const duplicate = { ...accepted, presentation: conflicting, recentText: conflicting.lines.map(line => line.text).join("\n") };
+      duplicate.text = duplicate.recentText;
+      await post(duplicate);
+      reports.push(duplicate);
+      await fallbackPlace("Tube Station");
+      await expect(host).toBeHidden();
+      await report(plain, { place: "university" });
+      await expect(signLine()).toHaveText(jaSign);
+      await expect(host).not.toContainText(otherName.trim());
+
+      // A historical University sign in rolling prose cannot identify a different platform.
+      await station();
       const another = replaceLine(university, 5, otherName);
       await report(another, { place: "university", rolling: [{ ...university.lines[5], id: "old-university-sign" }] });
       await fallbackPlace("Tube Station");
@@ -887,12 +909,14 @@ export async function probeTransitBoundary(page: Page, testInfo: TestInfo, scena
       await fallbackPlace("Tubecar");
       await expect(carLine()).toHaveCount(0);
       await assertEnglishFallback(carRaw);
-      await commands([], false);
+      await commands([]);
+      await unavailableTransitRoute();
 
       await fresh();
       await report(university, { place: "university", year: 2051 });
       await fallbackPlace("Tube Station", 2051);
-      await commands([], false, false);
+      await commands([]);
+      await unavailableTransitRoute();
       await fresh();
       await post({ type: "transcript", text: ">ABORT\nCommunications Mode\n>", recentText: ">ABORT\nCommunications Mode\n>",
         statusText: "Mode: Communications Mode", inputKind: "line", acceptsInput: true });
@@ -900,17 +924,14 @@ export async function probeTransitBoundary(page: Page, testInfo: TestInfo, scena
       await report(ground, { place: "entrance", prefix: "This simulation is based 10 years hence.\n" });
       await report(university, { place: "university" });
       await fallbackPlace("Tube Station");
-      await commands([], false, false);
-      await mapButton(page).click();
-      const legacy = drawer(page).locator(".rockvil-navigator").getByRole("button", { name: /^Transit, fieldwork destination/ });
-      await expect(legacy).toHaveAttribute("lang", "en");
-      expect(await legacy.evaluate(el => (el as HTMLElement).style.getPropertyValue("--map-x"))).toBe("39.5%");
-      await closeDrawer(page);
+      await commands([]);
+      await unavailableTransitRoute();
 
       await fresh();
       await report(university, { place: "university", prefix: "* PART II *\n" });
       await fallbackPlace("Tube Station");
-      await commands([], false, false);
+      await commands([]);
+      await unavailableTransitRoute();
       await openCompanion(page, false);
       await companion(page).getByRole("tab", { name: /About|この作品について/, exact: true }).click();
       await companion(page).getByRole("button", { name: "Open spoiler/debug tools" }).click();
@@ -987,6 +1008,25 @@ export async function probeTransitBoundary(page: Page, testInfo: TestInfo, scena
         await report(train, { place: "university", ...bad });
         await commands([]);
       }
+      await unavailableTransitRoute();
+      await fresh();
+      await report(university, { status: "Mode: Simulation Mode Date: 6/2/2041" });
+      await commands([]);
+      await unavailableTransitRoute();
+      await board();
+      await report(departure, { status: "Mode: Simulation Mode Date: 6/2/2041" });
+      await commands([]);
+      await unavailableTransitRoute();
+      await ride();
+      await report(arrive, { place: "skybus" });
+      await commands([]);
+      await unavailableTransitRoute();
+      await input.fill("LOOK");
+      await expect(sendButton(page)).toBeEnabled();
+      await input.fill("");
+      await report(skybus, { place: "skybus" });
+      await expect(currentPlace(page)).toHaveText(names.skybus[2]);
+      await expect(compassButton(page, "SE")).toBeEnabled();
       await setOptions(page, "ja", "classic");
       await station();
       await report(train, { place: "university" });
@@ -1051,6 +1091,22 @@ export async function probeTransitBoundary(page: Page, testInfo: TestInfo, scena
       await progress(0);
       await fresh();
       await progress(0);
+
+      await ride();
+      await report(on, { recording: true });
+      await report(plain, { recording: true });
+      await report(arrive, { recording: true });
+      await confirmOut();
+      await clearJunction();
+      await progress(1);
+
+      await board();
+      await report(on, { recording: true });
+      await report(departure, { recording: true });
+      await report(arrive, { recording: true });
+      await confirmOut();
+      await clearJunction();
+      await progress(1);
     }
   } finally {
     await attachCheckpoint(testInfo, `transit-controlled-${scenario}`, page, frame, async () => ({

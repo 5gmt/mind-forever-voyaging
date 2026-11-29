@@ -3126,6 +3126,23 @@ test("transit copy stays within the adopted first-2041 scope", async () => {
   assert.equal(render(withEcho(arrival, "wait  for 1 minute"), "BROWN-TUBECAR").some(transitBlock), false);
   assert.equal(render(observations[125].presentation, "RED-TUBECAR").some(transitBlock), false);
 
+  const { presentation: university } = observations[113];
+  const universityHistory = stored(university, "TUBE-AT-UNIVERSITY");
+  const changedStation = structuredClone(university);
+  changedStation.lines[4].text = "            (Another Station)";
+  changedStation.lines[4].runs[0].text = changedStation.lines[4].text;
+  changedStation.lines.splice(-1, 0, {
+    ...changedStation.lines[4], id: "conflicting-response", text: "Another carriage arrives.",
+    runs: [{ ...changedStation.lines[4].runs[0], text: "Another carriage arrives." }],
+  });
+  changedStation.terminalLine++;
+  changedStation.activeInput.line++;
+  const conflicting = reconcilePresentationHistory(universityHistory, changedStation);
+  assert.equal(conflicting.history, universityHistory);
+  assert.equal(conflicting.representable, false);
+  assert.equal(projectPresentationHistory(conflicting.history, "ja")[0].blocks[4].contentId, "part1.simulation.transit.university-sign-campus");
+  assert.equal(reconcilePresentationHistory(conflicting.history, university).representable, true);
+
   const first = stored(arrival, "BROWN-TUBECAR");
   assert.deepEqual(stored(arrival, "TUBE-JUNCTION", first), first);
   assert.equal(stored(arrival, "BROWN-TUBECAR", stored(arrival, undefined))[0].transit2041, undefined);
@@ -3133,6 +3150,11 @@ test("transit copy stays within the adopted first-2041 scope", async () => {
   enriched.lines.unshift({ ...enriched.lines[1], id: "older-output", text: "An older response." });
   enriched.terminalLine++;
   enriched.activeInput.line++;
+  const restyled = structuredClone(enriched);
+  restyled.lines[5].runs[0].classes.push("Style_subheader");
+  const conflictingStyle = reconcilePresentationHistory(first, restyled);
+  assert.equal(conflictingStyle.history, first);
+  assert.equal(conflictingStyle.representable, false);
   let history = stored(enriched, "TUBE-JUNCTION", first);
   assert.equal(history.length, 1);
   assert.equal(history[0].presentation, enriched);
@@ -3302,6 +3324,29 @@ test("transit recording requires a new onboard arrival and explicit stop", async
   const complete = observe(exited, turns[132]);
   assert.equal(complete.recording.complete, true);
   assert.equal(observe(complete, turns[133], { eligible: false }).recording.complete, true);
+
+  // Move the fixture's RECORD turn to the University stop while preserving each prompt-to-echo link.
+  const afterBoarding = turns.slice(114, 126).reduce((state, turn) => observe(state, turn), entry);
+  const earlyRecord = editTransitTurn(turns[129], lines => {
+    lines[0].id = turns[126].presentation.lines[0].id;
+    lines.at(-1).id = "early-record-prompt";
+  });
+  const departure = editTransitTurn(turns[126], lines => { lines[0].id = "early-record-prompt"; });
+  const earlyStart = observe(afterBoarding, earlyRecord);
+  const earlyArrival = editTransitTurn(turns[130], lines => { lines[0].id = turns[129].presentation.lines[0].id; });
+  const finishEarly = state => [turns[127], turns[128], earlyArrival, turns[131], turns[132]].reduce(
+    (next, turn, i) => observe(next, turn, i < 2 ? { recording: true } : {}),
+    state,
+  ).recording.complete;
+  assert.equal(finishEarly(observe(earlyStart, departure, { recording: true })), true);
+  assert.equal(finishEarly(observe(earlyStart, departure, { recording: false })), false);
+  const prematureStop = editTransitTurn(departure, lines => {
+    lines[0].text = ">RECORD OFF";
+    lines[0].runs.find(run => run.classes.includes("Style_input")).text = "RECORD OFF";
+    lines[1].text = "Record feature deactivated.";
+  });
+  assert.equal(finishEarly(observe(earlyStart, prematureStop, { recording: true })), false);
+
   assert.equal(observe(observe(started, turns[129]), turns[130]).recording.complete, false);
   assert.equal(observe(observe(observe(started, turns[130]), turns[130]), turns[131]).recording.complete, false);
   assert.equal(observe(observe(observe(observe(started, turns[130]), turns[130]), turns[131]), turns[132]).recording.complete, true);
@@ -3319,6 +3364,11 @@ test("transit recording requires a new onboard arrival and explicit stop", async
   assert.equal(finish(observe(observe(beforeStart, turns[129], { presentation: null }), turns[130])), false);
   const arrivalWithRecord = addTransitLeaves(turns[129], ...turns[130].presentation.lines.slice(3, 7).map(line => line.text));
   assert.equal(finish(observe(observe(beforeStart, arrivalWithRecord), turns[130])), false);
+  const arrivalWithRepeatedRecord = editTransitTurn(arrivalWithRecord, lines => {
+    lines[0].id = turns[130].presentation.lines[0].id;
+    lines.at(-1).id = turns[130].presentation.lines.at(-1).id;
+  });
+  assert.equal(finish(observe(started, arrivalWithRepeatedRecord)), false);
   const departureAfterArrival = addTransitLeaves(turns[130], "The doors of the brown tubecar slide shut, and it glides out of the station.");
   assert.equal(finish(observe(started, departureAfterArrival)), false);
 
