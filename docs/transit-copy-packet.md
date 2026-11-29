@@ -199,17 +199,30 @@ Main と companion は同じ案内を使う。
 録画を開始する時機は、共通の録画操作とは別にこの案内で伝える。
 時刻に応じて進む表示、回数のカウントダウン、自動待機・自動操作、予想到着・残容量の表示は含めない。
 
+確実な初回2041年で交通項目（index 4）が未達の間は、交通項目に対する Actions の録画リマインダーと drawer ヘッダーの録画ショートカットを表示せず、下表の静的な案内を使う。
+地上入口に着いた時点や、交通が未達のまま地上の Skybus Terminal に着いた場合にも適用する。
+
+| 既存の表示箇所 | 交通項目が未達の間の扱い |
+| --- | --- |
+| Actions の main の録画リマインダー（`record-reminder`） | `Start recording` / `録画を開始` のボタン、`recordingStartHint`、録画中の `recordingCompleteHint` を表示しない。Main と companion の交通操作区画では下表の案内を使う。 |
+| Drawer ヘッダー（`fieldwork-drawer-status`） | `Start RECORD` / `RECORD を開始` のショートカットを表示しない。Drawer の交通項目には同じ案内を掲載する。録画状態と件数は既存どおり表示する。 |
+
+共通の手動 `Record` / `Stop recording` は従来の条件で各1回送信し、英語フォームの `RECORD` / `RECORD OFF` も使える。
+先行八課題や他の phase では既存の録画リマインダーとショートカットの挙動を保つ。 [既存の録画リマインダーと drawer](../app/PrismEdition.tsx)
+
 | English | 日本語 |
 | --- | --- |
 | `From Elm & University, go down to the Tube station. Wait for a Brownline train to arrive and open its doors, then board with recording off.` | `エルム通りとユニバーシティ大通りの交差点から、階段を下りてチューブ駅に入ります。ブラウン線の車両が着いて扉が開いたら、録画を停止したまま乗ります。` |
-| `After boarding, watch for the train to depart. Then wait one minute twice, using two separate commands. Count only commands sent after the departure message.` | `車内で発車を確認したあと、1分待つ操作を別々に2回行います。発車したときの入力は、この2回に含めません。` |
+| `After boarding, watch for the train to depart. With recording off, wait one minute twice, using two separate commands. Count only commands sent after the departure message.` | `車内で発車を確認したあと、録画を停止したまま、1分待つ操作を別々に2回行います。発車したときの入力は、この2回に含めません。` |
 | `Start recording while the train is still between stations. Then wait one more minute with a single command.` | `車両がまだ走行中のうちに録画を始めます。そのあと、1分待つ操作を1回行います。` |
 | `When the train arrives at Junction and opens its doors, get off immediately with recording still on, then stop recording.` | `ジャンクション駅に着いて扉が開いたら、録画したまますぐに降ります。ホームに降りたら録画を停止します。` |
 | `Go up to Skybus Terminal. Head southeast, then southwest, to return to Kennedy Park.` | `階段を上ってスカイバス・ターミナルへ出ます。南東、南西の順に進むとケネディ公園に戻ります。` |
 
 録画開始は未到着の車内で受理されることが条件である。
-録画開始より前や同じ入力で到着した場合、または次の1分待機で新しい録画中の到着を確認できない場合は、承認された交通の録画手順に沿ったとは扱わない。
+録画開始より前や同じ入力で到着した場合、または次の1分待機で新しい録画中の到着を確認できない場合は、その入力で採択経路の実走検証を止める。
 発車の観測は車内の応答で確認し、ホームで見た発車や時計だけで手順を進めない。
+`IN` と同じ入力の発車は T1 の観測契約で扱えるが、採択 fixture では発車文を `WAIT FOR 1 MINUTE` で観測した。
+`IN` の応答に未採択の発車文が出た場合は、英語で表示する。
 録画窓の達成は、新しく録画中の車内到着、録画したままの実降車、明示停止を順に確認した時点で補助表示に反映する。 [承認済みの録画窓](transit-recording-window-decision.md)
 
 ## 現在地、読み上げ、録画要項
@@ -249,4 +262,11 @@ Canonical session はそのまま通常入力を受け付ける。
 相対リンク、差分、canonical SHA-256、lint、型チェック、ユニットテスト57件を確認した。
 最終 head / base の手動 Full と readiness を経て T2 をマージする。
 通常の Full は artifact を保存しない。
-T3 では実際に接続した文言の表示と読み上げ、看板の字下げと履歴、初回2041年の境界をブラウザーで確認する。 [CI 運用](ci-operation.md)
+T3 では実際に接続した文言の表示と読み上げ、看板の字下げと履歴、初回2041年の境界をブラウザーで確認する。
+Actions の実走と制御試験で、次の項目も確認する。
+
+- 地上入口、University ホーム、乗車後の発車前、発車後の非録画待機では、main、companion、drawer のどこにも早い録画開始を促すボタンや説明が出ず、同じ英日案内を読める。
+- 録画開始から明示 OFF の直前までは、汎用の完了案内を出さず、原作の録画状態を表示する。交通が未達のまま Skybus Terminal に着く場合も、汎用の開始ボタンを出さない。
+- 案内を読む操作や言語切替では入力が進まず、共通の手動 `Record` / `Stop recording` は押下ごとに対応する `record` または `record off` を1回送る。先行八課題、他の phase、Classic では既存の操作と案内の範囲を保つ。
+
+[CI 運用](ci-operation.md)
