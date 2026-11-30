@@ -95,6 +95,8 @@ ForkのPRはfast検証まで行えるが、手動Fullはbase repository内のレ
 全jobの上限は35分、Playwright全体25分、browser step28分。25分でPlaywrightが終了処理に入り、28分はその外側の制限となる。setupもjob時間に含まれるので、保存の猶予を常に7分保証する意味ではない。
 Matrixの `fail-fast` は無効。各自然経路は途中分割や保存状態からの再開をしない。Transit Guided単体の540秒上限に対する余裕の小ささは、分配では解決しない。
 
+Owner承認（2026-11-30）の暫定例外として、desktop Actions録画正例 `actions records a complete Brownline ride (desktop)` の個別上限だけを660秒とする。同群の非録画負例は540秒のままで、本体の上限合計20分に対し25分globalまで5分の余裕を取る。setup・終了処理・実所要時間は最終Fullで確認する。他ケースや25 / 28 / 35分の枠、assertion、添付、retryは変更しない。自然経路の次の拡張前に重複監査の対応表を作り、構造改善後に540秒へ戻せるか実測で判定する。660秒への接近・超過が起きた場合は再延長で解決せず、[設計判断](./plans/ci-bounded-evidence.md)へ戻る。
+
 グループ実行のreporterは期待されるcase一覧、完了結果、時間、retry、添付pathを逐次記録し、skip / retry / 期待された失敗もFull成功とは扱わない。テスト時間は保存を要求しないFullでもjob summaryに残す。通常の `npm run test:e2e` は従来の設定のまま。
 
 ```sh

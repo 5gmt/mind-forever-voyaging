@@ -4,7 +4,7 @@
 
 Owner依頼（2026-11-30）に基づき、Transit desktopの偏りと、失敗artifactが取得上限を超える問題を解消する。
 
-- 95 browser cases、自然session全体、assertion、個別timeout、1 worker / retry 0、canonical artifactを保持する。
+- 95 browser cases、自然session全体、assertion、1 worker / retry 0、canonical artifactを保持する。個別timeoutは末尾のOwner承認例外（desktop Actions録画正例のみ660秒）を除き維持する。
 - Transit desktopのClassic / Guidedと短い境界検証を6件、Actions /非録画を2件に分配する。全10群の列挙で欠落・重複を拒否する。
 - 全群job上限35分、Playwright全体25分、browser step28分。残りを終了処理と証拠保存に充てる。hard cancelやrunner喪失時の保存は保証しない。
 - 保存は手動Fullの `save_evidence=true` のみ、1日保持を継続する。索引を先に取得でき、各データartifactは256 MiB未満（payloadは192 MiB以下）にする。巨大な単一traceも分割可能とする。
@@ -21,7 +21,7 @@ Owner依頼（2026-11-30）に基づき、Transit desktopの偏りと、失敗ar
 
 ## 非対象と次の判断
 
-テスト削減、retry追加、個別timeout緩和、saved-game再開、trace設定変更、自動Full再開、コメント起動、古いartifact削除、アプリ変更は含めない。特にGuidedの540秒に対する余裕は分配だけでは改善しない。
+テスト削減、retry追加、個別timeoutの一律緩和（末尾のOwner承認例外を除く）、saved-game再開、trace設定変更、自動Full再開、コメント起動、古いartifact削除、アプリ変更は含めない。特にGuidedの540秒に対する余裕は分配だけでは改善しない。
 
 新しいmilestoneごとに先行する全経路を繰り返す構造は、群を増やしても総実行時間を増やす。今回の索引にテスト別時間・file別容量を残し、群が20〜25分に近づいた時点で再配分を検討する。その後、全経路の受入と個別境界の回帰の対応表を作り、重複する経路の整理を別の設計変更として審査する。先行経路の同一session保証はその合意まで維持する。
 
@@ -73,3 +73,16 @@ Owner依頼（2026-11-30）に基づき、Transit desktopの偏りと、失敗ar
 - 表示不足を2件の回帰でRED確認後に修正。CI制御35件、実Playwright reporter 6条件、95件の完全分配、lint / TypeScript、build / unit 60件を確認した。新headのFast結果はPRに記録する。
 
 個別timeout、自然経路、assertion、retry、trace設定、pack形式、群、保存容量は変更しない。540秒超過そのものは未解決で、群の追加分割や同じFullの再実行を対策とはしない。次の設計対象は、先行自然sessionを保持したまま、繰り返すUI・言語・scroll監査を各milestoneの検証にどう割り当てるかである。現行の全受入保証を変更する場合は対応表とレビューを先に行う。
+
+
+## Owner承認の暫定timeout判断（2026-11-30）
+
+[Solの診断差分承認とruntime判断待ち](https://github.com/5gmt/mind-forever-voyaging/pull/135#pullrequestreview-6107260564)を受け、Workが「失敗したActions録画ケースだけ660秒、構造改善は別PR」を提示し、Ownerが本スレッドでmergeへ向けた対応を承認した。これを今回のruntime判断とする。
+
+- 対象は `tests/e2e/transit-fieldwork-actions.spec.ts` の `actions records a complete Brownline ride (desktop)` だけ。540秒から660秒へ変更する。同じfileの非録画負例と他の全ケースは変更しない。
+- 初回Fullの同群browser stepは18分22秒、jobは20分28秒。追加の本体上限は2分であり、2件の本体上限合計660＋540＝1,200秒に対しglobal 1,500秒まで300秒残る。これは終了処理やrunner速度の保証ではなく、最終Fullで確認する予算判断。global 25分 / step 28分 / job 35分は維持する。
+- テスト数95件、自然session、assertion、添付、retry 0、1 worker、trace設定、保存条件・容量は保持する。今回の変更は性能改善ではなく、実測に基づく対象限定の暫定措置である。
+- 見直しは次の自然経路拡張前に行う。先行milestoneごとのUI・言語・scroll監査と、自然経路・観測・録画保証の対応表を作り、重複監査を整理する設計を別PRでレビューする。その実装後、CI実測と終了処理の余裕を確認して540秒へ戻す可否を判断する。660秒へ接近・超過した場合も追加延長せず設計判断へ戻る。
+- 最新head / baseのFast確認後、証拠保存付きFullを一度実行する。全10群・95件、全artifactの実size / digest / CRC、完全復元と内容を確認する。失敗runの証拠や別attemptを混ぜない。最終結果はPR本文に追記し、実行中にheadを動かさない。
+
+この決定は暫定timeout変更と最終Full検証を進めるためのOwner承認である。検証未完了のmerge、独立レビューの代用、失敗の免除を意味しない。
