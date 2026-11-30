@@ -129,8 +129,12 @@ test("untrusted paths, symlinks and restored hash mismatches cannot escape or le
   }
   f.manifest.entries[0].path = original;
   const object = f.manifest.objects.find(o => o.id === f.manifest.entries[0].object);
+  const oldId = object.id;
   object.sha256 = "0".repeat(64);
-  for (const entry of f.manifest.entries.filter(e => e.object === object.id)) entry.sha256 = object.sha256;
+  object.id = `${object.kind}-${object.sha256}`;
+  for (const entry of f.manifest.entries.filter(e => e.object === oldId)) {
+    entry.sha256 = object.sha256; entry.object = object.id;
+  }
   await saveIndex(f.dest, f.manifest);
   await assert.rejects(restoreEvidence(index, f.dest, output, identity), /Restored file hash mismatch/);
   await assert.rejects(readFile(join(output, original)), /ENOENT/);
@@ -201,4 +205,149 @@ test("action pack/finalize preserves a failed browser outcome and publishes boun
     assert.equal(saved.testComplete, outcome === "success");
     assert.equal(saved.uploadComplete, true);
   }
+});
+
+async function twoDiagnosticCases(t, overflow = false) {
+  const f = await fixture(t);
+  await rm(join(f.source, "case/trace.zip"));
+  await mkdir(join(f.source, "a-first"));
+  await mkdir(join(f.source, "z-later"));
+  await writeFile(join(f.source, "a-first/error-context.md"), "first error context\n");
+  await writeFile(join(f.source, "a-first/trace.zip"), randomBytes(500));
+  await writeFile(join(f.source, "z-later/trace.zip"), randomBytes(5000));
+  f.manifest = await packEvidence(f.source, f.dest, identity, { limit: 2048, partCount: overflow ? 1 : 9 });
+  return f;
+}
+
+test("selected earlier diagnostics survive later packing overflow without becoming acceptance", async t => {
+  const f = await twoDiagnosticCases(t, true);
+  await assert.rejects(recordUploads(f.dest, f.manifest, receipts(f.manifest)), /Evidence incomplete/);
+  const index = join(f.dest, "manifest.json"), paths = ["a-first/trace.zip", "a-first/error-context.md"];
+  const output = join(f.dir, "selected");
+  const result = await restoreEvidence(index, f.dest, output, identity, { diagnostic: true, paths });
+  assert.deepEqual(result.selectedPaths, paths);
+  assert.equal(result.fullInventoryVerified, false);
+  assert.equal(result.partial, true);
+  assert.equal(result.bundleStatus.packComplete, false);
+  for (const path of paths) assert.deepEqual(await readFile(join(output, path)), await readFile(join(f.source, path)));
+  await assert.rejects(restoreEvidence(index, f.dest, join(f.dir, "broken"), identity, { diagnostic: true, paths: ["z-later/trace.zip"] }), /Invalid evidence object/);
+  await assert.rejects(restoreEvidence(index, f.dest, join(f.dir, "full"), identity), /Not complete acceptance/);
+});
+
+test("selected diagnostics survive another case's failed or missing payload upload", async t => {
+  const f = await twoDiagnosticCases(t);
+  const later = f.manifest.objects.find(o => o.id === f.manifest.entries.find(e => e.path === "z-later/trace.zip").object);
+  const badName = later.slices.at(-1).part;
+  const badIndex = f.manifest.parts.findIndex(p => p.name === badName);
+  const intact = structuredClone(f.manifest);
+  const results = receipts(f.manifest); results[`part_${String(badIndex + 1).padStart(2, "0")}`] = { outcome: "failure" };
+  await assert.rejects(recordUploads(f.dest, f.manifest, results), /Evidence incomplete/);
+  await rm(join(f.dest, f.manifest.parts[badIndex].file));
+  const index = join(f.dest, "manifest.json"), output = join(f.dir, "selected");
+  const selected = await restoreEvidence(index, f.dest, output, identity, { diagnostic: true, paths: ["a-first/trace.zip"] });
+  assert.deepEqual(selected.selectedPaths, ["a-first/trace.zip"]);
+  assert.equal(selected.bundleStatus.uploadComplete, false);
+  assert.deepEqual(await readFile(join(output, "a-first/trace.zip")), await readFile(join(f.source, "a-first/trace.zip")));
+  await assert.rejects(restoreEvidence(index, f.dest, join(f.dir, "broken"), identity, { diagnostic: true, paths: ["z-later/trace.zip"] }), /Missing or invalid payload part/);
+  await assert.rejects(restoreEvidence(index, f.dest, join(f.dir, "full"), identity), /Not complete acceptance/);
+  // Separate transport case: all uploads reportedly succeeded, but one downloaded file is missing.
+  await recordUploads(f.dest, intact, receipts(intact));
+  await restoreEvidence(index, f.dest, join(f.dir, "downloaded-selection"), identity, { diagnostic: true, paths: ["a-first/trace.zip"] });
+  await assert.rejects(restoreEvidence(index, f.dest, join(f.dir, "missing"), identity, { diagnostic: true, paths: ["z-later/trace.zip"] }), /ENOENT/);
+  await assert.rejects(restoreEvidence(index, f.dest, join(f.dir, "missing-full"), identity), /ENOENT/);
+});
+
+test("strict restore rejects a dropped reported attachment and required metadata", async t => {
+  const f = await packed(t);
+  await recordUploads(f.dest, f.manifest, receipts(f.manifest));
+  for (const path of ["case/checkpoint.png", "ci-provenance.json", "ci-test-report.json"]) {
+    const index = structuredClone(f.manifest);
+    index.entries = index.entries.filter(e => e.path !== path);
+    await saveIndex(f.dest, index);
+    await assert.rejects(restoreEvidence(join(f.dest, "manifest.json"), f.dest, join(f.dir, "dropped"), identity), /Missing reported attachment|Missing required metadata/);
+  }
+});
+
+test("strict restore rejects an orphaned declared payload even if its bytes are not downloaded", async t => {
+  const f = await packed(t);
+  await recordUploads(f.dest, f.manifest, receipts(f.manifest));
+  f.manifest.entries = f.manifest.entries.filter(e => e.kind !== "diagnostic");
+  f.manifest.objects = f.manifest.objects.filter(o => o.kind !== "diagnostic");
+  await rm(join(f.dest, f.manifest.parts.find(p => p.kind === "diagnostic").file));
+  await saveIndex(f.dest, f.manifest);
+  await assert.rejects(restoreEvidence(join(f.dest, "manifest.json"), f.dest, join(f.dir, "orphan"), identity), /Orphaned payload part/);
+});
+
+test("strict restore verifies embedded provenance and report and cleans failed output", async t => {
+  for (const field of ["header", "provenance", "report"]) {
+    const f = await fixture(t);
+    if (field === "header") await writeFile(join(f.source, "ci-provenance.json"), JSON.stringify({ ...identity, runAttempt: "1" }));
+    if (field === "provenance") await writeFile(join(f.source, "ci-provenance.json"), JSON.stringify({ ...identity, unexpected: "not in index identity" }));
+    const manifest = await packEvidence(f.source, f.dest, field === "header" ? { ...identity, runAttempt: "1" } : identity, { limit: 2048 });
+    await recordUploads(f.dest, manifest, receipts(manifest));
+    if (field === "header") {
+      // Relabelling only the external manifest must never relabel the original runner data.
+      manifest.identity = identity;
+    } else if (field === "report") manifest.report.expected[0].title = "different report title";
+    await saveIndex(f.dest, manifest);
+    const output = join(f.dir, "mismatch");
+    await assert.rejects(restoreEvidence(join(f.dest, "manifest.json"), f.dest, output, identity), /provenance mismatch|report mismatch|Payload header mismatch/i);
+    await assert.rejects(readFile(join(output, "ci-test-report.json")), /ENOENT/);
+  }
+});
+
+test("strict restore checks totals, object/part closure, bounds and complete payload ranges", async t => {
+  const f = await packed(t);
+  await recordUploads(f.dest, f.manifest, receipts(f.manifest));
+  const variants = [
+    [m => { m.totals.files--; }, /Inventory total mismatch/],
+    [m => { m.objects.pop(); }, /Invalid evidence object/],
+    [m => { m.parts.pop(); }, /Missing or invalid payload part/],
+    [m => { m.objects.push({ ...m.objects[0], id: "orphan" }); }, /Orphaned evidence object/],
+    [m => { m.parts[1].file = m.parts[0].file; }, /duplicate file/],
+    [m => { m.parts[0].size = 192 * 1024 * 1024 + 1; }, /Missing or invalid payload part/],
+    [m => { m.objects[0].slices.push({ ...m.objects[0].slices[0] }); }, /Overlapping/],
+    [m => { m.objects[0].slices[0].offset++; m.objects[0].slices[0].length--; }, /unreferenced payload bytes/],
+    [m => { m.objects.at(-1).slices.at(-1).length--; }, /Unreferenced payload bytes/],
+  ];
+  for (const [mutate, error] of variants) {
+    const manifest = structuredClone(f.manifest); mutate(manifest);
+    await saveIndex(f.dest, manifest);
+    await assert.rejects(restoreEvidence(join(f.dest, "manifest.json"), f.dest, join(f.dir, "invalid"), identity), error);
+  }
+});
+
+test("diagnostic exact-path CLI rejects missing selections, wrong scope, identity and corrupted selected bytes", async t => {
+  const { spawnSync } = await import("node:child_process");
+  const { fileURLToPath } = await import("node:url");
+  const f = await twoDiagnosticCases(t, true);
+  await assert.rejects(recordUploads(f.dest, f.manifest, receipts(f.manifest)), /Evidence incomplete/);
+  const index = join(f.dest, "manifest.json"), expectedFile = join(f.dir, "identity.json");
+  await writeFile(expectedFile, JSON.stringify(identity));
+  const script = fileURLToPath(new URL("../../scripts/ci-evidence.mjs", import.meta.url));
+  const cli = options => spawnSync(process.execPath, [script, "restore", index, f.dest, join(f.dir, "cli-output"), expectedFile, ...options], { encoding: "utf8" });
+  for (const options of [
+    ["--path", "a-first/trace.zip"], ["--diagnostic", "--path"], ["--diagnostic", "--unknown"],
+    ["--diagnostic", "--path", "missing/trace.zip"], ["--diagnostic", "--path", "case/checkpoint.png"],
+    ["--diagnostic", "--path", "a-first/trace.zip", "--path", "a-first/trace.zip"],
+    ["--diagnostic", "--path", "../trace.zip"], ["--diagnostic", "--path", "a-first/*.zip"],
+  ]) assert.equal(cli(options).status, 1, options.join(" "));
+  const options = ["--diagnostic", "--path", "a-first/trace.zip", "--path", "a-first/error-context.md"];
+  const valid = cli(options);
+  assert.equal(valid.status, 0, valid.stderr);
+  const result = JSON.parse(valid.stdout);
+  assert.deepEqual(result.selectedPaths, ["a-first/trace.zip", "a-first/error-context.md"]);
+  assert.equal(result.fullInventoryVerified, false);
+  assert.equal(result.partial, true);
+  assert.equal(result.bundleStatus.packComplete, false);
+  await rm(join(f.dir, "cli-output"), { recursive: true });
+  await writeFile(expectedFile, JSON.stringify({ ...identity, runAttempt: "1" }));
+  assert.match(cli(options).stderr, /Identity mismatch/);
+  await writeFile(expectedFile, JSON.stringify(identity));
+  const partFile = join(f.dest, f.manifest.parts[0].file);
+  const bytes = await readFile(partFile); bytes[bytes.length - 1] ^= 1;
+  await writeFile(partFile, bytes);
+  const corrupt = cli(options);
+  assert.equal(corrupt.status, 1); assert.match(corrupt.stderr, /Corrupt or mixed payload/);
+  await assert.rejects(readFile(join(f.dir, "cli-output/a-first/trace.zip")), /ENOENT/);
 });

@@ -117,7 +117,7 @@ node scripts/ci-e2e.mjs church
 3. 同一成功run / attemptの全10群について、まず `playwright-<group>-<runId>-<runAttempt>-index` を取得する。中の `manifest.json` はschema、identity、全テスト結果、元fileのpath / bytes / SHA-256、重複除去したobjectと分割位置、payload artifact名 / upload ID / ZIP digestを含む。
 4. `identity` のrepository / commit / base / runId / runAttempt / groupを、レビュー対象とGitHubのrun情報に照合する。索引の自己申告だけを根拠にしない。`packComplete` / `testComplete` / `uploadComplete` がすべてtrue、errorsが空であることを確認する。
 5. 索引が指定する**全payload**を取得する。名前は `playwright-<group>-<runId>-<runAttempt>-<acceptanceまたはdiagnostic>-NN`。GitHub APIのsizeが256 MiB未満であること、各ZIPのSHA-256がAPI / 索引のdigestと一致すること、CRCを確認して展開する。各ZIPには同名の `.bin` が1個入る。全binをその群専用の新しいdirectoryに集める。
-6. 下記コマンドで全fileを元のpathへ復元する。レビュー担当が作った期待identityと、payload hash、復元後の全file hash / sizeを検証する。復元先は存在しないdirectoryを指定し、別runのfileを混ぜない。
+6. 下記コマンドで全fileを元のpathへ復元する。レビュー担当が作った期待identityと、payload hash、復元後の全file hash / sizeを検証する。報告された全添付と必須metadata、entry / object / partの相互参照・件数・byte数、全payload領域の過不足、復元したprovenance / reportと索引との一致も必須とする。未参照object / partや欠損があれば拒否し、復元開始後の検証失敗では作成した出力を削除する。復元先は存在しないdirectoryを指定し、別runのfileを混ぜない。
 7. 復元した `ci-provenance.json` と各受入記録の対応表を照合し、JSON / PNG / TXT / traceなどの実体を監査する。実expiryを記録し、期限内に監査できなければ先に退避する。Transit Actions / 非録画はspec移動でPlaywrightの出力directory名が変わるので、新しい索引のcase / attachment pathを使う。過去受入記録のpathは過去runのものとして保持する。
 
 期待identityの例（値は監査対象から独立に埋める）:
@@ -136,9 +136,17 @@ node scripts/ci-e2e.mjs church
 ```sh
 mkdir -p restored
 node scripts/ci-evidence.mjs restore downloads/manifest.json downloads/parts restored/test-results expected-identity.json
-# 失敗調査のみ。通常の受入監査の代わりにはしない。
-node scripts/ci-evidence.mjs restore downloads/manifest.json downloads/parts restored/diagnostics expected-identity.json --diagnostic
+# 失敗調査のみ。必要なcaseの正確なpathを1件以上指定できる。
+node scripts/ci-evidence.mjs restore downloads/manifest.json downloads/parts restored/diagnostics expected-identity.json --diagnostic --path 'case-name/trace.zip' --path 'case-name/error-context.md'
 ```
+
+診断用に一部だけ取得する場合は、索引の `report.results[].attachments` または `entries[].path` から必要なcaseのpathを見つける。対象entryの `object` → 一致する `objects[].id` → `slices[].part` をたどり、必要な `parts[].name` / `receipt.id` のZIPだけを取得する。各ZIPのdigest / CRCを確認して、`parts[].file` のbinをダウンロードdirectoryに置く。1つのtraceが複数partにまたがる場合、そのtraceに必要なpartはすべて取得する。
+
+`--path` は `--diagnostic` のときだけ使える完全一致指定であり、globではない。指定file / object / upload receipt / partが欠けていれば失敗し、見つかったものだけを黙って復元しない。指定したobjectとpartの全hash、identity、headerと範囲を検証する。未選択caseの容量超過・upload失敗・ダウンロード欠損は、選択した資料の検証に影響しない。`--path` を省略すると従来どおり全diagnosticを要求するので、未完成caseがあれば失敗する。
+
+CLIのJSON出力には `selectedPaths`、`partial`、`fullInventoryVerified`、`bundleStatus` を残す。診断は必ず `partial:true` / `fullInventoryVerified:false`。`bundleStatus` は索引に記録されたpack / test / upload状態とerrorsであり、未取得partを含めた監査完了の意味ではない。診断資料の部分復元を受入監査の代わりにはしない。
+
+完全復元の成功は、与えられた索引と実ファイルの内部整合性を確認したという意味である。元runnerの全ファイルを索引が漏れなく記載したことを単独で証明するものではない。GitHub側のartifact ID / size / digest、ZIP CRC、全10群の対応と証拠内容の独立監査は引き続き別の受入条件とする。
 
 元の `test-results/` を丸ごと1個のZIPにする方式を、索引と容量を制限したpayloadへ変更した。同じ群・資料種別内のbyte-identical fileはSHA-256で一度だけ保存し、元のすべてのpathへ復元する。各objectはgzipで圧縮し、192 MiB以下のpayloadに連続格納する。単一traceも複数payloadにまたがれる。外側の固定版upload-artifactはcompression-level 0で1ファイルだけをZIP化するため、256 MiBの輸送予算に十分な余裕を持つ。最終Fullでは実ZIPのsizeも確認する。
 

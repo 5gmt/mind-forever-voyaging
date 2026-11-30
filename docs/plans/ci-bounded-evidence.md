@@ -35,3 +35,13 @@ Owner依頼（2026-11-30）に基づき、Transit desktopの偏りと、失敗ar
 - Canonical SHA-256は `14e2fd1872c9487e2ca51a7975590358f5ca42a4b439abc39c60b6653511216d`。アプリ、historical source、production依存、個別timeout、trace設定を変更していない。
 
 新方式のGitHub実行、全10群の取得・復元と独立内容監査、実所要時間、実総保存量は最終レビュー後のFullで確認する。過去の失敗traceをこの合成試験で解析したとは扱わない。
+
+## Solレビューへの対応（2026-11-30）
+
+[レビュー](https://github.com/5gmt/mind-forever-voyaging/pull/135#pullrequestreview-6106100356)のP2二点を対象とする。群・95件・時間枠・容量枠・保存条件・pack形式は変更しない。
+
+- P2 #1: diagnosticに複数のexact pathを選ぶ `--path` を追加。後続caseの容量超過、他caseのupload失敗、未選択partのダウンロード欠損があっても、指定した完全なtrace / error-contextを検証付きで回収できる。指定資料の欠損は拒否し、選択path・partial状態・索引の完了状態を出力する。
+- P2 #2: 完全復元で報告添付・必須metadataの存在、entry / object / partの全相互参照、重複・未参照・容量上限、集計byte数、headerとpayload領域の過不足を検証する。復元したprovenance / reportも索引と照合し、失敗後の出力を残さない。GitHub digest / CRCと内容の独立監査は別途必要。
+- 修正前に5件の小さな回帰で両指摘を再現（5件ともRED）。修正後は選択復元・完全復元の境界、追加の参照/範囲/集計不整合、CLIの異常入力を検証した。CI制御34件、lint、TypeScript、diff checkが成功。600 MiB合成試験と自然Chromium経路は今回再実行せず、自動Fastの結果はPRに記録する。
+
+この追補は実装者の修正記録であり、独立再レビューの合格や新Fullの完了を意味しない。修正headの再レビュー後に最終Fullを行う。

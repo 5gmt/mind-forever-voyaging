@@ -5,6 +5,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { pathToFileURL } from "node:url";
+import { isDeepStrictEqual } from "node:util";
 import { createGunzip, createGzip } from "node:zlib";
 import { completeReport } from "./ci-e2e-reporter.mjs";
 
@@ -165,38 +166,102 @@ export async function recordUploads(dir, manifest, results) {
   if (!manifest.uploadComplete || !manifest.testComplete || manifest.errors.length) throw new Error("Evidence incomplete; inspect index and job logs");
 }
 
-export async function restoreEvidence(indexPath, partsDir, output, expected, { diagnostic = false } = {}) {
+function completeBundle(manifest) {
+  return manifest.packComplete === true && manifest.uploadComplete === true && manifest.testComplete === true &&
+    !manifest.indexOverflow && Array.isArray(manifest.errors) && manifest.errors.length === 0 && completeReport(manifest.report);
+}
+function uniqueInventory(items, key, label) {
+  if (!Array.isArray(items)) throw new Error(`Invalid ${label} inventory`);
+  const result = new Map(items.map(item => [item?.[key], item]));
+  if (result.size !== items.length || [...result.keys()].some(k => typeof k !== "string" || !k)) throw new Error(`Duplicate or invalid ${label}`);
+  return result;
+}
+function checkStrictInventory(manifest, paths, objects, parts, usedObjects, usedParts) {
+  for (const path of ["ci-provenance.json", "ci-test-report.json"]) {
+    if (!paths.has(path)) throw new Error(`Missing required metadata: ${path}`);
+  }
+  for (const result of manifest.report.results) {
+    if (!Array.isArray(result.attachments)) throw new Error("Invalid report attachments");
+    for (const attachment of result.attachments) {
+      if (!paths.has(safePath(attachment.path))) throw new Error(`Missing reported attachment: ${attachment.path}`);
+    }
+  }
+  if (usedObjects.size !== objects.size) throw new Error("Orphaned evidence object");
+  if (usedParts.size !== parts.size) throw new Error("Orphaned payload part");
+  if (!parts.size || parts.size > maxParts || new Set([...parts.values()].map(p => p.file)).size !== parts.size) throw new Error("Invalid payload count or duplicate file");
+  const totals = { files: paths.size, uniqueFiles: objects.size,
+    originalBytes: [...paths.values()].reduce((n, e) => n + e.size, 0),
+    uniqueBytes: [...objects.values()].reduce((n, o) => n + o.size, 0),
+    payloadBytes: [...parts.values()].reduce((n, p) => n + p.size, 0) };
+  for (const [key, value] of Object.entries(totals)) {
+    if (!Number.isSafeInteger(value) || manifest.totals?.[key] !== value) throw new Error(`Inventory total mismatch: ${key}`);
+  }
+}
+async function payloadStart(path, part, identity) {
+  const file = await open(path, "r");
+  try {
+    const header = Buffer.alloc(Math.min(part.size, 4096));
+    const { bytesRead } = await file.read(header, 0, header.length, 0);
+    const end = header.subarray(0, bytesRead).indexOf(10);
+    if (end < 0) throw new Error("Missing payload header");
+    const parsed = JSON.parse(header.subarray(0, end).toString("utf8"));
+    if (parsed.schema !== 1 || parsed.part !== part.name || !isDeepStrictEqual(parsed.identity, identity)) throw new Error("Payload header mismatch");
+    return end + 1;
+  } finally { await file.close(); }
+}
+
+export async function restoreEvidence(indexPath, partsDir, output, expected, { diagnostic = false, paths: selection = [] } = {}) {
   validateIdentity(expected);
-  const manifest = JSON.parse(await readFile(indexPath, "utf8"));
+  if (!Array.isArray(selection) || new Set(selection).size !== selection.length || (selection.length && !diagnostic)) throw new Error("Exact paths require diagnostic mode and cannot repeat");
+  selection.forEach(safePath);
+  const index = await readFile(indexPath);
+  if (index.length > indexLimit) throw new Error("Evidence index exceeds limit");
+  const manifest = JSON.parse(index);
   if (manifest.schema !== 1) throw new Error("Unsupported evidence schema");
   for (const key of identityKeys) if (manifest.identity?.[key] !== expected[key]) throw new Error(`Identity mismatch: ${key}`);
-  if (!diagnostic && (!manifest.packComplete || !manifest.uploadComplete || !manifest.testComplete || !completeReport(manifest.report) || manifest.errors.length)) throw new Error("Not complete acceptance evidence");
-  const entries = manifest.entries.filter(e => !diagnostic || e.kind === "diagnostic");
+  if (!diagnostic && !completeBundle(manifest)) throw new Error("Not complete acceptance evidence");
+  const paths = uniqueInventory(manifest.entries, "path", "evidence path");
+  const objects = uniqueInventory(manifest.objects, "id", "objects");
+  const parts = uniqueInventory(manifest.parts, "name", "parts");
+  const entries = selection.length ? selection.map(path => {
+    const entry = paths.get(path);
+    if (!entry || entry.kind !== "diagnostic") throw new Error(`Missing selected diagnostic path: ${path}`);
+    return entry;
+  }) : manifest.entries.filter(e => !diagnostic || e.kind === "diagnostic");
   if (!entries.length) throw new Error("No matching evidence files");
-  const objects = new Map(manifest.objects.map(o => [o.id, o]));
-  const parts = new Map(manifest.parts.map(p => [p.name, p]));
-  if (objects.size !== manifest.objects.length || parts.size !== manifest.parts.length) throw new Error("Duplicate objects or parts");
-  const paths = new Set(); const needed = new Set();
+  const usedObjects = new Set(), needed = new Set(), ranges = new Map();
   for (const entry of entries) {
     safePath(entry.path);
-    if (paths.has(entry.path)) throw new Error("Duplicate evidence path");
-    paths.add(entry.path);
     const object = objects.get(entry.object);
-    if (!object || !shaPattern.test(entry.sha256) || object.sha256 !== entry.sha256 || object.size !== entry.size || object.kind !== entry.kind || !Number.isSafeInteger(entry.size) || entry.size < 0 || !object.slices.length) throw new Error("Invalid evidence object");
+    if (!object || !["acceptance", "diagnostic"].includes(entry.kind) || kindOf(entry.path) !== entry.kind ||
+        !shaPattern.test(entry.sha256) || object.id !== `${entry.kind}-${entry.sha256}` || object.sha256 !== entry.sha256 ||
+        object.size !== entry.size || object.kind !== entry.kind || !Number.isSafeInteger(entry.size) || entry.size < 0 ||
+        !Array.isArray(object.slices) || !object.slices.length) throw new Error("Invalid evidence object");
+    if (usedObjects.has(object.id)) continue; // Deduplicated paths share the same physical byte ranges.
+    usedObjects.add(object.id);
     for (const slice of object.slices) {
       const part = parts.get(slice.part);
-      if (!part || !part.uploaded || part.kind !== object.kind || !shaPattern.test(part.sha256) || !Number.isSafeInteger(part.size) || part.size <= 0 || part.size > payloadLimit ||
+      if (!part || part.uploaded !== true || !/^[1-9]\d*$/.test(part.receipt?.id ?? "") || !shaPattern.test(part.receipt?.digest ?? "") || part.kind !== object.kind || !shaPattern.test(part.sha256) || !Number.isSafeInteger(part.size) || part.size <= 0 || part.size > payloadLimit ||
           !Number.isSafeInteger(slice.offset) || slice.offset < 0 || !Number.isSafeInteger(slice.length) || slice.length <= 0 || slice.offset + slice.length > part.size) throw new Error("Missing or invalid payload part");
       safePath(part.file);
       if (basename(part.file) !== part.file) throw new Error("Part file must be a basename");
       needed.add(part.name);
+      if (!ranges.has(part.name)) ranges.set(part.name, []);
+      ranges.get(part.name).push(slice);
     }
   }
-  // Verify all required payload bytes before creating the restoration directory.
+  if (!diagnostic) checkStrictInventory(manifest, paths, objects, parts, usedObjects, needed);
+  // Full mode covers every declared object/part; diagnostic mode covers only explicit selection.
   for (const name of needed) {
-    const part = parts.get(name);
-    const actual = await digestFile(join(partsDir, part.file));
+    const part = parts.get(name), path = join(partsDir, part.file);
+    const actual = await digestFile(path);
     if (actual.sha256 !== part.sha256 || actual.size !== part.size) throw new Error(`Corrupt or mixed payload: ${name}`);
+    let end = await payloadStart(path, part, manifest.identity);
+    for (const slice of ranges.get(name).sort((a, b) => a.offset - b.offset)) {
+      if (slice.offset < end || (!diagnostic && slice.offset !== end)) throw new Error("Overlapping or unreferenced payload bytes");
+      end = slice.offset + slice.length;
+    }
+    if (!diagnostic && end !== part.size) throw new Error("Unreferenced payload bytes");
   }
   await mkdir(output); // Refuse existing directories, including symlinks, to prevent mixed runs.
   try {
@@ -219,12 +284,28 @@ export async function restoreEvidence(indexPath, partsDir, output, expected, { d
       if (size !== entry.size || hash.digest("hex") !== entry.sha256) throw new Error(`Restored file hash mismatch: ${entry.path}`);
       restored.set(entry.object, target);
     }
+    if (!diagnostic) {
+      const provenance = JSON.parse(await readFile(join(output, "ci-provenance.json"), "utf8"));
+      if (!isDeepStrictEqual(provenance, manifest.identity)) throw new Error("Restored provenance mismatch");
+      const report = JSON.parse(await readFile(join(output, "ci-test-report.json"), "utf8"));
+      if (!isDeepStrictEqual(report, manifest.report)) throw new Error("Restored report mismatch");
+    }
   } catch (error) { await rm(output, { recursive: true, force: true }); throw error; }
-  return { files: entries.length, diagnostic, identity: manifest.identity };
+  return { files: entries.length, diagnostic, partial: diagnostic, selectedPaths: entries.map(e => e.path), fullInventoryVerified: !diagnostic,
+    bundleStatus: { packComplete: manifest.packComplete, testComplete: manifest.testComplete,
+      uploadComplete: manifest.uploadComplete, errors: manifest.errors }, identity: manifest.identity };
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const [command, index, parts, output, identity, mode] = process.argv.slice(2);
-  if (command !== "restore" || !identity || (mode && mode !== "--diagnostic")) throw new Error("Usage: node scripts/ci-evidence.mjs restore INDEX PARTS_DIR NEW_OUTPUT_DIR EXPECTED_IDENTITY_JSON [--diagnostic]");
-  console.log(await restoreEvidence(index, parts, output, JSON.parse(await readFile(identity, "utf8")), { diagnostic: mode === "--diagnostic" }));
+  const [command, index, parts, output, identity, ...options] = process.argv.slice(2);
+  const usage = "Usage: node scripts/ci-evidence.mjs restore INDEX PARTS_DIR NEW_OUTPUT_DIR EXPECTED_IDENTITY_JSON [--diagnostic [--path EXACT_PATH ...]]";
+  if (command !== "restore" || !identity) throw new Error(usage);
+  let diagnostic = false;
+  const paths = [];
+  for (let i = 0; i < options.length; i++) {
+    if (options[i] === "--diagnostic" && !diagnostic) diagnostic = true;
+    else if (options[i] === "--path" && options[i + 1] && !options[i + 1].startsWith("--")) paths.push(options[++i]);
+    else throw new Error(usage);
+  }
+  console.log(JSON.stringify(await restoreEvidence(index, parts, output, JSON.parse(await readFile(identity, "utf8")), { diagnostic, paths }), null, 2));
 }
