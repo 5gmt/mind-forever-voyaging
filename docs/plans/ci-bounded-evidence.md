@@ -1,5 +1,7 @@
 # Transit後のCI保守
 
+現在のcheckpoint（2026-12-01 JST）は、[Transit先行経路の監査分担・状態引継ぎ案](./transit-prefix-audit-scope.md)の独立設計レビューである。最新Fullも個別timeoutで失敗し、Owner承認の方向性を具体化した。以下の実装・暫定措置の履歴と、未実装の設計案を区別する。PRはDraft/Open、追加Fullとmergeは保留。
+
 ## 範囲と受入条件
 
 Owner依頼（2026-11-30）に基づき、Transit desktopの偏りと、失敗artifactが取得上限を超える問題を解消する。
@@ -86,3 +88,18 @@ Owner依頼（2026-11-30）に基づき、Transit desktopの偏りと、失敗ar
 - 最新head / baseのFast確認後、証拠保存付きFullを一度実行する。全10群・95件、全artifactの実size / digest / CRC、完全復元と内容を確認する。失敗runの証拠や別attemptを混ぜない。最終結果はPR本文に追記し、実行中にheadを動かさない。
 
 この決定は暫定timeout変更と最終Full検証を進めるためのOwner承認である。検証未完了のmerge、独立レビューの代用、失敗の免除を意味しない。
+
+## 二回目Fullと先行監査の設計チェックポイント（2026-12-01 JST）
+
+head `1d11c83991711e6c9517279a6e5aba017490c13f` / base `e761b3422736fbfe700cb4ce96d130d7324f2319` の[Full #46394252788 / attempt 1](https://github.com/5gmt/mind-forever-voyaging/actions/runs/46394252788)は94件成功、Guided desktopの540秒timeoutで失敗した。Actionsの2件は成功したが、このrun全体は受入不可。全体23分30秒、24 ZIP / 1,257,682,173 bytes、最大201,326,822 bytes。全13 job経過時間の和9,655秒は課金額や無料枠残量の測定ではない。
+
+Workは全10 indexのsize/digest/CRCとidentity、95件の結果、payload receiptを照合し、失敗群のdiagnostic 4 ZIPから3原本を選択復元した。627,734,692-byte traceはhash一致したが内側ZIPが未完成で、完結した `test.trace` entryだけをCRC照合して部分解析した。Transit本体開始まで約364.586秒、540秒時点は帰着後の日本語表示確認で、累積費用が問題と考えられる。成功9群のpayload内容や全10群の完全復元は監査していない。詳細hash、artifact IDs、解析限界は[PR本文](https://github.com/5gmt/mind-forever-voyaging/pull/135)に記録した。
+
+Ownerは同じ自然sessionを保持した先行監査分担の変更に賛成し、[Sol](https://github.com/5gmt/mind-forever-voyaging/pull/135#pullrequestreview-6119516504)は詳細対応表の作成を承認した。これにより、前節の「構造改善は別PR」という予定を、**#135内で設計レビュー→実装→差分レビューの別checkpointとして扱う**予定へ更新する。既存輸送実装の受入は維持するが、対応表レビュー前の監査削除は未承認。
+
+- [詳細設計](./transit-prefix-audit-scope.md)はChurch/Cinema/Homeの6地点の反復reading監査に限定する。早いprefix helperは全監査を保持する。
+- 委譲先は同じcontrols / viewport / cinema-on-site variantを通るHome専用6正例。Transit内の機能、実操作、raw、ID/echo、録画、進捗と日本語の状態引継ぎを残す。
+- 明示scope、既定動作維持、証拠対応、短い負例、旧/新phase計測、432秒の設計目標とActions例外再評価を定義した。時間削減はまだ実測していない。
+- 本checkpointは文書のみ。自然session、assertion、timeout、95件、10群、25/28/35分、packerや保存方式の実行コードは変更しない。新headでのFast成功もFull受入にはならない。
+
+設計と後続実装の独立レビュー後に最終head/baseの証拠付きFullを行い、同一成功run/attemptの全10群・改訂coverage map・全payloadの独立監査を完了して初めてmergeを判断する。
