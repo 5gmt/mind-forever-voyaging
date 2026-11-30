@@ -56,7 +56,7 @@ CLIが使えないレビュー環境では、同じhead /baseの全差分分類�
 1. PRの最新head SHAとtarget branchの最新base SHAを確認し、headがbaseを含むことを確認する。
 2. Actionsの `CI` → `Run workflow` でPRのbranchを選び、40桁の `head_sha` /`base_sha` を入力する。
 3. 証拠が必要なときは容量と監査日程を確認して `save_evidence=true` を指定する。通常はfalse。
-4. `Full CI <head> / <base>` というrun名を確認し、受入確認コマンドで同一run / attemptの全9群と `ci-gate` の成功を確認する。
+4. `Full CI <head> / <base>` というrun名を確認し、受入確認コマンドで同一run / attemptの全10群と `ci-gate` の成功を確認する。
 
 ```sh
 gh workflow run ci.yml --ref PR_BRANCH \
@@ -72,29 +72,30 @@ ForkのPRはfast検証まで行えるが、手動Fullはbase repository内のレ
 
 ## ブラウザー検証の分配
 
-完全検証は `verify` の成功後、独立した9 runnerで実行する。
+完全検証は `verify` の成功後、独立した10 runnerで実行する。
 各runnerの `workers: 1`、`fullyParallel: false`、`retries: 0` は従来どおりである。
 同じ自然セッションの途中を分割したり、既存assertionを省略したりしない。
 
-| 群 | 内容 | 件数 | 既存群の再配置時の目安 |
+| 群 | 内容 | 件数 | T3最終Fullのjob時間 / 再配分の目安 |
 | --- | --- | ---: | ---: |
-| church | `church-fieldwork.spec.ts` | 10 | 約14分 |
-| power | `power-station-fieldwork.spec.ts` | 9 | 約12分 |
-| remaining | その他すべて。新規specと描画遅延回帰1件も含む | 44 | 既存43件は約13分。追加回帰は別途実測 |
-| cinema-desktop | `cinema-fieldwork.spec.ts`。Desktop正例3件、非録画負例1件、controlled 3件 | 7 | 約14分 |
-| cinema-narrow | `cinema-narrow.spec.ts`。390px正例3件 | 3 | 約8分 |
-| home-desktop | `home-fieldwork.spec.ts`。正例3件、自然負例2件、controlled 3件 | 8 | H3の最終手動Fullで記録 |
-| home-narrow | `home-narrow.spec.ts`。390px正例3件 | 3 | H3の最終手動Fullで記録 |
-| transit-desktop | `transit-fieldwork.spec.ts`。正例3件、自然負例2件、controlled 3件 | 8 | T3の最終手動Fullで記録 |
-| transit-narrow | `transit-narrow.spec.ts`。390px正例3件 | 3 | T3の最終手動Fullで記録 |
+| church | `church-fieldwork.spec.ts` | 10 | 14分38秒 |
+| power | `power-station-fieldwork.spec.ts` | 9 | 13分22秒 |
+| remaining | その他すべて。新規specも含む | 44 | 15分49秒 |
+| cinema-desktop | `cinema-fieldwork.spec.ts` | 7 | 14分22秒 |
+| cinema-narrow | `cinema-narrow.spec.ts` | 3 | 8分35秒 |
+| home-desktop | `home-fieldwork.spec.ts` | 8 | 20分16秒 |
+| home-narrow | `home-narrow.spec.ts` | 3 | 14分01秒 |
+| transit-desktop | `transit-fieldwork.spec.ts`。Classic / Guided、駅のみ負例、controlled 3件 | 6 | 再配分後はテスト約16分の予測 |
+| transit-desktop-actions | `transit-fieldwork-actions.spec.ts`。Actions正例 / 非録画負例 | 2 | 再配分後はテスト約15.5分の予測 |
+| transit-narrow | `transit-narrow.spec.ts`。390px正例3件 | 3 | 20分17秒 |
 
-表の上5群の時間は分散前のログから求めた参考値である。
-既存84件と交通の11件を合わせた95件を含め、Playwrightが列挙する全テストIDを各群の一覧と照合する。
-欠落か重複があれば `verify` は失敗する。
-ブラウザーjobの上限は `transit-desktop` が45分、ほかの8群が35分である。
-Matrix の `fail-fast` は無効にして他群の診断結果も得る。
-映画館の自然経路は96送信または94送信の全体を一群に所属させ、途中分割や保存状態からの再開をしない。
-映画の5群化後の件数、browser step /job /全体時間、retry /skip、通常artifact数の実測は [PR #118](https://github.com/5gmt/mind-forever-voyaging/pull/118) の最終head検証欄を正本とする。
+実測の正本は [T3最終Full](https://github.com/5gmt/mind-forever-voyaging/actions/runs/46299483694) と [Work受入記録](https://github.com/5gmt/mind-forever-voyaging/pull/134#pullrequestreview-6104721132)。旧Transit desktopは8件 / job33分27秒、全体36分02秒だった。2群への分配後は全体23分前後を見込むが、並列枠・setup・保存時間に依存し、まだ実測値ではない。総runner時間は追加setup分増える。
+
+95件を含むPlaywrightの全テストIDを各群の一覧と照合し、欠落・重複を拒否する。
+全jobの上限は35分、Playwright全体25分、browser step28分。25分でPlaywrightが終了処理に入り、28分はその外側の制限となる。setupもjob時間に含まれるので、保存の猶予を常に7分保証する意味ではない。
+Matrixの `fail-fast` は無効。各自然経路は途中分割や保存状態からの再開をしない。Transit Guided単体の540秒上限に対する余裕の小ささは、分配では解決しない。
+
+グループ実行のreporterは期待されるcase一覧、完了結果、時間、retry、添付pathを逐次記録し、skip / retry / 期待された失敗もFull成功とは扱わない。テスト時間は保存を要求しないFullでもjob summaryに残す。通常の `npm run test:e2e` は従来の設定のまま。
 
 ```sh
 node --test tests/ci/*.test.mjs
@@ -113,13 +114,45 @@ node scripts/ci-e2e.mjs church
 
 1. 保存容量を確認し、監査担当者が1日以内に確認できる時点を選ぶ。他リポジトリとPackagesもartifact枠を使う。
 2. 上記の最終Fullを `save_evidence=true` で起動する。
-3. 同一成功run / attemptの全9群のZIPを取得する。名前は `playwright-<group>-<runId>-<runAttempt>`。
-4. 各ZIPの `ci-provenance.json` の `commit` /`base` /`runId` /`runAttempt` /`group` をレビュー対象とartifact名に照合する。
-5. 受入記録の群別対応表からJSON /PNG /TXTとpath添付の実体を監査し、実expiryを記録する。期限内に監査できなければ先に退避する。
+3. 同一成功run / attemptの全10群について、まず `playwright-<group>-<runId>-<runAttempt>-index` を取得する。中の `manifest.json` はschema、identity、全テスト結果、元fileのpath / bytes / SHA-256、重複除去したobjectと分割位置、payload artifact名 / upload ID / ZIP digestを含む。
+4. `identity` のrepository / commit / base / runId / runAttempt / groupを、レビュー対象とGitHubのrun情報に照合する。索引の自己申告だけを根拠にしない。`packComplete` / `testComplete` / `uploadComplete` がすべてtrue、errorsが空であることを確認する。
+5. 索引が指定する**全payload**を取得する。名前は `playwright-<group>-<runId>-<runAttempt>-<acceptanceまたはdiagnostic>-NN`。GitHub APIのsizeが256 MiB未満であること、各ZIPのSHA-256がAPI / 索引のdigestと一致すること、CRCを確認して展開する。各ZIPには同名の `.bin` が1個入る。全binをその群専用の新しいdirectoryに集める。
+6. 下記コマンドで全fileを元のpathへ復元する。レビュー担当が作った期待identityと、payload hash、復元後の全file hash / sizeを検証する。復元先は存在しないdirectoryを指定し、別runのfileを混ぜない。
+7. 復元した `ci-provenance.json` と各受入記録の対応表を照合し、JSON / PNG / TXT / traceなどの実体を監査する。実expiryを記録し、期限内に監査できなければ先に退避する。Transit Actions / 非録画はspec移動でPlaywrightの出力directory名が変わるので、新しい索引のcase / attachment pathを使う。過去受入記録のpathは過去runのものとして保持する。
 
-保存期間は1日で、証拠実行が失敗した場合も生成済みファイルを保存する。失敗runを受入証拠にはしない。
-群を別々のattemptから寄せ集めない。必要な場合は全jobを再実行して同一attemptへそろえる。
-証拠の重複除去と過去artifactの追加削除は、この実行条件変更には含めない。
+期待identityの例（値は監査対象から独立に埋める）:
+
+```json
+{
+  "repository": "5gmt/mind-forever-voyaging",
+  "commit": "<reviewed 40-character head SHA>",
+  "base": "<reviewed 40-character base SHA>",
+  "runId": "<run ID>",
+  "runAttempt": "<attempt>",
+  "group": "transit-desktop-actions"
+}
+```
+
+```sh
+mkdir -p restored
+node scripts/ci-evidence.mjs restore downloads/manifest.json downloads/parts restored/test-results expected-identity.json
+# 失敗調査のみ。通常の受入監査の代わりにはしない。
+node scripts/ci-evidence.mjs restore downloads/manifest.json downloads/parts restored/diagnostics expected-identity.json --diagnostic
+```
+
+元の `test-results/` を丸ごと1個のZIPにする方式を、索引と容量を制限したpayloadへ変更した。同じ群・資料種別内のbyte-identical fileはSHA-256で一度だけ保存し、元のすべてのpathへ復元する。各objectはgzipで圧縮し、192 MiB以下のpayloadに連続格納する。単一traceも複数payloadにまたがれる。外側の固定版upload-artifactはcompression-level 0で1ファイルだけをZIP化するため、256 MiBの輸送予算に十分な余裕を持つ。最終Fullでは実ZIPのsizeも確認する。
+
+失敗trace / error-context / failure PNG / videoはdiagnosticのpayloadへ先に保存し、通常添付とは混載しない。保存枠は1jobにつきpayload9個＋index1個まで。一覧取得APIがページ分割される場合は全ページを取得する。Indexは16 MiB上限で、超過時は一覧を省略したことを明記する小さな失敗indexを残す。超過やupload失敗はindexに明記してjobを失敗させ、残った資料を完全な受入とは扱わない。特に1群約1.7 GiBの圧縮データに近づけば、証拠生成の測定・群の再設計が必要になる。無料枠内であることをこの上限が保証するわけではない。
+
+保存期間は1日。失敗runでも生成済み資料とindexを可能な範囲で残すが、hard cancel、runner喪失、disk full時の保存は保証しない。診断復元は必要なdiagnostic partsだけでも行えるが、成功受入には同一run / attemptの全10群・全payload・全caseが必要。群を別attemptから寄せ集めない。必要なら全jobを再実行してattemptをそろえる。
+
+この変更はダウンロード可能な大きさと同一fileの重複保存を扱う。`retain-on-failure` のtrace生成中のdisk使用量と、先行する長い経路を各テストが再走する計算量は別の課題として残る。旧artifactの削除は含めない。
+
+## 2026-11-30のCI保守の運用受入
+
+[設計・保持する保証](plans/ci-bounded-evidence.md)を参照。独立差分レビュー後、最新head / baseに対し `save_evidence=true` のFullを一度実行する。全10群・95件・no skip/retry、全index / payloadのsizeとdigest、全file復元、通常の内容監査を確認する。新方式の実upload、取得、全体時間と削減byte数はこの実行まで未検証であり、ローカルの分割・復元試験をGitHubでの成功と読み替えない。
+
+長期的にはテスト別時間、元file / unique file / payloadのbyte数を比較する。群が20〜25分に近づくか、個別テストの上限に近づいたら原因を測る。群追加は待ち時間だけを改善し、総runner時間を減らさない。全自然経路の受入と個別境界回帰の責務を対応表に整理してから、先行経路の重複実行を減らす設計を別途審査する。
 
 ## 自動Fast導入時の確認（PR #119）
 

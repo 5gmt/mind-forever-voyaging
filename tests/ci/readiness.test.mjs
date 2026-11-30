@@ -17,7 +17,7 @@ const run = {
 };
 const jobs = ["changes", "verify", "browser-e2e (church)", "browser-e2e (power)", "browser-e2e (remaining)",
   "browser-e2e (cinema-desktop)", "browser-e2e (cinema-narrow)", "browser-e2e (home-desktop)", "browser-e2e (home-narrow)",
-  "browser-e2e (transit-desktop)", "browser-e2e (transit-narrow)", "ci-gate"]
+  "browser-e2e (transit-desktop)", "browser-e2e (transit-desktop-actions)", "browser-e2e (transit-narrow)", "ci-gate"]
   .map(name => ({ name, conclusion: "success", run_attempt: 2 }));
 
 test("Full acceptance requires the current head/base, dispatch and entire successful attempt", () => {
@@ -31,7 +31,7 @@ test("Full acceptance requires the current head/base, dispatch and entire succes
   ]) assert.equal(evaluateRun({ ...run, ...change }, jobs, options).ready, false, JSON.stringify(change));
   assert.equal(evaluateRun(run, jobs.slice(1), options).ready, false);
   assert.equal(evaluateRun(run, jobs.filter(j => !j.name.includes("(transit-")), options).ready, false);
-  for (const group of ["home-desktop", "home-narrow", "transit-desktop", "transit-narrow"]) {
+  for (const group of ["home-desktop", "home-narrow", "transit-desktop", "transit-desktop-actions", "transit-narrow"]) {
     assert.equal(evaluateRun(run, jobs.filter(j => j.name !== `browser-e2e (${group})`), options).ready, false);
   }
   assert.equal(evaluateRun(run, [...jobs, jobs[0]], options).ready, false);

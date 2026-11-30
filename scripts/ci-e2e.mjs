@@ -3,7 +3,8 @@ import { appendFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
-export const groups = ["church", "power", "remaining", "cinema-desktop", "cinema-narrow", "home-desktop", "home-narrow", "transit-desktop", "transit-narrow"];
+export const groups = ["church", "power", "remaining", "cinema-desktop", "cinema-narrow", "home-desktop", "home-narrow", "transit-desktop", "transit-desktop-actions", "transit-narrow"];
+export const groupTimeoutMs = 25 * 60 * 1000;
 export function groupForFile(file) {
   if (file === "church-fieldwork.spec.ts") return "church";
   if (file === "power-station-fieldwork.spec.ts") return "power";
@@ -12,6 +13,7 @@ export function groupForFile(file) {
   if (file === "home-fieldwork.spec.ts") return "home-desktop";
   if (file === "home-narrow.spec.ts") return "home-narrow";
   if (file === "transit-fieldwork.spec.ts") return "transit-desktop";
+  if (file === "transit-fieldwork-actions.spec.ts") return "transit-desktop-actions";
   if (file === "transit-narrow.spec.ts") return "transit-narrow";
   return "remaining"; // Includes new files, so adding a spec cannot silently omit it.
 }
@@ -61,7 +63,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   } else {
     const filters = filtersForGroup(files, process.argv[2], rootDir);
     const result = spawnSync(process.execPath,
-      [resolve("node_modules/@playwright/test/cli.js"), "test", ...filters.map(String)], { stdio: "inherit" });
+      [resolve("node_modules/@playwright/test/cli.js"), "test", `--global-timeout=${groupTimeoutMs}`,
+        `--reporter=list,${resolve("scripts/ci-e2e-reporter.mjs")}`, ...filters.map(String)], { stdio: "inherit" });
     if (result.error) throw result.error;
     process.exit(result.status ?? 1);
   }

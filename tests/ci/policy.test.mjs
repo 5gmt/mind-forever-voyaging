@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { execFileSync } from "node:child_process";
 import { classifyPaths, detectScope, assertGate, gateSummary } from "../../scripts/ci-scope.mjs";
-import { assertPartition, filtersForGroup, groupForFile, groups } from "../../scripts/ci-e2e.mjs";
+import { assertPartition, filtersForGroup, groupForFile, groups, groupTimeoutMs } from "../../scripts/ci-e2e.mjs";
 
 test("new explanatory Markdown is light; executable documents and unknown paths remain full", () => {
   assert.equal(classifyPaths(["AGENTS.md", "PROJECT_STATUS.md", "docs/plans/2041-cinema-fieldwork.md"]), "docs"); // #111
@@ -84,7 +84,7 @@ test("fast checks can finish without browsers but cannot satisfy the Full gate",
 });
 
 test("partition covers each test once and includes newly added specs", () => {
-  assert.deepEqual(groups, ["church", "power", "remaining", "cinema-desktop", "cinema-narrow", "home-desktop", "home-narrow", "transit-desktop", "transit-narrow"]);
+  assert.deepEqual(groups, ["church", "power", "remaining", "cinema-desktop", "cinema-narrow", "home-desktop", "home-narrow", "transit-desktop", "transit-desktop-actions", "transit-narrow"]);
   const rootDir = join(tmpdir(), "amfv checkout (test)", "tests", "e2e");
   const expected = {
     "church-fieldwork.spec.ts": "church",
@@ -94,6 +94,7 @@ test("partition covers each test once and includes newly added specs", () => {
     "home-fieldwork.spec.ts": "home-desktop",
     "home-narrow.spec.ts": "home-narrow",
     "transit-fieldwork.spec.ts": "transit-desktop",
+    "transit-fieldwork-actions.spec.ts": "transit-desktop-actions",
     "transit-narrow.spec.ts": "transit-narrow",
     "restaurant-projection.spec.ts": "remaining",
     "nested/transit-fieldwork.spec.ts": "remaining",
@@ -116,10 +117,33 @@ test("partition covers each test once and includes newly added specs", () => {
   assert.throws(() => assertPartition(all, [[all[0]], [all[0]], [all[1]]]));
 });
 
-test("only transit-desktop gets a 45-minute Full browser job", () => {
+test("browser budget leaves time for teardown and bounded evidence upload", () => {
   const workflow = readFileSync(new URL("../../.github/workflows/ci.yml", import.meta.url), "utf8");
   const browserJob = workflow.match(/^ {2}browser-e2e:\n([\s\S]*?)(?=^ {2}\S)/m)?.[1];
   assert.ok(browserJob);
-  const limit = browserJob.match(/^ {4}timeout-minutes: (.+)$/m)?.[1];
-  assert.equal(limit, "${{ matrix.group == 'transit-desktop' && 45 || 35 }}");
+  const limit = Number(browserJob.match(/^ {4}timeout-minutes: (.+)$/m)?.[1]);
+  const stepLimit = Number(browserJob.match(/^ {8}timeout-minutes: (.+)$/m)?.[1]);
+  assert.equal(limit, 35);
+  assert.ok(groupTimeoutMs / 60000 < stepLimit && stepLimit <= limit - 7);
+  const matrix = browserJob.match(/group: \[(.+)\]/)?.[1].split(", ");
+  assert.deepEqual(matrix, groups);
+  assert.match(browserJob, /if: \$\{\{ !cancelled\(\) && github.event_name == 'workflow_dispatch' && inputs.save_evidence \}\}/);
+  assert.match(browserJob, /BROWSER_OUTCOME: \$\{\{ steps.browser.outcome \}\}/);
+  assert.doesNotMatch(browserJob, /continue-on-error:/);
+});
+
+test("evidence slots preserve failures, pin the uploader and stay within transport bounds", () => {
+  const action = readFileSync(new URL("../../.github/actions/upload-evidence/action.yml", import.meta.url), "utf8");
+  assert.match(action, /id: pack\n {6}if: \$\{\{ !cancelled\(\) \}\}/);
+  const uses = [...action.matchAll(/uses: actions\/upload-artifact@([^ ]+)/g)].map(m => m[1]);
+  assert.equal(uses.length, 10); // Nine bounded payloads plus an index.
+  assert.ok(uses.every(sha => sha === "043fb46d1a93c77aae656e7c1c64a875d1fc6a0a"));
+  for (let i = 1; i <= 9; i++) {
+    const key = `part_${String(i).padStart(2, "0")}`;
+    assert.ok(action.includes(`id: ${key}\n      if: \${{ !cancelled() && steps.pack.outputs.${key} != '' }}`));
+  }
+  assert.equal([...action.matchAll(/retention-days: 1/g)].length, 10);
+  assert.ok(action.indexOf("finalize") < action.indexOf("Upload evidence index including failures"));
+  assert.match(action, /UPLOAD_RESULTS: \$\{\{ toJSON\(steps\) \}\}/);
+  assert.doesNotMatch(action, /continue-on-error:/);
 });
