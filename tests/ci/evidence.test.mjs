@@ -185,8 +185,9 @@ test("action pack/finalize preserves a failed browser outcome and publishes boun
   const head = execFileSync("git", ["rev-parse", "HEAD"], { cwd: f.dir, encoding: "utf8" }).trim();
   const script = fileURLToPath(new URL("../../scripts/ci-evidence-action.mjs", import.meta.url));
   const { cp } = await import("node:fs/promises");
-  for (const outcome of ["success", "failure"]) {
-    const cwd = join(f.dir, outcome); await mkdir(cwd);
+  for (const scenario of ["success", "failure", "upload-failure"]) {
+    const outcome = scenario === "failure" ? "failure" : "success";
+    const cwd = join(f.dir, scenario); await mkdir(cwd);
     await cp(f.source, join(cwd, "test-results"), { recursive: true });
     const env = { ...process.env, GITHUB_REPOSITORY: identity.repository, REVIEWED_HEAD: head, REVIEWED_BASE: identity.base,
       GITHUB_RUN_ID: identity.runId, GITHUB_RUN_ATTEMPT: identity.runAttempt, E2E_GROUP: identity.group,
@@ -199,12 +200,45 @@ test("action pack/finalize preserves a failed browser outcome and publishes boun
     const outputs = await readFile(env.GITHUB_OUTPUT, "utf8");
     assert.ok(outputs.includes(`part_01=${manifest.parts[0].name}`));
     assert.match(outputs, /index=playwright-transit-desktop-123-2-index/);
-    const finalize = spawnSync(process.execPath, [script, "finalize"], { cwd, env: { ...env, UPLOAD_RESULTS: JSON.stringify(receipts(manifest)) }, encoding: "utf8" });
-    assert.equal(finalize.status, outcome === "success" ? 0 : 1, finalize.stderr);
+    const uploads = receipts(manifest);
+    if (scenario === "upload-failure") uploads.part_01 = { outcome: "failure" };
+    const finalize = spawnSync(process.execPath, [script, "finalize"], { cwd, env: { ...env, UPLOAD_RESULTS: JSON.stringify(uploads) }, encoding: "utf8" });
+    assert.equal(finalize.status, scenario === "success" ? 0 : 1, finalize.stderr);
     const saved = JSON.parse(await readFile(manifestPath, "utf8"));
     assert.equal(saved.testComplete, outcome === "success");
-    assert.equal(saved.uploadComplete, true);
+    assert.equal(saved.uploadComplete, scenario !== "upload-failure");
+    const summary = await readFile(env.GITHUB_STEP_SUMMARY, "utf8");
+    const state = `tests=${outcome === "success" ? "passed" : "not accepted"}; packing=complete; payload uploads=${scenario === "upload-failure" ? manifest.parts.length - 1 : manifest.parts.length}/${manifest.parts.length}`;
+    assert.ok(summary.includes(state), summary);
+    assert.ok(finalize.stdout.includes(state), finalize.stdout);
+    if (scenario !== "success") assert.ok(finalize.stderr.includes(state), finalize.stderr);
+    if (scenario === "failure") assert.match(summary, /Browser step outcome: failure/);
+    if (scenario === "upload-failure") assert.match(summary, /Missing or failed upload/);
   }
+});
+
+test("reporter exposes runtime timeout headroom without changing the acceptance verdict", async t => {
+  const f = await fixture(t);
+  const oldSummary = process.env.GITHUB_STEP_SUMMARY;
+  process.env.GITHUB_STEP_SUMMARY = join(f.dir, "budget-summary.md");
+  t.after(() => { if (oldSummary === undefined) delete process.env.GITHUB_STEP_SUMMARY; else process.env.GITHUB_STEP_SUMMARY = oldSummary; });
+  const reporter = new Reporter(); reporter.file = join(f.dir, "report.json");
+  const fake = id => ({ id, timeout: 10000, titlePath: () => ["", "chromium", id], location: { file: join(f.dir, "example.spec.ts") }, parent: { project: () => ({ name: "chromium" }) } });
+  reporter.onBegin({ rootDir: f.dir }, { allTests: () => [fake("near-limit")] });
+  reporter.onTestEnd(fake("near-limit"), { status: "passed", retry: 0, duration: 9500, errors: [], attachments: [] });
+  assert.equal(reporter.onEnd({ status: "passed", duration: 9500 }), undefined);
+  let report = JSON.parse(await readFile(reporter.file, "utf8"));
+  assert.equal(report.results[0].timeoutMs, 10000);
+  assert.equal(completeReport(report), true);
+  assert.match(await readFile(process.env.GITHUB_STEP_SUMMARY, "utf8"), /95\.0%.*NEAR LIMIT/);
+  reporter.onBegin({ rootDir: f.dir }, { allTests: () => [fake("timed-out")] });
+  // A fresh reporter is normally used for each run; reset this unit probe's results.
+  reporter.report.results = [];
+  reporter.onTestEnd(fake("timed-out"), { status: "timedOut", retry: 0, duration: 12000, errors: [{ message: "test timeout" }], attachments: [] });
+  assert.deepEqual(reporter.onEnd({ status: "failed", duration: 12000 }), { status: "failed" });
+  report = JSON.parse(await readFile(reporter.file, "utf8"));
+  assert.equal(completeReport(report), false);
+  assert.match(await readFile(process.env.GITHUB_STEP_SUMMARY, "utf8"), /timedOut.*12\.0.*10\.0.*120\.0%/);
 });
 
 async function twoDiagnosticCases(t, overflow = false) {

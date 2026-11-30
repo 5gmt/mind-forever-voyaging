@@ -18,6 +18,7 @@ try {
     skipped: "test.skip();",
     expectedFailure: "test.fail(); throw new Error('expected failure must not satisfy Full');",
     timedout: "await new Promise(resolve => setTimeout(resolve, 10000));",
+    testTimeout: "test.setTimeout(250); await new Promise(resolve => setTimeout(resolve, 10000));",
   };
   for (const [name, body] of Object.entries(cases)) {
     writeFileSync(join(dir, "probe.spec.mjs"), `import { test } from ${JSON.stringify(library)};\nimport { writeFile } from "node:fs/promises";\ntest('probe', async ({}, testInfo) => { ${body} });\n`);
@@ -33,6 +34,11 @@ try {
     if (name === "passed") {
       const attachment = report.results[0].attachments[0];
       assert.equal(readFileSync(join(dir, "results", attachment.path), "utf8"), "data");
+    }
+    if (name === "testTimeout") {
+      assert.equal(report.results[0].status, "timedOut");
+      assert.equal(report.results[0].timeoutMs, 250);
+      assert.match(readFileSync(join(dir, "summary.md"), "utf8"), /NEAR LIMIT/);
     }
     console.log(`Playwright reporter: ${name} verified`);
   }

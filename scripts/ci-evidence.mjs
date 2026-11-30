@@ -153,6 +153,11 @@ export async function packEvidence(source, dest, identity, { limit = payloadLimi
 
 // Finalize once all bounded upload steps have run, even when one failed.
 // The pinned action returns artifact ID/digest; the actual ZIP size is checked at audit.
+export function evidenceStatus(manifest) {
+  const uploaded = manifest.parts.filter(part => part.uploaded === true).length;
+  return `tests=${manifest.testComplete ? "passed" : "not accepted"}; packing=${manifest.packComplete ? "complete" : "incomplete"}; payload uploads=${uploaded}/${manifest.parts.length}`;
+}
+
 export async function recordUploads(dir, manifest, results) {
   for (const [i, part] of manifest.parts.entries()) {
     const step = results[`part_${String(i + 1).padStart(2, "0")}`];
@@ -163,7 +168,9 @@ export async function recordUploads(dir, manifest, results) {
   }
   manifest.uploadComplete = manifest.packComplete && manifest.parts.length > 0 && manifest.parts.every(p => p.uploaded);
   await saveIndex(dir, manifest);
-  if (!manifest.uploadComplete || !manifest.testComplete || manifest.errors.length) throw new Error("Evidence incomplete; inspect index and job logs");
+  if (!manifest.uploadComplete || !manifest.testComplete || manifest.errors.length) {
+    throw new Error(`Evidence incomplete: ${evidenceStatus(manifest)}. ${manifest.errors.join("; ") || "Test report did not satisfy acceptance"}. Inspect index and browser logs.`);
+  }
 }
 
 function completeBundle(manifest) {

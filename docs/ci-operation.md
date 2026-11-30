@@ -148,6 +148,12 @@ CLIのJSON出力には `selectedPaths`、`partial`、`fullInventoryVerified`、`
 
 完全復元の成功は、与えられた索引と実ファイルの内部整合性を確認したという意味である。元runnerの全ファイルを索引が漏れなく記載したことを単独で証明するものではない。GitHub側のartifact ID / size / digest、ZIP CRC、全10群の対応と証拠内容の独立監査は引き続き別の受入条件とする。
 
+失敗runでは、まず `Run browser acceptance` の最初の失敗を確認する。EvidenceのログとSummaryは `tests`、`packing`、`payload uploads` を別々に表示する。テスト不合格でも分割と全payloadのuploadは成功し得るが、finalizeは受入不可として非zeroを維持する。赤い保存stepだけを根拠にupload障害と判断しない。Summaryのpayload数はindex自身のupload成功を保証しないため、index upload stepも別途確認する。
+
+Browser case durationsには実行時の個別timeoutと使用率を表示する。90%以上は `NEAR LIMIT` とするが、警告のために合否や上限を変えない。Elapsedは終了処理を含むため100%を超えることがある。分割はgroupの所要時間を均すものであり、1件の自然経路が個別timeoutに達する問題は解決しない。
+
+外側の輸送ZIPと復元hashが正常でも、Playwrightが元の `trace.zip` を書き終える前に終了処理のtimeoutに達すると、元ZIP自体が未完成になる。traceを利用する前に、そのZIPの展開・CRCも確認する。回収できた個別entryによる部分調査は診断として記録し、trace全体の正常性やFull受入と混同しない。
+
 元の `test-results/` を丸ごと1個のZIPにする方式を、索引と容量を制限したpayloadへ変更した。同じ群・資料種別内のbyte-identical fileはSHA-256で一度だけ保存し、元のすべてのpathへ復元する。各objectはgzipで圧縮し、192 MiB以下のpayloadに連続格納する。単一traceも複数payloadにまたがれる。外側の固定版upload-artifactはcompression-level 0で1ファイルだけをZIP化するため、256 MiBの輸送予算に十分な余裕を持つ。最終Fullでは実ZIPのsizeも確認する。
 
 失敗trace / error-context / failure PNG / videoはdiagnosticのpayloadへ先に保存し、通常添付とは混載しない。保存枠は1jobにつきpayload9個＋index1個まで。一覧取得APIがページ分割される場合は全ページを取得する。Indexは16 MiB上限で、超過時は一覧を省略したことを明記する小さな失敗indexを残す。超過やupload失敗はindexに明記してjobを失敗させ、残った資料を完全な受入とは扱わない。特に1群約1.7 GiBの圧縮データに近づけば、証拠生成の測定・群の再設計が必要になる。無料枠内であることをこの上限が保証するわけではない。

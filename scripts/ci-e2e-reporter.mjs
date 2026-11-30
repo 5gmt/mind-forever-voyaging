@@ -30,7 +30,7 @@ export default class EvidenceReporter {
   }
   onTestEnd(test, result) {
     this.report.results.push({
-      id: test.id, status: result.status, retry: result.retry, durationMs: result.duration,
+      id: test.id, status: result.status, retry: result.retry, durationMs: result.duration, timeoutMs: test.timeout,
       errors: result.errors.map(e => (e.stack ?? e.message ?? String(e)).slice(0, 16000)),
       attachments: result.attachments.filter(a => a.path).map(a => ({
         name: a.name, path: relative(dirname(this.file), a.path).split("\\").join("/"),
@@ -48,10 +48,14 @@ export default class EvidenceReporter {
     this.report.durationMs = result.duration;
     this.save();
     if (process.env.GITHUB_STEP_SUMMARY) {
-      const lines = ["### Browser case durations", "", "| Test | Status | Seconds |", "| --- | --- | ---: |"];
+      const lines = ["### Browser case durations", "",
+        "Elapsed time includes teardown. Usage >=90% is advisory; limits and acceptance rules are unchanged.", "",
+        "| Test | Status | Seconds | Limit seconds | Usage |", "| --- | --- | ---: | ---: | --- |"];
       for (const test of this.report.expected) {
         const result = this.report.results.find(r => r.id === test.id);
-        lines.push(`| ${test.title.replaceAll("|", "\\|")} | ${result?.status ?? "missing"} | ${result ? (result.durationMs / 1000).toFixed(1) : "—"} |`);
+        const limit = result?.timeoutMs;
+        const usage = limit > 0 ? result.durationMs / limit * 100 : null;
+        lines.push(`| ${test.title.replaceAll("|", "\\|")} | ${result?.status ?? "missing"} | ${result ? (result.durationMs / 1000).toFixed(1) : "—"} | ${limit > 0 ? (limit / 1000).toFixed(1) : "—"} | ${usage === null ? "—" : `${usage.toFixed(1)}%${usage >= 90 ? " NEAR LIMIT" : ""}`} |`);
       }
       appendFileSync(process.env.GITHUB_STEP_SUMMARY, lines.join("\n") + "\n");
     }

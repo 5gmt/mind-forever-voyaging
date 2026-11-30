@@ -45,3 +45,31 @@ Owner依頼（2026-11-30）に基づき、Transit desktopの偏りと、失敗ar
 - 修正前に5件の小さな回帰で両指摘を再現（5件ともRED）。修正後は選択復元・完全復元の境界、追加の参照/範囲/集計不整合、CLIの異常入力を検証した。CI制御34件、lint、TypeScript、diff checkが成功。600 MiB合成試験と自然Chromium経路は今回再実行せず、自動Fastの結果はPRに記録する。
 
 この追補は実装者の修正記録であり、独立再レビューの合格や新Fullの完了を意味しない。修正headの再レビュー後に最終Fullを行う。
+
+## 初回Fullの失敗調査と診断改善（2026-11-30）
+
+[Solの再レビュー](https://github.com/5gmt/mind-forever-voyaging/pull/135#pullrequestreview-6106501794)はhead `5861220ad13fed17bf3ff962d7170a68caa7caa3` / base `e761b3422736fbfe700cb4ce96d130d7324f2319` をFull実行可とした。[Full #46352149210 / attempt 1](https://github.com/5gmt/mind-forever-voyaging/actions/runs/46352149210)の実測は以下。これは失敗runの実装者調査であり、運用受入ではない。
+
+| 項目 | 実測 |
+| --- | --- |
+| Browser | 94件成功、Actionsの録画経路1件が個別540秒timeout。retryなし |
+| 全体 | 22分38秒。旧成功Fullの36分02秒との単純な成功性能比較は不可 |
+| Transit desktop / Actions job | 14分21秒 / 20分28秒 |
+| 次に長いjob | church 17分43秒、home-desktop 17分41秒 |
+| 全13 jobの経過時間の和 | 9,056秒（約151分）。課金時間や無料枠残量の測定ではない |
+| Artifact | 23 ZIP、計1,205,367,412 bytes、最大201,326,838 bytes |
+| 失敗Actions群 | 4 payload＋index、計665,816,113 bytes。packComplete / uploadCompleteはtrue、testCompleteのみfalse |
+
+一次原因は `actions records a complete Brownline ride (desktop)` の個別timeoutで、25分global / 28分step / 35分job上限ではない。後続finalizeの汎用 `Evidence incomplete` は、成功した分割・uploadとブラウザー不合格を区別せず表示していた。保存処理によるテスト失敗ではなく、失敗の見え方に改善余地があった。
+
+失敗群のindexとdiagnostic 3 ZIPを実取得し、GitHub / 索引のdigestとCRCを検証。期待head / base / run / attempt / groupを別途指定して3診断fileを復元した。元traceは579,530,802 bytesで、SHA-256 `cf5b4ec9e1ca463ac57cc90046ca942b2f02e477136cf6ca584d6f660cf77c5a` と一致。分割輸送により512 MiB超のtraceを回収できた。
+
+ただし元trace ZIP自体はcentral directoryを欠き、Playwrightログにも終了処理の30秒timeoutがある。通常のtrace全体監査はできない。ZIP local headerから完結した `test.trace` entry（7,456,036 bytes）をCRC検証付きで抽出し、25,516イベントを部分調査した。540秒到達時はKennedy Park帰還後、最終drawer確認中のclose操作で、その操作自体は約0.2秒で終わっている。単一操作の長い停滞よりも自然経路全体の累積時間が上限に接近したと考えられる。Transit本体の確認開始まで約6分12秒あり、先行milestoneの全受入を同じsessionで繰り返す構造が余裕を圧迫している。これは部分ログに基づく診断で、タイムアウト後に続いた処理を合格証拠とはしない。失敗群のacceptance payloadと他9群のpayload内容は今回監査していない。
+
+今回の修正は診断情報に限定する。
+
+- finalize後の実状態をログとSummaryへ出し、tests / packing / payload uploadsを区別。テスト不合格・保存失敗とも非zeroのままで、indexの失敗記録と厳密な復元条件を維持する。
+- テストごとのruntime timeoutをreportに追加し、Summaryに使用率と90%以上の注意表示を追加。個別timeoutを実際に変更する短いPlaywright probeで確認する。
+- 表示不足を2件の回帰でRED確認後に修正。CI制御35件、実Playwright reporter 6条件、95件の完全分配、lint / TypeScript、build / unit 60件を確認した。新headのFast結果はPRに記録する。
+
+個別timeout、自然経路、assertion、retry、trace設定、pack形式、群、保存容量は変更しない。540秒超過そのものは未解決で、群の追加分割や同じFullの再実行を対策とはしない。次の設計対象は、先行自然sessionを保持したまま、繰り返すUI・言語・scroll監査を各milestoneの検証にどう割り当てるかである。現行の全受入保証を変更する場合は対応表とレビューを先に行う。

@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { appendFile, mkdir, readFile, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
-import { packEvidence, recordUploads, saveIndex } from "./ci-evidence.mjs";
+import { evidenceStatus, packEvidence, recordUploads, saveIndex } from "./ci-evidence.mjs";
 
 const output = resolve("ci-evidence");
 if (process.argv[2] === "pack") {
@@ -28,13 +28,21 @@ if (process.argv[2] === "pack") {
   // Pack errors are deferred until finalize, so diagnostics and the index can upload.
 } else if (process.argv[2] === "finalize") {
   const manifest = JSON.parse(await readFile(resolve(output, "manifest.json"), "utf8"));
-  if (process.env.GITHUB_STEP_SUMMARY) {
-    const totals = manifest.totals;
-    const lines = [`### Evidence: ${manifest.identity.group}`, "",
-      `Files: ${totals.files ?? 0}; distinct contents: ${totals.uniqueFiles ?? 0}.`,
-      `Bytes: original ${totals.originalBytes ?? 0}, distinct ${totals.uniqueBytes ?? 0}, packed ${totals.payloadBytes ?? 0}.`,
-      `Payload artifacts: ${manifest.parts.length}; plus one index. Retention: 1 day.`, ""];
-    await appendFile(process.env.GITHUB_STEP_SUMMARY, lines.join("\n"));
+  try {
+    await recordUploads(output, manifest, JSON.parse(process.env.UPLOAD_RESULTS));
+  } finally {
+    // Record actual upload outcomes even when the browser verdict rejects acceptance.
+    const status = evidenceStatus(manifest);
+    console.log(`Evidence status: ${status}`);
+    if (process.env.GITHUB_STEP_SUMMARY) {
+      const totals = manifest.totals;
+      const lines = [`### Evidence: ${manifest.identity.group}`, "", status, "",
+        "Payload upload success does not imply browser acceptance or a readable original trace ZIP.", "",
+        `Files: ${totals.files ?? 0}; distinct contents: ${totals.uniqueFiles ?? 0}.`,
+        `Bytes: original ${totals.originalBytes ?? 0}, distinct ${totals.uniqueBytes ?? 0}, packed ${totals.payloadBytes ?? 0}.`,
+        `Payload artifacts: ${manifest.parts.length}; plus one index. Retention: 1 day.`, "",
+        ...manifest.errors.map(error => `- ${String(error).replaceAll("\n", " ")}`), ""];
+      await appendFile(process.env.GITHUB_STEP_SUMMARY, lines.join("\n"));
+    }
   }
-  await recordUploads(output, manifest, JSON.parse(process.env.UPLOAD_RESULTS));
 } else throw new Error("Expected pack or finalize");
