@@ -46,3 +46,6 @@ yarn-error.log*
 # Playwright artifacts
 /test-results/
 /playwright-report/
+
+# CI evidence bundles
+/ci-evidence/

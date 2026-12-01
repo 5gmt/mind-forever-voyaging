@@ -98,6 +98,9 @@ jobs:
       - name: Test
         run: npm test
 
+      - name: Check Playwright evidence reporter
+        run: node scripts/check-ci-reporter.mjs
+
       - name: Check complete browser test partition
         run: node scripts/ci-e2e.mjs --check
 
@@ -105,11 +108,11 @@ jobs:
     needs: [changes, verify]
     if: needs.changes.outputs.scope == 'full'
     runs-on: ubuntu-latest
-    timeout-minutes: ${{ matrix.group == 'transit-desktop' && 45 || 35 }}
+    timeout-minutes: 35
     strategy:
       fail-fast: false
       matrix:
-        group: [church, power, remaining, cinema-desktop, cinema-narrow, home-desktop, home-narrow, transit-desktop, transit-narrow]
+        group: [church, power, remaining, cinema-desktop, cinema-narrow, home-desktop, home-narrow, transit-desktop, transit-desktop-actions, transit-narrow]
 
     steps:
       - name: Checkout
@@ -133,38 +136,18 @@ jobs:
         run: npx playwright install --with-deps chromium
 
       - name: Run browser acceptance
+        id: browser
+        timeout-minutes: 28
         env:
           E2E_GROUP: ${{ matrix.group }}
         run: node scripts/ci-e2e.mjs "$E2E_GROUP"
 
-      - name: Record acceptance provenance
+      - name: Upload bounded Playwright evidence
         if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && inputs.save_evidence }}
+        uses: ./.github/actions/upload-evidence
         env:
           E2E_GROUP: ${{ matrix.group }}
-        run: |
-          mkdir -p test-results
-          node --input-type=module <<'JS'
-          import { writeFileSync } from 'node:fs';
-          import { execFileSync } from 'node:child_process';
-          const evidence = {
-            commit: execFileSync('git', ['rev-parse', 'HEAD'], {encoding: 'utf8'}).trim(),
-            base: process.env.REVIEWED_BASE,
-            runId: process.env.GITHUB_RUN_ID,
-            runAttempt: process.env.GITHUB_RUN_ATTEMPT,
-            group: process.env.E2E_GROUP,
-            repository: process.env.GITHUB_REPOSITORY,
-          };
-          writeFileSync('test-results/ci-provenance.json', JSON.stringify(evidence, null, 2) + '\n');
-          JS
-
-      - name: Upload Playwright acceptance artifacts
-        if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && inputs.save_evidence }}
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: playwright-${{ matrix.group }}-${{ github.run_id }}-${{ github.run_attempt }}
-          path: test-results/
-          if-no-files-found: error
-          retention-days: 1
+          BROWSER_OUTCOME: ${{ steps.browser.outcome }}
 
   ci-gate:
     if: always()

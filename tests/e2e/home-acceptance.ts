@@ -1,3 +1,5 @@
+import { switchPrefixPhase, validatePrefixAudit, type TransitPrefixAuditScope } from "./transit-prefix-audit-scope";
+import { verifyPrefixCheckpoint } from "./transit-prefix-checkpoint";
 import { expect, type FrameLocator, type Locator, type Page, type TestInfo } from "@playwright/test";
 import { readFile } from "node:fs/promises";
 import type { BridgePresentation } from "../../app/story-presentation";
@@ -114,9 +116,108 @@ function sliceTurn(command: string, previousInputId: string, p: BridgePresentati
     terminalLine: p.terminalLine - first, activeInput: { ...p.activeInput!, line: p.activeInput!.line! - first } } };
 }
 
-export async function acceptHomeMilestone(page: Page, controls: Controls, testInfo: TestInfo, recordHome = true) {
+type HomeReadingContext = {
+  page: Page; frame: FrameLocator; presentation: Locator; canonical: Locator; input: Locator; blocks: Locator;
+  locale: (language: "English" | "日本語") => Promise<void>;
+  snapshot: () => Promise<{ presentation: BridgePresentation }>;
+  rawTrace: () => Promise<{ requests: string[] }>;
+  inspectMap: (atEntrance: boolean, count: number, stage: string) => Promise<unknown>;
+  assisted: boolean; testInfo: TestInfo;
+};
+
+export async function auditFullHomeReading(context: HomeReadingContext, stage: "living-room" | "return",
+  anchor: Locator, english: string, localized: string, count: number) {
+  const { page, frame, presentation, canonical, input, blocks, locale, snapshot, rawTrace, inspectMap, assisted, testInfo } = context;
+  const { requests } = await rawTrace(), id = activeId((await snapshot()).presentation);
+  const raw = await canonical.innerText(), historyCount = await blocks.count();
+  const evidence: unknown[] = [];
+  await input.fill("LOOK");
+  const englishLine = canonical.locator(".BufferLine").filter({ hasText: english }).last();
+
+  // Compare the actual metrics of the existing reading sizes at each checkpoint.
+  await settingsButton(page).click();
+  const settings = page.locator(".access-panel");
+  await settings.getByRole("button", { name: "S", exact: true }).click();
+  await expect.poll(async () => (await readingLine(anchor)).fontSize).toBe("15px");
+  const small = await readingLine(anchor);
+  await settings.getByRole("button", { name: "L", exact: true }).click();
+  await expect.poll(async () => (await readingLine(anchor)).fontSize).toBe("20px");
+  const large = await readingLine(anchor);
+  expect(parseFloat(large.fontSize)).toBeGreaterThan(parseFloat(small.fontSize));
+  expect(parseFloat(large.lineHeight)).toBeGreaterThan(parseFloat(small.lineHeight));
+  await settings.getByRole("button", { name: "M", exact: true }).click();
+  await settingsButton(page).click();
+
+  for (const language of ["English", "日本語", "English", "日本語"] as const) {
+    await locale(language);
+    await expect(input).toHaveValue("LOOK");
+    const japanese = language === "日本語";
+    const end = japanese ? anchor : englishLine;
+    const surface = japanese ? presentation.locator(".story-presentation-scroll") : frame.locator("#windowport .BufferWindow");
+    const measure = async () => ({
+      lastLine: await readingLine(end),
+      scroll: await surface.evaluate(el => ({ top: el.scrollTop, height: el.clientHeight, total: el.scrollHeight })),
+      input: await input.evaluate(el => ({ focused: document.activeElement === el, box: el.getBoundingClientRect().toJSON() })),
+      panels: await page.locator(".companion-panel").evaluate(el => ({ hidden: el.getAttribute("aria-hidden"),
+        opacity: getComputedStyle(el).opacity, animations: el.getAnimations().filter(a => a.playState !== "finished").length })),
+    });
+    const follow = async () => {
+      await surface.evaluate(el => { el.scrollTop = el.scrollHeight; });
+      await expect.poll(async () => (await readingLine(end)).visible).toBe(true);
+    };
+    await follow();
+    const before = await measure();
+    await surface.evaluate(el => { el.scrollTop = Math.max(0, el.scrollTop - el.clientHeight); });
+    await expect.poll(() => surface.evaluate(el => el.scrollTop)).toBeLessThan(before.scroll.top);
+    const manual = await measure();
+    await openCompanion(page, assisted);
+    const companionOpen = await page.locator(".companion-panel").ariaSnapshot();
+    await closeCompanion(page);
+    const drawerObservation = japanese ? await inspectMap(false, count, stage === "return" && evidence.length === 3 ? "return" : "reading") : null;
+    const afterPanels = await measure();
+    await follow();
+    await input.click();
+    await expect(input).toBeFocused();
+    await expect(input).toBeInViewport({ ratio: 1 });
+    if (japanese) {
+      await expect(presentation).toHaveAttribute("lang", "ja");
+      await expect(canonical).toHaveAttribute("aria-hidden", "true");
+      await expect(canonical).toHaveAttribute("inert", "");
+      await expect(blocks).toHaveCount(historyCount);
+      await expect(presentation.locator(".story-presentation-active-prompt")).toHaveCount(1);
+    } else {
+      await expect(presentation).toBeHidden();
+      await expect(canonical).not.toHaveAttribute("aria-hidden", "true");
+    }
+    const checkpoint: string = `home-${stage}-reading-${evidence.length + 1}`;
+    const beforeScreenshot = await measure();
+    expect(beforeScreenshot.lastLine.visible).toBe(true);
+    expect(beforeScreenshot.input.focused).toBe(true);
+    expect(beforeScreenshot.panels).toEqual({ hidden: "true", opacity: "0", animations: 0 });
+    const aria = await frame.locator("body").ariaSnapshot();
+    // The native status grid remains English in either locale. Compare
+    // owners within the story buffer while retaining full frame evidence.
+    const storyAria = await frame.locator("#windowport .BufferWindow").ariaSnapshot();
+    const accessible = storyAria.replace(/\\"/g, '"');
+    expect(accessible).toContain(japanese ? localized : english);
+    if (english !== localized) expect(accessible).not.toContain(japanese ? english : localized);
+    const lifecycle = await readingTrace(frame, checkpoint), png = await page.screenshot(), afterScreenshot = await measure();
+    expect(afterScreenshot).toEqual(beforeScreenshot);
+    expect((await rawTrace()).requests).toEqual(requests);
+    expect(activeId((await snapshot()).presentation)).toBe(id);
+    expect(await canonical.innerText()).toBe(raw);
+    evidence.push({ checkpoint, language, id, before, manual, companionOpen, drawerObservation, afterPanels, beforeScreenshot, afterScreenshot, lifecycle });
+    await attachEvidence(testInfo, checkpoint + "-accessibility", aria, "text/plain");
+    await attachEvidence(testInfo, checkpoint, png, "image/png");
+  }
+  await attachEvidence(testInfo, `home-${stage}-reading`, JSON.stringify({ small, large, evidence }));
+  await input.fill("");
+}
+
+export async function acceptHomeMilestone(page: Page, controls: Controls, testInfo: TestInfo, recordHome = true, scope?: TransitPrefixAuditScope) {
+  validatePrefixAudit(scope, page, controls, testInfo, recordHome);
   const startedAt = new Date().toISOString();
-  const { frame, presentation, canonical, input, blocks, send, locale, snapshot, rawTrace } = await acceptCinemaMilestone(page, controls, testInfo, true);
+  const { frame, presentation, canonical, input, blocks, send, locale, snapshot, rawTrace } = await acceptCinemaMilestone(page, controls, testInfo, true, scope);
   const fixture = await homeFixture(), copy = await readHomeCopy(), assisted = controls !== "classic";
   const turns: RawTurn[] = [];
   const beforeHome = await rawTrace();
@@ -259,96 +360,25 @@ export async function acceptHomeMilestone(page: Page, controls: Controls, testIn
   const lastHomeLine = read.turn.presentation.lines[lastBody].text;
   await expect(page.locator(".scene-home")).toHaveCount(0);
 
-  const recoverReading = async (stage: "living-room" | "return", anchor: Locator, english: string, localized: string, count: number) => {
-    const { requests } = await rawTrace(), id = activeId((await snapshot()).presentation);
-    const raw = await canonical.innerText(), historyCount = await blocks.count();
-    const evidence: unknown[] = [];
-    await input.fill("LOOK");
-    const englishLine = canonical.locator(".BufferLine").filter({ hasText: english }).last();
+  const fullReading = { page, frame, presentation, canonical, input, blocks, locale, snapshot, rawTrace, inspectMap, assisted, testInfo };
 
-    // Compare the actual metrics of the existing reading sizes at each checkpoint.
-    await settingsButton(page).click();
-    const settings = page.locator(".access-panel");
-    await settings.getByRole("button", { name: "S", exact: true }).click();
-    await expect.poll(async () => (await readingLine(anchor)).fontSize).toBe("15px");
-    const small = await readingLine(anchor);
-    await settings.getByRole("button", { name: "L", exact: true }).click();
-    await expect.poll(async () => (await readingLine(anchor)).fontSize).toBe("20px");
-    const large = await readingLine(anchor);
-    expect(parseFloat(large.fontSize)).toBeGreaterThan(parseFloat(small.fontSize));
-    expect(parseFloat(large.lineHeight)).toBeGreaterThan(parseFloat(small.lineHeight));
-    await settings.getByRole("button", { name: "M", exact: true }).click();
-    await settingsButton(page).click();
-
-    for (const language of ["English", "日本語", "English", "日本語"] as const) {
-      await locale(language);
-      await expect(input).toHaveValue("LOOK");
-      const japanese = language === "日本語";
-      const end = japanese ? anchor : englishLine;
-      const surface = japanese ? presentation.locator(".story-presentation-scroll") : frame.locator("#windowport .BufferWindow");
-      const measure = async () => ({
-        lastLine: await readingLine(end),
-        scroll: await surface.evaluate(el => ({ top: el.scrollTop, height: el.clientHeight, total: el.scrollHeight })),
-        input: await input.evaluate(el => ({ focused: document.activeElement === el, box: el.getBoundingClientRect().toJSON() })),
-        panels: await page.locator(".companion-panel").evaluate(el => ({ hidden: el.getAttribute("aria-hidden"),
-          opacity: getComputedStyle(el).opacity, animations: el.getAnimations().filter(a => a.playState !== "finished").length })),
-      });
-      const follow = async () => {
-        await surface.evaluate(el => { el.scrollTop = el.scrollHeight; });
-        await expect.poll(async () => (await readingLine(end)).visible).toBe(true);
-      };
-      await follow();
-      const before = await measure();
-      await surface.evaluate(el => { el.scrollTop = Math.max(0, el.scrollTop - el.clientHeight); });
-      await expect.poll(() => surface.evaluate(el => el.scrollTop)).toBeLessThan(before.scroll.top);
-      const manual = await measure();
-      await openCompanion(page, assisted);
-      const companionOpen = await page.locator(".companion-panel").ariaSnapshot();
-      await closeCompanion(page);
-      const drawerObservation = japanese ? await inspectMap(false, count, stage === "return" && evidence.length === 3 ? "return" : "reading") : null;
-      const afterPanels = await measure();
-      await follow();
-      await input.click();
-      await expect(input).toBeFocused();
-      await expect(input).toBeInViewport({ ratio: 1 });
-      if (japanese) {
-        await expect(presentation).toHaveAttribute("lang", "ja");
-        await expect(canonical).toHaveAttribute("aria-hidden", "true");
-        await expect(canonical).toHaveAttribute("inert", "");
-        await expect(blocks).toHaveCount(historyCount);
-        await expect(presentation.locator(".story-presentation-active-prompt")).toHaveCount(1);
-      } else {
-        await expect(presentation).toBeHidden();
-        await expect(canonical).not.toHaveAttribute("aria-hidden", "true");
-      }
-      const checkpoint: string = `home-${stage}-reading-${evidence.length + 1}`;
-      const beforeScreenshot = await measure();
-      expect(beforeScreenshot.lastLine.visible).toBe(true);
-      expect(beforeScreenshot.input.focused).toBe(true);
-      expect(beforeScreenshot.panels).toEqual({ hidden: "true", opacity: "0", animations: 0 });
-      const aria = await frame.locator("body").ariaSnapshot();
-      // The native status grid remains English in either locale. Compare
-      // owners within the story buffer while retaining full frame evidence.
-      const storyAria = await frame.locator("#windowport .BufferWindow").ariaSnapshot();
-      const accessible = storyAria.replace(/\\"/g, '"');
-      expect(accessible).toContain(japanese ? localized : english);
-      if (english !== localized) expect(accessible).not.toContain(japanese ? english : localized);
-      const lifecycle = await readingTrace(frame, checkpoint), png = await page.screenshot(), afterScreenshot = await measure();
-      expect(afterScreenshot).toEqual(beforeScreenshot);
-      expect((await rawTrace()).requests).toEqual(requests);
-      expect(activeId((await snapshot()).presentation)).toBe(id);
-      expect(await canonical.innerText()).toBe(raw);
-      evidence.push({ checkpoint, language, id, before, manual, companionOpen, drawerObservation, afterPanels, beforeScreenshot, afterScreenshot, lifecycle });
-      await attachEvidence(testInfo, checkpoint + "-accessibility", aria, "text/plain");
-      await attachEvidence(testInfo, checkpoint, png, "image/png");
-    }
-    await attachEvidence(testInfo, `home-${stage}-reading`, JSON.stringify({ small, large, evidence }));
-    await input.fill("");
-  };
+  const inspectPrefix = (audit: TransitPrefixAuditScope, stage: "living-room" | "return", anchor: Locator, english: string, japanese: string) =>
+    verifyPrefixCheckpoint(audit, testInfo, { page, frame, presentation, canonical, input, blocks, snapshot }, {
+      stage: `home-${stage}`, anchor, anchorText: japanese, anchorLang: english === japanese ? "en" : "ja", story: { english, japanese, owner: "buffer" },
+      inspectPanels: async () => {
+        await openCompanion(page, assisted);
+        const companionOpen = await page.locator(".companion-panel").ariaSnapshot();
+        await closeCompanion(page);
+        const map = await inspectMap(false, stage === "return" ? 8 : 7, stage === "return" ? "return" : "prefix-living-room");
+        return { companionOpen, map };
+      },
+    });
 
   const livingRoomId = locations["Living Room"][1];
   const localizedHomeLine = copy(lastHomeLine, livingRoomId, read.turn.command) ?? lastHomeLine;
-  await recoverReading("living-room", blocks.nth(read.blockStart + lastBody), lastHomeLine, localizedHomeLine, 7);
+  const livingRoomAnchor = blocks.nth(read.blockStart + lastBody);
+  if (scope) await inspectPrefix(scope, "living-room", livingRoomAnchor, lastHomeLine, localizedHomeLine);
+  else await auditFullHomeReading(fullReading, "living-room", livingRoomAnchor, lastHomeLine, localizedHomeLine, 7);
   if (recordHome) await act("RECORD OFF", "Living Room", false, quick("録画停止"));
   await inspectMap(false, recordHome ? 8 : 7, "living-room-after-off");
   for (const [short, place] of [["S", "Hall Near Your Apartment"], ["E", "Parkview Apartments"], ["E", "Southway & Park"], ["N", "Elm & Park"], ["NE", "Kennedy Park"]] as const) {
@@ -359,7 +389,9 @@ export async function acceptHomeMilestone(page: Page, controls: Controls, testIn
   const finalLeaf = final.presentation.lines.findLastIndex((line, i, array) => i < array.length - 1 && Boolean(line.text.trim()));
   const finalText = final.presentation.lines[finalLeaf].text;
   const localizedReturn = copy(finalText, locations["Kennedy Park"][1], final.command) ?? finalText;
-  await recoverReading("return", blocks.nth(await blocks.count() - (final.presentation.lines.length - 1 - finalLeaf)), finalText, localizedReturn, recordHome ? 8 : 7);
+  const returnAnchor = blocks.nth(await blocks.count() - (final.presentation.lines.length - 1 - finalLeaf));
+  if (scope) await inspectPrefix(scope, "return", returnAnchor, finalText, localizedReturn);
+  else await auditFullHomeReading(fullReading, "return", returnAnchor, finalText, localizedReturn, recordHome ? 8 : 7);
 
   const trace = await rawTrace(), actual = trace.requests.slice(1);
   const expected = fixture.sessions[0].submittedCommands.filter((_, i) => recordHome || (i !== 103 && i !== 105));
@@ -383,8 +415,9 @@ export async function acceptHomeMilestone(page: Page, controls: Controls, testIn
   const narrow = page.viewportSize()!.width < 500;
   if (narrow) expect(turns.every(turn => !/Time:|Date:/i.test(turn.status))).toBe(true);
   await attachEvidence(testInfo, "home-runtime-observations", JSON.stringify({ provenance: "fresh Release 79, observed live bridge v3 and actual commands", startedAt,
-    finishedAt: new Date().toISOString(), controls, viewport: page.viewportSize(), recordHome, prefixInputId, trace, turns, warnings,
+    finishedAt: new Date().toISOString(), controls, viewport: page.viewportSize(), recordHome, ...(scope && { auditScope: scope.mode, delegatedAudit: "D3" }), prefixInputId, trace, turns, warnings,
     clock: narrow ? "The narrow window emits no time or date." : "Raw time/date in turn status.", checklist: assisted ? recordHome ? 8 : 7 : null }));
+  switchPrefixPhase(scope, "home", "transit");
   return { frame, presentation, canonical, input, blocks, send, locale, snapshot, rawTrace };
 }
 

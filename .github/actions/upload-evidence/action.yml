@@ -1,0 +1,125 @@
+name: Upload bounded Playwright evidence
+description: Deduplicate, partition and index evidence with the existing pinned uploader.
+runs:
+  using: composite
+  steps:
+    - name: Pack evidence and record provenance
+      id: pack
+      if: ${{ !cancelled() }}
+      shell: bash
+      run: node scripts/ci-evidence-action.mjs pack
+
+    - name: Upload payload 01
+      id: part_01
+      if: ${{ !cancelled() && steps.pack.outputs.part_01 != '' }}
+      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      with:
+        name: ${{ steps.pack.outputs.part_01 }}
+        path: ci-evidence/*-01.bin
+        if-no-files-found: error
+        compression-level: 0
+        retention-days: 1
+
+    - name: Upload payload 02
+      id: part_02
+      if: ${{ !cancelled() && steps.pack.outputs.part_02 != '' }}
+      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      with:
+        name: ${{ steps.pack.outputs.part_02 }}
+        path: ci-evidence/*-02.bin
+        if-no-files-found: error
+        compression-level: 0
+        retention-days: 1
+
+    - name: Upload payload 03
+      id: part_03
+      if: ${{ !cancelled() && steps.pack.outputs.part_03 != '' }}
+      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      with:
+        name: ${{ steps.pack.outputs.part_03 }}
+        path: ci-evidence/*-03.bin
+        if-no-files-found: error
+        compression-level: 0
+        retention-days: 1
+
+    - name: Upload payload 04
+      id: part_04
+      if: ${{ !cancelled() && steps.pack.outputs.part_04 != '' }}
+      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      with:
+        name: ${{ steps.pack.outputs.part_04 }}
+        path: ci-evidence/*-04.bin
+        if-no-files-found: error
+        compression-level: 0
+        retention-days: 1
+
+    - name: Upload payload 05
+      id: part_05
+      if: ${{ !cancelled() && steps.pack.outputs.part_05 != '' }}
+      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      with:
+        name: ${{ steps.pack.outputs.part_05 }}
+        path: ci-evidence/*-05.bin
+        if-no-files-found: error
+        compression-level: 0
+        retention-days: 1
+
+    - name: Upload payload 06
+      id: part_06
+      if: ${{ !cancelled() && steps.pack.outputs.part_06 != '' }}
+      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      with:
+        name: ${{ steps.pack.outputs.part_06 }}
+        path: ci-evidence/*-06.bin
+        if-no-files-found: error
+        compression-level: 0
+        retention-days: 1
+
+    - name: Upload payload 07
+      id: part_07
+      if: ${{ !cancelled() && steps.pack.outputs.part_07 != '' }}
+      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      with:
+        name: ${{ steps.pack.outputs.part_07 }}
+        path: ci-evidence/*-07.bin
+        if-no-files-found: error
+        compression-level: 0
+        retention-days: 1
+
+    - name: Upload payload 08
+      id: part_08
+      if: ${{ !cancelled() && steps.pack.outputs.part_08 != '' }}
+      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      with:
+        name: ${{ steps.pack.outputs.part_08 }}
+        path: ci-evidence/*-08.bin
+        if-no-files-found: error
+        compression-level: 0
+        retention-days: 1
+
+    - name: Upload payload 09
+      id: part_09
+      if: ${{ !cancelled() && steps.pack.outputs.part_09 != '' }}
+      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      with:
+        name: ${{ steps.pack.outputs.part_09 }}
+        path: ci-evidence/*-09.bin
+        if-no-files-found: error
+        compression-level: 0
+        retention-days: 1
+
+    - name: Record all upload outcomes
+      if: ${{ !cancelled() && steps.pack.outputs.index != '' }}
+      shell: bash
+      env:
+        UPLOAD_RESULTS: ${{ toJSON(steps) }}
+      run: node scripts/ci-evidence-action.mjs finalize
+
+    - name: Upload evidence index including failures
+      if: ${{ !cancelled() && steps.pack.outputs.index != '' }}
+      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      with:
+        name: ${{ steps.pack.outputs.index }}
+        path: ci-evidence/manifest.json
+        if-no-files-found: error
+        retention-days: 1

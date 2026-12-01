@@ -82,6 +82,9 @@ jobs:
       - name: Test
         run: npm test
 
+      - name: Check Playwright evidence reporter
+        run: node scripts/check-ci-reporter.mjs
+
       - name: Check complete browser test partition
         run: node scripts/ci-e2e.mjs --check
 
