@@ -1,3 +1,4 @@
+import { attachPrefixInventory, beginTransitPrefixAudit, switchPrefixPhase, verifyPrefixStages } from "./transit-prefix-audit-scope";
 import { expect, type FrameLocator, type Locator, type Page, type TestInfo } from "@playwright/test";
 import { readFile } from "node:fs/promises";
 import type { BridgePresentation } from "../../app/story-presentation";
@@ -232,7 +233,22 @@ async function checkGuidance(region: Locator, sentences: [string, string][], lan
 }
 
 export async function acceptTransitMilestone(page: Page, controls: Controls, testInfo: TestInfo, recordTransit = true) {
-  const context = await acceptHomeMilestone(page, controls, testInfo, true);
+  const scope = beginTransitPrefixAudit(page, controls, testInfo, recordTransit);
+  try {
+    const context = await acceptHomeMilestone(page, controls, testInfo, true, scope);
+    verifyPrefixStages(scope);
+    await acceptTransitTail(page, controls, testInfo, recordTransit, context);
+    switchPrefixPhase(scope, "transit");
+  } catch (error) {
+    // The inventory is diagnostic. A write failure must not replace the test failure.
+    await attachPrefixInventory(scope, false).catch(inventoryError => console.error("Transit prefix inventory", inventoryError));
+    throw error;
+  }
+  await attachPrefixInventory(scope, true);
+}
+
+async function acceptTransitTail(page: Page, controls: Controls, testInfo: TestInfo, recordTransit: boolean,
+  context: Awaited<ReturnType<typeof acceptHomeMilestone>>) {
   const { frame, presentation, canonical, input, blocks, send, locale, snapshot, rawTrace } = context;
   const startedAt = new Date().toISOString(), narrow = page.viewportSize()!.width < 500;
   const copy = await approvedCopy();

@@ -1,3 +1,5 @@
+import { switchPrefixPhase, validatePrefixAudit, type TransitPrefixAuditScope } from "./transit-prefix-audit-scope";
+import { verifyPrefixCheckpoint } from "./transit-prefix-checkpoint";
 import type { CinemaPrefixOptions } from "./restaurant-acceptance";
 import { expect, type Locator, type Page, type TestInfo } from "@playwright/test";
 import { readFile } from "node:fs/promises";
@@ -46,10 +48,12 @@ const lastTextPosition = (paragraph: Locator) => paragraph.evaluate((element) =>
 });
 const lastTextVisible = async (paragraph: Locator) => (await lastTextPosition(paragraph)).lastTextVisible;
 
-export async function acceptChurchMilestone(page: Page, controls: "classic" | "guided" | "actions", testInfo: TestInfo, recordConversation = true, cinema: CinemaPrefixOptions = {}) {
+export async function acceptChurchMilestone(page: Page, controls: "classic" | "guided" | "actions", testInfo: TestInfo, recordConversation = true, cinema: CinemaPrefixOptions = {}, scope?: TransitPrefixAuditScope) {
+  validatePrefixAudit(scope, page, controls, testInfo, recordConversation, cinema.courtRecording ?? "historical");
   const startedAt = new Date().toISOString();
   // Preserve every prior assertion, recording window, attachment and 67 sends.
   const prior = await acceptPowerStationMilestone(page, controls, testInfo, true, cinema);
+  switchPrefixPhase(scope, "throughPower", "church");
   const { frame, presentation, canonical, input, status, blocks, send, locale, snapshot, rawTrace } = prior;
   await input.fill(""); // Power Station deliberately leaves an unsent LOOK draft.
   const attach = (name: string, body: string | Buffer, contentType = "application/json") => attachEvidence(testInfo, name, body, contentType);
@@ -292,7 +296,15 @@ export async function acceptChurchMilestone(page: Page, controls: "classic" | "g
     await attach(`church-${stage}-reading`, JSON.stringify({ recovery, lifecycle: await readingTrace(frame, `church-${stage}-recovery`) }));
     return finalScreenshot!;
   };
-  await recover("conversation", paragraph); await input.fill("");
+  const inspectPrefix = (audit: TransitPrefixAuditScope, stage: "conversation" | "return", anchor: Locator) => verifyPrefixCheckpoint(audit, testInfo,
+    { page, frame, presentation, canonical, input, blocks, snapshot }, {
+      stage: `church-${stage}`, anchor, anchorText: stage === "return" ? "ケネディ公園" : chatJapanese, leaveDraft: true,
+      story: { english: DEPARTURE, japanese: chatJapanese, owner: "frame" },
+      inspectPanels: () => assertActors(false, "日本語"),
+    });
+  if (scope) await inspectPrefix(scope, "conversation", paragraph);
+  else await recover("conversation", paragraph);
+  await input.fill("");
   if (recordConversation) { const start = await act("RECORD OFF", quick("録画停止")); await checkLeaves(start); await recording(false); }
   const look = await act("LOOK", quick("見る")); await place(4, look); await recording(false);
   expect(turns.at(-1)!.presentation.lines.map(({ text }) => text)).not.toContain(PRESENCE);
@@ -304,7 +316,8 @@ export async function acceptChurchMilestone(page: Page, controls: "classic" | "g
     await expect(presentation).toContainText(chatJapanese);
   }
   await map(false, recordConversation ? 6 : 5, "church-return-map");
-  const returnScreenshot = await recover("return", presentation.locator(".story-presentation-title").last());
+  const returnAnchor = presentation.locator(".story-presentation-title").last();
+  const returnScreenshot = scope ? await inspectPrefix(scope, "return", returnAnchor) : await recover("return", returnAnchor);
   const trace = await rawTrace(), requests = trace.requests.slice(1);
   const fixture = JSON.parse(await readFile(new URL(cinema.courtRecording === "cinema-on-site" ? "../fixtures/parchment-cinema-recording-a-observed.json" : "../fixtures/parchment-church-runtime-observed.json", import.meta.url), "utf8"));
   expect(trace.requests[0]).toBe(" "); expect(requests).toHaveLength(recordConversation ? 81 : 79);
@@ -324,9 +337,11 @@ export async function acceptChurchMilestone(page: Page, controls: "classic" | "g
   const warnings = trace.inputs.filter(({ presentation: p }) => p.lines.some(({ text }) => text === "WARNING: Record buffer is now half-full.")); expect(warnings).toHaveLength(1);
   const narrow = page.viewportSize()!.width < 500;
   for (const turn of turns) { if (narrow) expect(turn.status).not.toMatch(/Time:|Date:/i); else expect(turn.status).toMatch(/Time:[\s\S]*Date:/i); }
-  await attach("church-runtime-observations", JSON.stringify({ provenance: "fresh canonical Release 79; live bridge-v3 output and actual parent-to-player requests; no VM edits, injected route reports or saved-game RESTORE", startedAt, finishedAt: new Date().toISOString(), controls, viewport: page.viewportSize(), routeCandidate: cinema.courtRecording ?? "historical recorded round trip", recordConversation, trace, churchTurns: turns, warnings, elapsedMinutes, scrollStart, clockLimitation: narrow ? "canonical narrow status emits no clock/date; no time synthesized" : null, checklist: controls === "classic" ? "not displayed" : recordConversation ? "6/9 auxiliary inference, not original assignment evaluation" : "5/9; unrecorded church conversation adds no task", finalInputId: await inputId() }));
+  await attach("church-runtime-observations", JSON.stringify({ provenance: "fresh canonical Release 79; live bridge-v3 output and actual parent-to-player requests; no VM edits, injected route reports or saved-game RESTORE", startedAt, finishedAt: new Date().toISOString(), controls, viewport: page.viewportSize(), routeCandidate: cinema.courtRecording ?? "historical recorded round trip", recordConversation, ...(scope && { auditScope: scope.mode, delegatedAudit: "D1" }), trace, churchTurns: turns, warnings, elapsedMinutes, scrollStart, clockLimitation: narrow ? "canonical narrow status emits no clock/date; no time synthesized" : null, checklist: controls === "classic" ? "not displayed" : recordConversation ? "6/9 auxiliary inference, not original assignment evaluation" : "5/9; unrecorded church conversation adds no task", finalInputId: await inputId() }));
   await attach("church-return", returnScreenshot, "image/png");
-  return { ...prior, churchTurns: turns, finalInputId: await inputId() };
+  const finalInputId = await inputId();
+  switchPrefixPhase(scope, "church", "cinema");
+  return { ...prior, churchTurns: turns, finalInputId };
 }
 
 // These probes replace only wrapper reports. Parchment stays at its actual

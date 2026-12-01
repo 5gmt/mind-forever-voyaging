@@ -1,3 +1,5 @@
+import { switchPrefixPhase, validatePrefixAudit, type TransitPrefixAuditScope } from "./transit-prefix-audit-scope";
+import { verifyPrefixCheckpoint } from "./transit-prefix-checkpoint";
 import { expect, type Locator, type Page, type TestInfo } from "@playwright/test";
 import { readFile } from "node:fs/promises";
 import { acceptChurchMilestone } from "./church-acceptance";
@@ -37,9 +39,10 @@ const lastTextPosition = (paragraph: Locator) => paragraph.evaluate(element => {
     lastTextRect: last ? { top: last.top, bottom: last.bottom, left: last.left, right: last.right } : null, visibleBounds: bounds, coordinates: window.parent === window ? "parent viewport" : "iframe viewport" };
 });
 
-export async function acceptCinemaMilestone(page: Page, controls: "classic" | "guided" | "actions", testInfo: TestInfo, recordMovie = true) {
+export async function acceptCinemaMilestone(page: Page, controls: "classic" | "guided" | "actions", testInfo: TestInfo, recordMovie = true, scope?: TransitPrefixAuditScope) {
+  validatePrefixAudit(scope, page, controls, testInfo, recordMovie);
   const startedAt = new Date().toISOString();
-  const prior = await acceptChurchMilestone(page, controls, testInfo, true, { courtRecording: "cinema-on-site" });
+  const prior = await acceptChurchMilestone(page, controls, testInfo, true, { courtRecording: "cinema-on-site" }, scope);
   const { frame, presentation, canonical, input, blocks, send, locale, snapshot, rawTrace } = prior;
   await input.fill("");
   const attach = (name: string, body: string | Buffer, contentType = "application/json") => attachEvidence(testInfo, name, body, contentType);
@@ -103,7 +106,7 @@ export async function acceptCinemaMilestone(page: Page, controls: "classic" | "g
     expect(await requestCount()).toBe(count); expect(await inputId()).toBe(id);
     audits.push({ stage, language, atCinema, count, inputId: id, draftOnly: controls === "guided" });
   };
-  const map = async (atCinema: boolean, count: number, stage: string) => {
+  const map = async (atCinema: boolean, count: number, stage: string, prefixCheckpoint = false) => {
     if (controls === "classic") { await expect(page.locator(".compact-map-button, .movement-compass, .scene-actions, .fieldwork-checklist")).toHaveCount(0); return; }
     const before = await requestCount(), id = await inputId();
     await expect(page.locator(".compact-map-button small")).toHaveText(`${count}/9 録画`);
@@ -116,6 +119,7 @@ export async function acceptCinemaMilestone(page: Page, controls: "classic" | "g
     if (page.viewportSize()!.width < 500) await drawer.getByRole("tab", { name: /^要項/ }).click();
     const items = drawer.locator(".fieldwork-checklist li");
     for (const i of [0, 1, 2, 3, 5, 6]) await expect(items.nth(i)).toHaveClass(/complete/);
+    if (prefixCheckpoint) await expect(items).toHaveCount(9);
     const item = items.nth(7); await expect(item.locator("strong")).toHaveText("映画を見に行くこと");
     if (count === 7) await expect(item).toHaveClass(/complete/); else await expect(item).not.toHaveClass(/complete/);
     await item.scrollIntoViewIfNeeded(); await expect(item.locator("strong")).toBeInViewport({ ratio: 1 });
@@ -124,6 +128,7 @@ export async function acceptCinemaMilestone(page: Page, controls: "classic" | "g
     await attach(`cinema-${stage}-drawer-bottom`, JSON.stringify({ viewport: page.viewportSize(), lastItem: await items.last().innerText(), ...bottom }));
     await attach(`cinema-${stage}-brief-accessibility`, await drawer.ariaSnapshot(), "text/plain"); await attach(`cinema-${stage}-brief`, await page.screenshot(), "image/png");
     await drawer.getByRole("button", { name: "地図と現地調査要項を閉じる" }).click();
+    if (prefixCheckpoint) await expect(page.locator(".compact-map-button")).toBeFocused();
     expect(await requestCount()).toBe(before); expect(await inputId()).toBe(id);
   };
   const visit = async (index: number) => {
@@ -195,7 +200,18 @@ export async function acceptCinemaMilestone(page: Page, controls: "classic" | "g
     }
     await attach(`cinema-${stage}-reading`, JSON.stringify({ recovery })); await input.fill(""); return verifiedPNG!;
   };
-  await recover("movie", blocks.nth(movieStart + 4));
+  const inspectPrefix = (audit: TransitPrefixAuditScope, stage: "movie" | "return", anchor: Locator) => verifyPrefixCheckpoint(audit, testInfo,
+    { page, frame, presentation, canonical, input, blocks, snapshot }, {
+      stage: `cinema-${stage}`, anchor, anchorText: stage === "return" ? "ケネディ公園" : movieJapanese,
+      story: { english: movieEnglish, japanese: movieJapanese, owner: "frame" },
+      inspectPanels: async () => {
+        await auditControls(stage === "movie", "日本語", `prefix-${stage}`);
+        await map(stage === "movie", 7, `prefix-${stage}`, true);
+      },
+    });
+  const movieAnchor = blocks.nth(movieStart + 4);
+  if (scope) await inspectPrefix(scope, "movie", movieAnchor);
+  else await recover("movie", movieAnchor);
   if (recordMovie) { await act("RECORD OFF", quick("録画停止")); await recording(false); }
   await act("LOOK", quick("見る")); await recording(false); await visit(4);
   for (const [i, short] of BACK.entries()) {
@@ -204,7 +220,8 @@ export async function acceptCinemaMilestone(page: Page, controls: "classic" | "g
     await visit(3 - i); await recording(false); await expect(presentation).toContainText(movieJapanese);
     if (i === 0) expect(turns.at(-1)!.presentation.lines.map(line => line.text)).not.toContain([...copy.keys()].find(text => text.startsWith("Standing on the south side")));
   }
-  const returnPNG = await recover("return", presentation.locator(".story-presentation-title").last());
+  const returnAnchor = presentation.locator(".story-presentation-title").last();
+  const returnPNG = scope ? await inspectPrefix(scope, "return", returnAnchor) : await recover("return", returnAnchor);
   const trace = await rawTrace(), requests = trace.requests.slice(1), fixture = JSON.parse(await readFile(new URL("../fixtures/parchment-cinema-recording-a-observed.json", import.meta.url), "utf8"));
   expect(trace.requests[0]).toBe(" "); expect(requests).toHaveLength(recordMovie ? 96 : 94);
   const expected = fixture.sessions[0].submittedCommands.filter((_: string, i: number) => recordMovie || ![87, 89].includes(i));
@@ -220,8 +237,9 @@ export async function acceptCinemaMilestone(page: Page, controls: "classic" | "g
   for (let i = 1; i < turns.length; i++) expect(turns[i].submittedInputId).toBe(turns[i - 1].nextInputId);
   expect(trace.inputs.at(-1)!.inputId).toBe(await inputId()); expect(JSON.stringify(trace.inputs)).not.toMatch(/Record buffer full|Auto-deactivation|WARNING: Deactivating record feature/i);
   const warnings = trace.inputs.filter(({ presentation: p }) => p.lines.some(line => line.text === "WARNING: Record buffer is now half-full.")); expect(warnings).toHaveLength(1);
-  await attach("cinema-runtime-observations", JSON.stringify({ provenance: "fresh canonical Release 79; live bridge-v3 output and actual parent-to-player requests; no VM edits, injected route reports or RESTORE", routeCandidate: "A / cinema-on-site courthouse", startedAt, finishedAt: new Date().toISOString(), controls, viewport: page.viewportSize(), recordMovie, trace, cinemaTurns: turns, audits, warnings, elapsedMinutes, clockLimitation: page.viewportSize()!.width < 500 ? "canonical narrow status emits no clock/date; no time synthesized" : null, checklist: controls === "classic" ? "not displayed" : `${recordMovie ? 7 : 6}/9 auxiliary inference, not original assignment evaluation`, finalInputId: await inputId() }));
+  await attach("cinema-runtime-observations", JSON.stringify({ provenance: "fresh canonical Release 79; live bridge-v3 output and actual parent-to-player requests; no VM edits, injected route reports or RESTORE", routeCandidate: "A / cinema-on-site courthouse", startedAt, finishedAt: new Date().toISOString(), controls, viewport: page.viewportSize(), recordMovie, ...(scope && { auditScope: scope.mode, delegatedAudit: "D2" }), trace, cinemaTurns: turns, audits, warnings, elapsedMinutes, clockLimitation: page.viewportSize()!.width < 500 ? "canonical narrow status emits no clock/date; no time synthesized" : null, checklist: controls === "classic" ? "not displayed" : `${recordMovie ? 7 : 6}/9 auxiliary inference, not original assignment evaluation`, finalInputId: await inputId() }));
   await attach("cinema-return", returnPNG, "image/png");
+  switchPrefixPhase(scope, "cinema", "home");
   return prior;
 }
 
