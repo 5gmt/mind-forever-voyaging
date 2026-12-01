@@ -3410,3 +3410,127 @@ test("transit recording requires a new onboard arrival and explicit stop", async
   const platform = observe(initial, platformTurns[9], { priorRoomId: "ELM-AND-UNIVERSITY" });
   assert.equal(platformTurns.slice(10, 18).reduce((state, turn) => observe(state, turn), platform).recording.complete, false);
 });
+
+const readFirstReviewFixture = async () => {
+  const path = new URL("./fixtures/parchment-first-review-runtime-observed.json", import.meta.url);
+  await assert.doesNotReject(access(path), "The first-review capture must be present.");
+  return JSON.parse(await readFile(path, "utf8"));
+};
+
+test("retains first review success and missing-transit evidence", async () => {
+  const evidence = await readFirstReviewFixture();
+  const accepted = await readTransitUnitFixture();
+  assert.equal(evidence.canonicalSha256, accepted.canonicalSha256);
+  assert.deepEqual(evidence.sessions.map(({ controls, recordTransit, review }) =>
+    [controls, recordTransit, review.result]), [
+    ["form", true, "success"], ["mixed", true, "success"], ["mixed", false, "missing-transit"],
+  ]);
+  assert.equal(new Set([...evidence.sessions, ...evidence.probes].map(({ id }) => id)).size,
+    evidence.sessions.length + evidence.probes.length);
+  for (const session of evidence.sessions) {
+    const { controls, recordTransit, submittedCommands, submissions, observations, startup, bridgeCommands, review } = session;
+    const transit = accepted.sessions.find((entry) => entry.controls === controls);
+    const expected = [...transit.submittedCommands];
+    expected[6] = submittedCommands[6];
+    assert.match(expected[6], /^\d+$/);
+    if (!recordTransit) {
+      expected[129] = "WAIT FOR 1 MINUTE";
+      expected.splice(132, 1);
+    }
+    assert.deepEqual(submittedCommands, expected);
+    assert.equal(submissions.length, recordTransit ? 136 : 135);
+    assert.deepEqual(submissions.map(({ command }) => command), expected);
+    for (const [index, submission] of submissions.entries()) {
+      const turn = observations[index];
+      assert.equal(submission.submittedInputId, index ? submissions[index - 1].nextInputId : startup.nextInputId);
+      assert.equal(submission.nextInputId, turn.nextInputId);
+      const prior = transit.observations[!recordTransit && index >= 132 ? index + 1 : index];
+      assert.equal(turn.status.location, prior.status.location);
+      assert.equal(turn.status.mode, !recordTransit && index >= 129 && index <= 131 ? "Simulation Mode" : prior.status.mode);
+    }
+    if (controls === "mixed") assert.match(session.auxiliaryChecklist, recordTransit ? /^9\/9 / : /^8\/9 /);
+    assert.equal(startup.before.statusText.includes("* PART I *"), true);
+    assert.equal(startup.nextInputId, submissions[0].submittedInputId);
+    assert.equal(submissions.at(-1).nextInputId, review.startInputId);
+    assert.deepEqual(observations.at(-1).status, review.prefixStatus);
+    assert.equal(review.steps[0].request.value, "ABORT");
+    const lineRequests = review.steps.filter(({ request }) => request.kind === "line").map(({ request }) => request.value);
+    assert.deepEqual(bridgeCommands, [" ", ...submittedCommands, ...lineRequests]);
+    assert.equal(lineRequests.filter((value) => value === "PEOF").length, 1);
+    assert.ok(review.waits.length <= 30);
+    assert.ok(review.waits.reduce((sum, wait) => sum + wait.requestedMinutes, 0) <= 150);
+    assert.ok(review.events.some(({ kind }) => kind === "review-started"));
+    const invitation = review.events.find(({ kind }) => kind === "invited");
+    assert.equal(review.steps[invitation.step + 1].request.value, "PEOF");
+    const allBodies = review.steps.flatMap(({ response }) => response.map(({ text }) => text)).join("\n");
+    if (recordTransit) {
+      assert.match(allBodies, /An excellent job, PRISM\. We just finished viewing your recordings/);
+      assert.doesNotMatch(allBodies, /there's one omission/);
+    } else {
+      assert.match(allBodies, /there's one omission/);
+      assert.match(allBodies, /Riding some form of public transportation/);
+      assert.doesNotMatch(allBodies, /An excellent job, PRISM\.|Deep into that darkness peering/);
+      assert.ok(review.steps.every(({ observation }) => observation.inputKind === "line"));
+      assert.deepEqual([review.endpoint.mode, review.endpoint.part, review.endpoint.inputKind],
+        ["Communications Mode", "I", "line"]);
+    }
+  }
+  assert.deepEqual(evidence.probes.map(({ kind, review }) => [kind, review.result]),
+    [["pre-simulation-abort", "abort-refused"], ["many-missing", "many-missing"]]);
+  assert.match(evidence.probes[0].review.steps[0].response[0].text, /^ERROR: Not currently simulating\.$/);
+  const manyMissing = evidence.probes[1].review.steps.at(-1).response.map(({ text }) => text).join("\n");
+  assert.match(manyMissing, /you didn't record any of the events the experts asked you for/);
+  assert.match(manyMissing, /Eating a meal in a restaurant[\s\S]*Visiting your own home or living quarters/);
+});
+
+test("preserves both first review character-input boundaries", async () => {
+  const { sessions } = await readFirstReviewFixture();
+  for (const { review } of sessions.filter(({ recordTransit }) => recordTransit)) {
+    const first = review.steps.findIndex(({ observation }) => observation.inputKind === "char");
+    assert.ok(first > 0);
+    const steps = review.steps.slice(first);
+    assert.deepEqual(steps.map(({ request, observation }) => [request.kind, observation.inputKind]),
+      [["line", "char"], ["char", "char"], ["char", "line"]]);
+    assert.deepEqual(steps.slice(1).map(({ request }) => [request.method, request.key, request.value]),
+      [["native-key", "Space", " "], ["native-key", "Space", " "]]);
+    for (const [index, step] of review.steps.entries()) {
+      const { request, observation, response } = step;
+      const { presentation: p, inputId, live } = observation;
+      assert.equal(request.inputId, index ? review.steps[index - 1].observation.inputId : review.startInputId);
+      assert.notEqual(inputId, request.inputId);
+      assert.equal(p.lines[p.activeInput.line].id, inputId);
+      assert.equal(p.activeInput.kind, observation.inputKind);
+      assert.equal(live.inputId, inputId);
+      assert.deepEqual(response, p.lines.slice(p.lines.length - response.length));
+    }
+    assert.equal(new Set(review.steps.map(({ observation }) => observation.inputId)).size, review.steps.length);
+    assert.equal(steps[0].echo.text, ">WAIT FOR 5 MINUTES");
+    assert.match(steps[0].response[0].text, /^Time passes\.\.\.$/);
+    assert.deepEqual(review.waits.at(-1), {
+      step: first, requestedMinutes: 5, observedClockMinutes: null,
+      continuedIntoCharacterInput: true, timePasses: true,
+    });
+    for (const [previous, next] of [[steps[0], steps[1]], [steps[1], steps[2]]]) {
+      const before = previous.observation.live;
+      const after = next.observation.live;
+      assert.equal(after.buffer.id, before.buffer.id);
+      assert.equal(after.buffer.host, before.buffer.host);
+      assert.equal(after.grids[0].id, before.grids[0].id);
+      assert.ok(after.mutations.some(({ selector, removed }) => selector === ".BufferLine" && removed.length > 0));
+      assert.deepEqual(after.nativeKeys.map(({ key, code, repeat, isTrusted, target }) =>
+        [key, code, repeat, isTrusted, target]), [[" ", "Space", false, true, before.input.node]]);
+    }
+    assert.match(steps[0].observation.presentation.lines[steps[0].observation.presentation.terminalLine].text,
+      /^\[Hit\s+any\s+key\s+to\s+continue\.\]/);
+    assert.deepEqual(steps[1].response.filter(({ text }) => text.trim()).slice(0, 5).map(({ text }) => text.trim()), [
+      '"Deep into that darkness peering,', "long I stood there, wondering, fearing,",
+      "Doubting, dreaming dreams no mortal", 'ever dared to dream before."', "-- Edgar Allan Poe",
+    ]);
+    assert.match(steps[1].observation.statusText, /\* PART II \*/);
+    assert.equal(review.endpoint.part, "II");
+    assert.equal(review.endpoint.mode, "Communications Mode");
+    assert.equal(review.endpoint.inputId, steps[2].observation.inputId);
+    assert.equal(steps[2].observation.presentation.lines.at(-1).text, ">");
+    assert.deepEqual(steps.slice(1).map(({ echo }) => echo), [null, null]);
+  }
+});

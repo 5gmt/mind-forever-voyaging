@@ -1,6 +1,6 @@
 # 初回Simulationの正式評価とPart II冒頭への移行計画
 
-> 状態: 計画レビュー待ち。実装開始は独立Solによる計画PRの採択・merge後。
+> 状態: [計画 PR #140](https://github.com/5gmt/mind-forever-voyaging/pull/140) は独立 Sol の採択後に merge 済み。R1 の新しい文字入力と履歴の契約は Work の設計採択待ち。
 >
 > 実装担当: Codex Cloud。実装時は `superpowers:executing-plans` に沿って各タスクの検証とPRを分ける。通常PRは独立Chat Sol、R4の最終受入はAstra / ChatGPT Work。
 >
@@ -125,11 +125,13 @@ flowchart TB
 
 **Consumes:** Transitの採択fixtureとcapture手順、PR #135のCI契約、本書。**Produces:** 正式成功2 fresh sessions（フォームと現行assisted UIを使うもの）、交通だけ非録画の不足1 fresh session、必要な短い別probes、partial failure保存、R2/R4が共有する観測・char・history契約、R3のexact English根拠。
 
-- [ ] sourceを読み、ABORT→審査開始/呼出し→PEOF→評価→文字入力2回→最初の通常lineという候補をcaptureする。WAITは既存parserが受ける有限単位とし、仮上限は30回・合計150 game minutes。呼出しが出たら長く待たずPEOFへ進む。上限は採取の停止条件であり、UIの予測時計にはしない。
-- [ ] 2成功と1不足を独立fresh sessionで採る。positiveは既存136入力、negativeは既存135入力を保持。何を不足と報告したかを保存し、9/9から成功を仮定しない。formal success不成立時は残りの成功採取とR2/R3を止め、失敗evidence-only PRとしてWork判断を求める。
-- [ ] line→char→char→line、二つの文字入力の実ID、Grid/Bufferのclearと再配置、本文・quote・attribution・prompt、echoと未完了WAIT、native character、最終mode/part/inputを記録。旧line専用collectorでcharを取り落とさない。
-- [ ] Unit `retains first review success and missing-transit evidence` と `preserves both first review character-input boundaries` で実fixtureのprefix・要求・境界・不足を固定しRED→GREENを示す。開始前abortや不足多数は短いprobeでraw拒否/fallbackを調べ、全不足経路を増やさない。
-- [ ] `docs/first-review-boundary.md` に必須/optional/fallbackの原文と適用表、型/signature、二つのcharの履歴設計、UI送信規則、未知/再入場/RESTOREの失効表、prefix/tailの時間を確定する。既存2a+2bでの限定構造試験を制御browserで行い、自然採取と区別する。
+R1 の [実測と証拠](../first-review-runtime-evidence.md) および [文字入力と履歴の契約](../first-review-boundary.md) を参照。
+
+- [x] sourceを読み、ABORT→審査開始/呼出し→PEOF→評価→文字入力2回→最初の通常lineという候補をcaptureする。WAITは既存parserが受ける有限単位とし、仮上限は30回・合計150 game minutes。呼出しが出たら長く待たずPEOFへ進む。上限は採取の停止条件であり、UIの予測時計にはしない。
+- [x] 2成功と1不足を独立fresh sessionで採る。positiveは既存136入力、negativeは既存135入力を保持。何を不足と報告したかを保存し、9/9から成功を仮定しない。formal success不成立時は残りの成功採取とR2/R3を止め、失敗evidence-only PRとしてWork判断を求める。
+- [x] line→char→char→line、二つの文字入力の実ID、Grid/Bufferのclearと再配置、本文・quote・attribution・prompt、echoと未完了WAIT、native character、最終mode/part/inputを記録。旧line専用collectorでcharを取り落とさない。
+- [x] Unit `retains first review success and missing-transit evidence` と `preserves both first review character-input boundaries` で実fixtureのprefix・要求・境界・不足を固定しRED→GREENを示す。開始前abortや不足多数は短いprobeでraw拒否/fallbackを調べ、全不足経路を増やさない。
+- [x] `docs/first-review-boundary.md` に必須/optional/fallbackの原文と適用表、型/signature、二つのcharの履歴設計、UI送信規則、未知/再入場/RESTOREの失効表、prefix/tailの時間を確定する。既存2a+2bでの限定構造試験を制御browserで行い、自然採取と区別する。
 - [ ] lint / tsc / npm test / checksum、fixture対応・リンク・diffを確認。Solの通常レビューに加え、**新しいchar/history境界だけはWorkの設計採択**を得る。これはR2以降の開始条件。最終Full/readiness後にmergeし、失敗証拠のmergeだけではR1を完了にしない。
 
 ### R2: 二つの文字入力画面と履歴の限定対応

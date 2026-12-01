@@ -3,22 +3,11 @@ import { createHash, randomUUID } from "node:crypto";
 import { link, mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import { chromium } from "@playwright/test";
 
 const fixtureName = "parchment-transit-runtime";
-const { values: args } = parseArgs({ options: {
-  "base-url": { type: "string", default: "http://127.0.0.1:3100" },
-  output: { type: "string" },
-  "failure-output": { type: "string" },
-} });
-const baseURL = new URL(args["base-url"]);
-const runRoot = await mkdtemp(join(tmpdir(), "amfv-transit-runtime-"));
-const output = resolve(args.output ?? join(runRoot, `${fixtureName}-observed.json`));
-const failureOutput = resolve(args["failure-output"] ?? join(runRoot, `${fixtureName}-failure.json`));
-assert.notEqual(output, failureOutput, "Success and failure destinations must differ.");
-console.log(`Capture root: ${runRoot}`);
-
 const home = JSON.parse(await readFile(new URL("../tests/fixtures/parchment-home-runtime-observed.json", import.meta.url), "utf8"));
 const sha256 = (bytes) => createHash("sha256").update(bytes).digest("hex");
 const canonicalSha256 = sha256(await readFile(new URL("../public/amfv-r79-s851122.z4", import.meta.url)));
@@ -71,35 +60,8 @@ const clockMinutes = (time) => {
 };
 const describeError = ({ name, message, stack }) => ({ name, message, stack });
 
-const evidence = {
-  provenance: "Live Release 79 bridge-v3 reports, Playwright Chromium, production static export, fresh browser context per session.",
-  baseURL: baseURL.href,
-  runId: randomUUID(),
-  startedAt: new Date().toISOString(),
-  canonicalSha256,
-  candidate: "A: delayed in-car recording",
-  outcome: "incomplete",
-  sessions: [],
-  probes: [],
-};
-const json = () => `${JSON.stringify(evidence, null, 2)}\n`;
-const checkpoint = async () => {
-  await writeFile(join(runRoot, "partial.tmp"), json());
-  await rename(join(runRoot, "partial.tmp"), join(runRoot, `${fixtureName}.partial.json`));
-};
-const publish = async (destination) => {
-  await mkdir(dirname(destination), { recursive: true });
-  const staging = await mkdtemp(join(dirname(destination), ".transit-runtime-"));
-  try {
-    const file = join(staging, "fixture.json");
-    await writeFile(file, json());
-    await link(file, destination);
-  } finally {
-    await rm(staging, { recursive: true });
-  }
-};
-
-async function captureSession(browser, session) {
+export async function captureTransitPrefix(browser, session, { baseURL, checkpoint, captureTail }) {
+  const started = performance.now();
   const context = await browser.newContext({ viewport });
   const page = await context.newPage();
   page.setDefaultTimeout(25_000);
@@ -265,6 +227,18 @@ async function captureSession(browser, session) {
     return { drawer, route, landmark: await marker.getAttribute("aria-label") };
   };
 
+  const finishPrefix = async () => {
+    session.bridgeCommands = await player.evaluate(() => window.transitCaptureCommands);
+    assert.deepEqual(session.bridgeCommands, [" ", ...session.submittedCommands]);
+    if (captureTail) {
+      if (mixed && session.kind === "full") {
+        session.auxiliaryChecklist = await page.locator(".compact-map-button small").textContent({ timeout: 2000 });
+      }
+      session.prefixElapsedMs = Math.round(performance.now() - started);
+      await captureTail({ page, player, form, send, currentInputId });
+    }
+  };
+
   try {
     await page.goto(baseURL.href);
     const introduction = page.getByRole("dialog", { name: /A Mind Forever Voyaging/i });
@@ -279,6 +253,11 @@ async function captureSession(browser, session) {
     const after = await waitForReport("line", inputId(before));
     currentInputId = inputId(after);
     session.startup = { command: " ", inputKind: "char", before, after, nextInputId: currentInputId };
+
+    if (session.kind === "pre-simulation-abort") {
+      await finishPrefix();
+      return;
+    }
 
     const accepted = home.sessions.find(({ controls }) => controls === session.controls);
     const full = session.kind === "full";
@@ -308,13 +287,18 @@ async function captureSession(browser, session) {
       requireLeaves(turn, prefixLeaves.get(homeIndex) ?? []);
     }
 
+    if (session.kind === "many-missing") {
+      await finishPrefix();
+      return;
+    }
+
     requireState(await submit("SW"), "Elm & Park");
     const street = requireState(await submit("W"), "Elm & University");
     mark("universityStreet", street);
     if (full) {
       let map;
       if (mixed) {
-        const { drawer, route, landmark } = await selectLandmark(/^Transit, fieldwork destination/i);
+        const { drawer, route, landmark } = await selectLandmark(/^University Tube entrance, fieldwork destination/i);
         map = { landmark, route: await route.ariaSnapshot() };
         await drawer.locator(".fieldwork-close").click();
       }
@@ -351,24 +335,33 @@ async function captureSession(browser, session) {
           turn = beforeArrival(await onboardMinute(turn, "departureWaits"));
         }
         mark("onboardDeparture", turn);
-        assert.ok(session.onboardWaits + 3 <= onboardLimit, "Not enough waits remain to test candidate A.");
+        const recordTransit = session.recordTransit !== false;
+        assert.ok(session.onboardWaits + (recordTransit ? 3 : 4) <= onboardLimit, "Not enough waits remain to test candidate A.");
         // The departure turn is separate from the two unrecorded waits.
         turn = beforeArrival(await onboardMinute(turn, "postDepartureWaits"));
-        beforeArrival(await onboardMinute(turn, "postDepartureWaits"));
+        turn = beforeArrival(await onboardMinute(turn, "postDepartureWaits"));
 
-        const started = beforeArrival(requireState(await formOrAction("RECORD"), "Tubecar", recording));
-        mark("record", started);
-        await snapshots("record");
-        const arrived = await onboardMinute(started, "arrivalWaits");
+        if (recordTransit) {
+          turn = beforeArrival(requireState(await formOrAction("RECORD"), "Tubecar", recording));
+          mark("record", turn);
+          await snapshots("record");
+        } else {
+          session.unrecordedReplacementWaits = 0;
+          turn = beforeArrival(await onboardMinute(turn, "unrecordedReplacementWaits"));
+        }
+
+        const arrived = await onboardMinute(turn, "arrivalWaits");
         requireLeaves(arrived, [arrival, ...junctionSign, open]);
         mark("onboardArrival", arrived);
         await snapshots("onboardArrival");
-        const out = requireState(await submit("OUT"), "Tube Station", recording);
+        const out = requireState(await submit("OUT"), "Tube Station", recordTransit ? recording : normal);
         requireLeaves(out, ["Tube Station", ...junctionSign]);
         assert.ok(body(out).some((line) => line.startsWith("You are on a central platform between four sets of tracks.")));
         mark("junctionPlatform", out);
-        mark("off", requireState(await formOrAction("RECORD OFF"), "Tube Station"));
-        await snapshots("off");
+        if (recordTransit) {
+          mark("off", requireState(await formOrAction("RECORD OFF"), "Tube Station"));
+          await snapshots("off");
+        }
         mark("terminal", requireState(await submit("UP"), "Skybus Terminal"));
         requireState(await submit("SE"), "Main & Kennedy");
         mark("return", requireState(await submit("SW"), "Kennedy Park"));
@@ -382,8 +375,7 @@ async function captureSession(browser, session) {
       }
     }
 
-    session.bridgeCommands = await player.evaluate(() => window.transitCaptureCommands);
-    assert.deepEqual(session.bridgeCommands, [" ", ...session.submittedCommands]);
+    await finishPrefix();
     console.log(`${session.kind} ${session.controls}: ${session.submissions.length} submissions, ${session.stationWaits ?? 0} station waits, ${session.onboardWaits ?? 0} onboard waits.`);
   } catch (error) {
     session.failure = describeError(error);
@@ -396,36 +388,80 @@ async function captureSession(browser, session) {
   }
 }
 
-let browser;
-try {
-  await checkpoint();
-  assert.equal(canonicalSha256, home.canonicalSha256, "Canonical story checksum changed.");
-  const story = await fetch(new URL("/amfv-r79-s851122.z4", baseURL), { signal: AbortSignal.timeout(15_000) });
-  assert.ok(story.ok, `Production story fetch failed: ${story.status}`);
-  assert.equal(sha256(Buffer.from(await story.arrayBuffer())), canonicalSha256, "Served story checksum differs.");
-  browser = await chromium.launch();
-  evidence.chromium = browser.version();
-  for (const [kind, controls] of [["full", "form"], ["full", "mixed"], ["station-only", "form"], ["in-transit-exit", "form"]]) {
-    const session = {
-      kind, controls, id: randomUUID(), startedAt: new Date().toISOString(), viewport,
-      submittedCommands: [], submissions: [], observations: [], warnings: [], checkpoints: {}, surfaceAudit: [],
-    };
-    (kind === "full" ? evidence.sessions : evidence.probes).push(session);
-    await captureSession(browser, session);
+async function main() {
+  const { values: args } = parseArgs({ options: {
+    "base-url": { type: "string", default: "http://127.0.0.1:3100" },
+    output: { type: "string" },
+    "failure-output": { type: "string" },
+  } });
+  const baseURL = new URL(args["base-url"]);
+  const runRoot = await mkdtemp(join(tmpdir(), "amfv-transit-runtime-"));
+  const output = resolve(args.output ?? join(runRoot, `${fixtureName}-observed.json`));
+  const failureOutput = resolve(args["failure-output"] ?? join(runRoot, `${fixtureName}-failure.json`));
+  assert.notEqual(output, failureOutput, "Success and failure destinations must differ.");
+  console.log(`Capture root: ${runRoot}`);
+
+  const evidence = {
+    provenance: "Live Release 79 bridge-v3 reports, Playwright Chromium, production static export, fresh browser context per session.",
+    baseURL: baseURL.href,
+    runId: randomUUID(),
+    startedAt: new Date().toISOString(),
+    canonicalSha256,
+    candidate: "A: delayed in-car recording",
+    outcome: "incomplete",
+    sessions: [],
+    probes: [],
+  };
+  const json = () => `${JSON.stringify(evidence, null, 2)}\n`;
+  const checkpoint = async () => {
+    await writeFile(join(runRoot, "partial.tmp"), json());
+    await rename(join(runRoot, "partial.tmp"), join(runRoot, `${fixtureName}.partial.json`));
+  };
+  const publish = async (destination) => {
+    await mkdir(dirname(destination), { recursive: true });
+    const staging = await mkdtemp(join(dirname(destination), ".transit-runtime-"));
+    try {
+      const file = join(staging, "fixture.json");
+      await writeFile(file, json());
+      await link(file, destination);
+    } finally {
+      await rm(staging, { recursive: true });
+    }
+  };
+
+  let browser;
+  try {
     await checkpoint();
+    assert.equal(canonicalSha256, home.canonicalSha256, "Canonical story checksum changed.");
+    const story = await fetch(new URL("/amfv-r79-s851122.z4", baseURL), { signal: AbortSignal.timeout(15_000) });
+    assert.ok(story.ok, `Production story fetch failed: ${story.status}`);
+    assert.equal(sha256(Buffer.from(await story.arrayBuffer())), canonicalSha256, "Served story checksum differs.");
+    browser = await chromium.launch();
+    evidence.chromium = browser.version();
+    for (const [kind, controls] of [["full", "form"], ["full", "mixed"], ["station-only", "form"], ["in-transit-exit", "form"]]) {
+      const session = {
+        kind, controls, id: randomUUID(), startedAt: new Date().toISOString(), viewport,
+        submittedCommands: [], submissions: [], observations: [], warnings: [], checkpoints: {}, surfaceAudit: [],
+      };
+      (kind === "full" ? evidence.sessions : evidence.probes).push(session);
+      await captureTransitPrefix(browser, session, { baseURL, checkpoint });
+      await checkpoint();
+    }
+    evidence.outcome = "adoption-pending";
+    evidence.finishedAt = new Date().toISOString();
+    await publish(output);
+    console.log(`Wrote two full sessions and two fresh probes to ${output}`);
+  } catch (error) {
+    evidence.outcome = "incomplete";
+    evidence.failure = describeError(error);
+    evidence.finishedAt = new Date().toISOString();
+    await checkpoint();
+    await publish(failureOutput);
+    console.error(`Capture stopped: ${error.message}\nEvidence: ${failureOutput}`);
+    process.exitCode = 1;
+  } finally {
+    await browser?.close();
   }
-  evidence.outcome = "adoption-pending";
-  evidence.finishedAt = new Date().toISOString();
-  await publish(output);
-  console.log(`Wrote two full sessions and two fresh probes to ${output}`);
-} catch (error) {
-  evidence.outcome = "incomplete";
-  evidence.failure = describeError(error);
-  evidence.finishedAt = new Date().toISOString();
-  await checkpoint();
-  await publish(failureOutput);
-  console.error(`Capture stopped: ${error.message}\nEvidence: ${failureOutput}`);
-  process.exitCode = 1;
-} finally {
-  await browser?.close();
 }
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) await main();
