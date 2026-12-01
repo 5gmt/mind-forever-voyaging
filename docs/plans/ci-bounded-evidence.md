@@ -1,6 +1,6 @@
 # Transit後のCI保守
 
-現在のcheckpoint（2026-12-01 JST）は、[Transit先行経路の監査分担・状態引継ぎ案](./transit-prefix-audit-scope.md)の独立設計レビューである。最新Fullも個別timeoutで失敗し、Owner承認の方向性を具体化した。以下の実装・暫定措置の履歴と、未実装の設計案を区別する。PRはDraft/Open、追加Fullとmergeは保留。
+現在のcheckpoint（2026-12-01 JST）は、[CI指定環境での単一ケース診断案](./transit-runtime-diagnostic.md)のレビューである。[先行監査分担設計](./transit-prefix-audit-scope.md)とCodexによるD1–D3実装はSolが承認した。ローカルGuided desktopは約517秒で完走したが時間余裕が不足し、Fullは保留。以下の過去の判断と現在の未解決事項を区別する。PRはDraft/Open、mergeも保留。
 
 ## 範囲と受入条件
 
@@ -103,3 +103,11 @@ Ownerは同じ自然sessionを保持した先行監査分担の変更に賛成�
 - 本checkpointは文書のみ。自然session、assertion、timeout、95件、10群、25/28/35分、packerや保存方式の実行コードは変更しない。新headでのFast成功もFull受入にはならない。
 
 設計と後続実装の独立レビュー後に最終head/baseの証拠付きFullを行い、同一成功run/attemptの全10群・改訂coverage map・全payloadの独立監査を完了して初めてmergeを判断する。
+
+## D1–D3実装受入と残る時間余裕（2026-12-01 JST）
+
+[Solの実装レビュー](https://github.com/5gmt/mind-forever-voyaging/pull/135#pullrequestreview-6124902425)はhead `d8b851e028589ddd389e24b1f36ad67f360a3728` の実装を承認した。Codexのローカル測定では先行経路を約89–93秒短縮し、Guided desktopは516.411 / 517.369秒で完走した。ただし540秒に対し最小余裕22.631秒、432秒の設計目標は未達である。実装の差戻しやtimeout再延長ではなく、時間余裕の判断を別に行う。これらはCodexの報告に帰属し、Workによるローカル原本の独立監査ではない。
+
+Workは既存の旧失敗traceを再集計し、全履歴を読むAPIの反復を確認した。次の作業は新たな監査削減の前に、同じGitHub runnerとPlaywright指定ChromiumでGuided desktopだけを1回測る[診断機構のレビュー](./transit-runtime-diagnostic.md)とする。通常PRの実行コードを変えず、一時branch、1 case、job最大20分、小さい診断artifact、Full readinessによる明示拒否を条件にする。機構は未実装・未実行。必要な場合の次候補は要求配列/ID/statusだけを取り出す観測最適化であり、R0/R1の監査委譲拡張は含めない。
+
+Actions660秒例外、既存10群95件・時間枠・全量証拠契約は維持する。診断成功だけではFull・mergeを解禁せず、意味のある時間余裕の評価と差分レビューを経て通常の最終受入へ進む。

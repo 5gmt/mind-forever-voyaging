@@ -2,6 +2,8 @@
 
 ## 状態・判断の境界
 
+現在の状態: 本設計は[Sol](https://github.com/5gmt/mind-forever-voyaging/pull/135#pullrequestreview-6123422915)が承認し、Codexの実装 `d8b851e` も[独立差分レビュー](https://github.com/5gmt/mind-forever-voyaging/pull/135#pullrequestreview-6124902425)を通過した。残る時間余裕の判断は[単一ケース診断案](./transit-runtime-diagnostic.md)を参照。以下は設計提出時の契約を保存したもので、実装前保留という記述は当時の状態を示す。
+
 2026-12-01 JST、Ownerは同じ自然sessionを維持して先行milestoneの重複監査を整理する方針を承認した。[Solの設計レビュー](https://github.com/5gmt/mind-forever-voyaging/pull/135#pullrequestreview-6119516504)は方向性を承認し、**詳細対応表のレビューまで実装を保留**している。本書は[PR #135](https://github.com/5gmt/mind-forever-voyaging/pull/135)内の設計チェックポイントであり、以下は実装済みの挙動ではない。Draft/Openを維持し、Fullの再実行とmergeは保留する。
 
 照合したソースはhead `1d11c83991711e6c9517279a6e5aba017490c13f`、base `e761b3422736fbfe700cb4ce96d130d7324f2319`。本書の行番号はこのheadに固定する。実装差分のレビュー時には新しい行・証拠パスとの対応を更新する。
