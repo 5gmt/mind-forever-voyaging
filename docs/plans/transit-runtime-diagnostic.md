@@ -1,5 +1,42 @@
 # Transit実装受入後の時間余裕の判断
 
+現在の状態: [単一ケース診断 #46598471418](https://github.com/5gmt/mind-forever-voyaging/actions/runs/46598471418)は成功し、[Solの結果監査](https://github.com/5gmt/mind-forever-voyaging/pull/135#pullrequestreview-6127088433)を通過した。Workは下記の完了判断により性能設計を閉じ、追加のO1/O2や診断反復を行わず、通常PRの最終Fullへ進む。以下の設計時の保留記述は履歴として保存する。
+
+## 診断結果とWorkの完了判断（2026-12-01 JST）
+
+| 項目 | 結果 |
+| --- | --- |
+| 実行 | run `46598471418` / attempt 1、単一diagnostic job成功、wall 8分37秒 |
+| source / reviewed PR / diagnostic | `d8b851e028589ddd389e24b1f36ad67f360a3728` / `f0185144bec091c70dca1dbaee3953da2fd67ff5` / `f100f0e497bae2c424f4e59c9202b1caaf39694c` |
+| base | `e761b3422736fbfe700cb4ce96d130d7324f2319` |
+| 実runtime | Node22.23.5 / npm11.17.0 / Playwright1.62.1 / 既定headless-shell Chromium151.0.7922.34 rev1234 / ubuntu26 image20261122.9.1 |
+| 対象case | Guided desktop録画正例1件、passed / retry0 / 個別上限540秒 |
+| case時間 | **413.110秒、使用率76.50%、上限まで126.890秒（23.5%）** |
+| 設計目標との比較 | 432秒を18.890秒下回った |
+| phase | throughPower106.910、Church46.580、Cinema48.448、Home53.239、Transit157.707秒。prefix255.177秒、D1–D3のaudit29.269秒 |
+| 診断artifact | ID `15462338862`、1,208,403 bytes、1 artifact / 1日保持 |
+| API / 実ZIP SHA-256 | `e9edad0c0aaaea79d167538bd96a322b8e24016e5493ce257bb76680f9f2f2c8` |
+
+Workはrun/job/stepとartifactのGitHub API、実行ログのruntime・成功・upload receiptを直接確認した。ZIPの実取得、CRC、9 exact files、manifest内8 fileのsize/hash、6地点のsource/raw/要求列/ID/録画/日本語/M17/focus/draft/panel/PNG前後の記録の監査は、上記Solレビューに帰属する。Workが同じZIPを再取得・再監査したとは扱わない。
+
+診断JSONにPNG/traceや完全なruntime observation、Home6委譲先の内容は含まれない。229添付 / 41,769,255 bytesはrunnerの添付報告であり、1.2 MBのZIPが全証拠を保存した意味ではない。Solが確認したnormalized requestのhash一致は、fixture全体の独立再取得・replayの代わりではない。これらの意味内容と全原本は最終Fullで監査する。
+
+同じ実行コードのCloud計測より約103–104秒短いが、browserとrunner等の環境差を合わせた結果であり、追加最適化による短縮ではない。一回の成功で再現性を保証しない。一方、指定環境で設計目標を満たし126.890秒の余裕が得られたため、**現時点の実行時間を理由とするFull保留を解除するのに十分**と判断する。最終head/base/Fast確認後に通常Fullを1回行う。O1/O2、先行監査の追加委譲、変更なし診断の再実行は行わない。
+
+### Actions例外の再評価
+
+**desktop Actions録画正例の660秒例外は、本PRの最終Fullとmerge後の当面の運用でも維持する。** 非録画負例と他の個別上限は変更しない。代表的なActionsの指定環境での新実測はまだなく、旧Cloud測定482.934秒は540秒の89.4%だった。Guidedの良好な結果を別caseの解除根拠にしない。これは既にOwner承認された例外の継続判断であり、新たな延長ではない。
+
+最終FullではActionsについて660秒に対する使用率だけでなく、540秒換算の余裕も記録する。解除は次の自然経路拡張前に見直し、通常の次の検証機会へ組み込む。成功Full直後に上限一行だけを変更して同じFullを取り直す運用にはしない。near-limit / 超過時は再延長・無変更rerunで救済せず、原因と設計を再評価する。
+
+### 最終Fullの条件
+
+- 本完了記録を通常PRへ反映し、`d8b851e` 以降は説明文書だけであること、診断workflowが混入していないこと、current baseを含むこと、mergeableと最新Fast成功を確認する。exact final head/baseとWorkの実行可判断はPR本文に記録する。
+- 起動先は `codex/ci-bounded-evidence` の通常 `.github/workflows/ci.yml`。診断branchではない。保存余力と1日以内の監査を確保し、`head_sha` / `base_sha` / `save_evidence=true` で1回実行する。
+- 全13 job・10群95件が同じphysical run/attemptで成功し、skip/retryなし、最終gateまで完了すること。未測定のClassic・非録画や全6Home witnessも含めて判定する。
+- 全index/payload ZIPの実size/digest/CRC、厳密な全原本復元とidentity、R/D対応表、Homeの既定full監査、Transit tailのraw/fixture/PNG/accessibilityを独立監査する。wall / case / group時間と総runner経過時間、実保存量、個別上限使用率を記録する。
+- 診断・旧失敗run・別attemptの証拠を混ぜない。Full失敗または証拠不備ならmergeせず原因別に対応する。**この完了判断はFull実行可であり、merge可ではない。**
+
 ## Work判断（2026-12-01 JST）
 
 [Solの実装レビュー](https://github.com/5gmt/mind-forever-voyaging/pull/135#pullrequestreview-6124902425)はhead `d8b851e028589ddd389e24b1f36ad67f360a3728` / base `e761b3422736fbfe700cb4ce96d130d7324f2319` のD1–D3実装を承認し、実行時間を理由にFullを保留した。Workもこの切り分けを支持する。既存の実装は維持し、**次はCI指定環境でGuided desktopの自然正例1件だけを診断する**案を提出する。これを新たな監査削減より先に行う。

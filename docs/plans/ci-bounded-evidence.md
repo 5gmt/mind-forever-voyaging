@@ -1,6 +1,6 @@
 # Transit後のCI保守
 
-現在のcheckpoint（2026-12-01 JST）は、[CI指定環境での単一ケース診断案](./transit-runtime-diagnostic.md)のレビューである。[先行監査分担設計](./transit-prefix-audit-scope.md)とCodexによるD1–D3実装はSolが承認した。ローカルGuided desktopは約517秒で完走したが時間余裕が不足し、Fullは保留。以下の過去の判断と現在の未解決事項を区別する。PRはDraft/Open、mergeも保留。
+現在のcheckpoint（2026-12-01 JST）は通常PRの最終Fullである。[単一ケース診断とWork完了判断](./transit-runtime-diagnostic.md)でGuided desktop413.110秒 / 上限540秒、126.890秒の余裕と432秒目標達成を確認した。Solの結果監査を受け、追加O1/O2や診断反復は行わない。Actions660秒例外を再評価して維持する。最終head/baseとFastを確認後、証拠付きFullを1回実行し全10群を監査する。PRはDraft/Open、merge受入は未完了。以下は判断の履歴である。
 
 ## 範囲と受入条件
 
