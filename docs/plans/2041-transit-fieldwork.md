@@ -7,7 +7,7 @@
 **Architecture:** 既存2a+2bとexact observed-leaf catalogを使う。同名の駅・車両についてだけ、新しいraw turnと直前の確実な観測を使う限定adapterを追加し、観測時scopeをhistoryに保存する。運行時計や車両位置を独自にシミュレートしない。
 **Tech Stack:** Next.js / React / TypeScript、Release 79 / Parchment、bridge-v3、Node test runner、Playwright / Chromium。
 **Spec:** 本書の「選定」「候補経路と採択gate」「観測と操作の契約」「受入境界」。[憲章](../../PROJECT_CHARTER.md)、[AGENTS.md](../../AGENTS.md)、[CI運用](../ci-operation.md)を保持する。
-**Status:** T1 は交通候補 A、有限待機と観測・操作契約を独立 Sol が採択し、[PR #132](https://github.com/5gmt/mind-forever-voyaging/pull/132) が `ec40d4478afdc752b1fb9e90cc739fb0cb15961b` でマージされた。[T2 の英日文案](../transit-copy-packet.md)は[独立 Sol の最終承認](https://github.com/5gmt/mind-forever-voyaging/pull/133#pullrequestreview-6101657195)を経て、[PR #133](https://github.com/5gmt/mind-forever-voyaging/pull/133) の `c217b1f105db55ee66df3bc0a2b05eec9bfbfe5e` でマージされた。T3 は実装 PR の提出段階。[受入記録](../transit-fieldwork-acceptance.md)を参照。
+**Status:** T1 は交通候補 A、有限待機と観測・操作契約を独立 Sol が採択し、[PR #132](https://github.com/5gmt/mind-forever-voyaging/pull/132) が `ec40d4478afdc752b1fb9e90cc739fb0cb15961b` でマージされた。[T2 の英日文案](../transit-copy-packet.md)は[独立 Sol の最終承認](https://github.com/5gmt/mind-forever-voyaging/pull/133#pullrequestreview-6101657195)を経て、[PR #133](https://github.com/5gmt/mind-forever-voyaging/pull/133) の `c217b1f105db55ee66df3bc0a2b05eec9bfbfe5e` でマージされた。T3は[Work最終受入](https://github.com/5gmt/mind-forever-voyaging/pull/134#pullrequestreview-6104721132)後、PR #134を `e761b3422736fbfe700cb4ce96d130d7324f2319` でmergeし、merge後Fast・#29報告・#129 closeまで完了した。[受入記録](../transit-fieldwork-acceptance.md)を参照。以下のCI群数・所要時間は当時の履歴で、現在の10群/index-payload運用は[CI運用](../ci-operation.md)とPR #135を正本とする。次期範囲は[初回正式評価の計画](first-simulation-review.md)に分離する。
 **Baseline:** Homeの[PR #126](https://github.com/5gmt/mind-forever-voyaging/pull/126)、merge `76f2c438e69a81d13dfba6c8fa2ab42b5598f4b9`。実行時には最新target branch `codex/modern-amfv` を含める。
 **Execution root:** [#29](https://github.com/5gmt/mind-forever-voyaging/issues/29)。2026-11-28 JSTのownerによる次期milestone設計・タスク作成依頼に基づく。
 
@@ -161,7 +161,7 @@ Full / auto-deactivation、途中OFF、missing status / 不安定input、未知�
 - [x] Desktop specに3正例・非録画全経路・短い駅のみ負例・controlled3件、narrow specに3正例を実装する。既存84件を保持し **少なくとも95 browser cases** とする。別probeやunitでcoveredの境界を、理由なく全長経路へ重複展開しない。
 - [x] 同一checkpointのreading / focus / locale / live status / drawerをJSON / PNG / accessibilityとして添付し、受入条件と実ファイルの索引を作る。Controlled証拠のprovenanceを自然runtimeと分ける。
 - [x] 短いunit / controlled、影響する自然経路、lint / tsc / `npm test` / checksum、CI制御 / partitionを検証した。失敗、再実行、環境制約、実測時間は[受入記録](../transit-fieldwork-acceptance.md)に記載した。
-- [ ] Sol通常レビュー後、最終head/baseのFullで全検証と証拠保存を兼ねる。Workへ受入対応表と全ZIPを渡し、merge後Fast、#29報告、T3 closeまで行う。最終CI / merge SHAはPRのレビュー記録を正本にし、自己参照の文書commitでFullを無効にしない。
+- [x] Sol通常レビュー後、最終head/baseのFullで全検証と証拠保存を兼ねる。Workへ受入対応表と全ZIPを渡し、merge後Fast、#29報告、T3 closeまで行う。最終CI / merge SHAはPRのレビュー記録を正本にし、自己参照の文書commitでFullを無効にしない。
 
 ## CIとレビュー負荷
 
