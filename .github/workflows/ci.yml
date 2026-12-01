@@ -1,173 +1,454 @@
 name: CI
-run-name: Full CI ${{ inputs.head_sha }} / ${{ inputs.base_sha }}
+run-name: Transit diagnostic ${{ inputs.head_sha }} / ${{ inputs.base_sha }}
 
 on:
   workflow_dispatch:
     inputs:
       head_sha:
-        description: 'Reviewed PR head: full 40-character SHA (select that PR branch above)'
+        description: 'Independently reviewed diagnostic branch head (full SHA)'
         type: string
         required: true
       base_sha:
-        description: 'Reviewed target branch: full 40-character SHA, already included in head'
+        description: 'Reviewed codex/modern-amfv base (full SHA)'
         type: string
         required: true
-      save_evidence:
-        description: 'Upload complete acceptance evidence for 1 day (check storage and arrange audit first)'
-        type: boolean
-        default: false
 
 permissions:
   contents: read
 
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
-
-env:
-  REVIEWED_HEAD: ${{ inputs.head_sha }}
-  REVIEWED_BASE: ${{ inputs.base_sha }}
-
 jobs:
-  changes:
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    outputs:
-      scope: ${{ steps.scope.outputs.scope }}
-    steps:
-      - name: Checkout comparison history
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-
-      - name: Set up Node.js
-        uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
-        with:
-          node-version: '22'
-          package-manager-cache: false
-
-      - name: Validate reviewed head and current base
-        run: node scripts/ci-reviewed-ref.mjs
-
-      - name: Validate workflows
-        run: bash scripts/lint-workflows.sh
-
-      - name: Test CI policy
-        run: node --test tests/ci/*.test.mjs
-
-      - name: Classify the complete change
-        id: scope
-        run: node scripts/ci-scope.mjs
-
-  verify:
-    needs: changes
-    if: needs.changes.outputs.scope != 'docs'
+  transit-runtime-diagnostic:
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    env:
+      DIAGNOSTIC_HEAD: ${{ inputs.head_sha }}
+      REVIEWED_BASE: ${{ inputs.base_sha }}
 
     steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Set up Node.js
-        uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
-        with:
-          node-version: '22'
-          package-manager-cache: false
-
-      - name: Set up npm
-        run: bash scripts/bootstrap-npm.sh
-
-      - name: Install dependencies
-        run: npm ci
-
-      - name: Verify canonical story artifact
-        shell: bash
-        run: |
-          echo "14e2fd1872c9487e2ca51a7975590358f5ca42a4b439abc39c60b6653511216d  public/amfv-r79-s851122.z4" | sha256sum --check --strict
-
-      - name: Lint
-        run: npm run lint
-
-      - name: Type check
-        run: npx tsc --noEmit
-
-      - name: Test
-        run: npm test
-
-      - name: Check Playwright evidence reporter
-        run: node scripts/check-ci-reporter.mjs
-
-      - name: Check complete browser test partition
-        run: node scripts/ci-e2e.mjs --check
-
-  browser-e2e:
-    needs: [changes, verify]
-    if: needs.changes.outputs.scope == 'full'
-    runs-on: ubuntu-latest
-    timeout-minutes: 35
-    strategy:
-      fail-fast: false
-      matrix:
-        group: [church, power, remaining, cinema-desktop, cinema-narrow, home-desktop, home-narrow, transit-desktop, transit-desktop-actions, transit-narrow]
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Set up Node.js
-        uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
-        with:
-          node-version: '22'
-          package-manager-cache: false
-
-      - name: Set up npm
-        run: bash scripts/bootstrap-npm.sh
-
-      - name: Install dependencies
-        run: npm ci
-
-      - name: Install Chromium
-        run: npx playwright install --with-deps chromium
-
-      - name: Run browser acceptance
-        id: browser
-        timeout-minutes: 28
-        env:
-          E2E_GROUP: ${{ matrix.group }}
-        run: node scripts/ci-e2e.mjs "$E2E_GROUP"
-
-      - name: Upload bounded Playwright evidence
-        if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && inputs.save_evidence }}
-        uses: ./.github/actions/upload-evidence
-        env:
-          E2E_GROUP: ${{ matrix.group }}
-          BROWSER_OUTCOME: ${{ steps.browser.outcome }}
-
-  ci-gate:
-    if: always()
-    needs: [changes, verify, browser-e2e]
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - name: Checkout
+      - name: Checkout comparison history
+        id: checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Recheck reviewed head and base
-        run: node scripts/ci-reviewed-ref.mjs
+      - name: Set up Node.js
+        uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        with:
+          node-version: '22'
+          package-manager-cache: false
 
-      - name: Check required results
+      - name: Prepare diagnostic and verify refs
+        id: refs
+        shell: bash
+        run: |
+          set -euo pipefail
+          diag_dir="$(mktemp -d "$RUNNER_TEMP/transit-runtime.XXXXXX")"
+          cat > "$diag_dir/diagnostic.mjs" <<'NODE'
+          import assert from "node:assert/strict";
+          import { execFileSync, spawnSync } from "node:child_process";
+          import { createHash } from "node:crypto";
+          import { appendFileSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, writeFileSync } from "node:fs";
+          import { createRequire } from "node:module";
+          import { dirname, join, resolve } from "node:path";
+          import { isDeepStrictEqual as same } from "node:util";
+
+          const env = process.env;
+          const dir = env.DIAGNOSTIC_DIR;
+          const results = join(dir, "results");
+          const reportFile = "ci-test-report.json";
+          const stageNames = ["church-conversation", "church-return", "cinema-movie", "cinema-return", "home-living-room", "home-return"];
+          const file = "transit-fieldwork.spec.ts";
+          const title = "guided records a complete Brownline ride (desktop)";
+          const project = "chromium";
+          const viewport = { width: 1440, height: 900 };
+
+          const source = "d8b851e028589ddd389e24b1f36ad67f360a3728";
+          const reviewed = "f0185144bec091c70dca1dbaee3953da2fd67ff5";
+          const reviewedBase = "e761b3422736fbfe700cb4ce96d130d7324f2319";
+          const branchRef = "refs/heads/codex/transit-runtime-diagnostic-135-f018514";
+          const sourceRef = "refs/heads/codex/ci-bounded-evidence";
+          const pullRef = "refs/pull/135/head";
+          const baseRef = "refs/heads/codex/modern-amfv";
+          const repository = "5gmt/mind-forever-voyaging";
+
+          const run = (command, args) => execFileSync(command, args, { encoding: "utf8" }).trim();
+          const git = (...args) => run("git", args);
+          const sha256 = data => createHash("sha256").update(data).digest("hex");
+          const readJson = path => JSON.parse(readFileSync(path, "utf8"));
+          const writeJson = (path, data) => writeFileSync(path, JSON.stringify(data, null, 2) + "\n", { flag: "wx" });
+
+          function diff(from, to) {
+            const fields = git("diff", "--raw", "--no-abbrev", "--no-renames", "-z", from, to, "--").split("\0");
+            assert.equal(fields.pop(), "");
+            const changes = [];
+            for (let index = 0; index < fields.length; index += 2) {
+              const match = /^:(000000|100644) 100644 [a-f0-9]{40} [a-f0-9]{40} ([AM])$/.exec(fields[index]);
+              assert.ok(match && (match[1] === "000000") === (match[2] === "A"), "Unexpected change type or file mode");
+              changes.push([match[2], fields[index + 1]]);
+            }
+            return changes;
+          }
+
+          function verifyRefs() {
+            const head = env.DIAGNOSTIC_HEAD;
+            const base = env.REVIEWED_BASE;
+            assert.match(head ?? "", /^[a-f0-9]{40}$/);
+            assert.ok(head !== "0".repeat(40));
+            assert.equal(base, reviewedBase, "Base differs from the diagnostic design review");
+            assert.equal(env.GITHUB_REPOSITORY, repository);
+            assert.equal(env.GITHUB_EVENT_NAME, "workflow_dispatch");
+            assert.equal(env.GITHUB_RUN_ATTEMPT, "1", "Diagnostic reruns require a new review");
+            assert.equal(env.GITHUB_REF, branchRef);
+            assert.equal(env.GITHUB_SHA, head);
+            const upstream = "https://github.com/" + repository;
+            assert.ok([upstream, upstream + ".git"].includes(git("remote", "get-url", "origin")), "Unexpected origin");
+            assert.equal(git("rev-parse", "HEAD"), head);
+            assert.equal(git("rev-list", "--parents", "-n", "1", head), head + " " + reviewed);
+            git("merge-base", "--is-ancestor", base, source);
+            git("merge-base", "--is-ancestor", source, reviewed);
+            assert.deepEqual(diff(source, reviewed), [
+              ["M", "PROJECT_STATUS.md"],
+              ["M", "docs/plans/ci-bounded-evidence.md"],
+              ["M", "docs/plans/transit-prefix-audit-scope.md"],
+              ["A", "docs/plans/transit-runtime-diagnostic.md"],
+            ]);
+            assert.deepEqual(diff(reviewed, head), [["M", ".github/workflows/ci.yml"]]);
+            const remote = git("ls-remote", "--exit-code", "origin", branchRef, sourceRef, pullRef, baseRef)
+              .split("\n").map(line => line.split("\t").reverse());
+            assert.equal(remote.length, 4, "Missing or ambiguous current refs");
+            assert.deepEqual(Object.fromEntries(remote), {
+              [branchRef]: head, [sourceRef]: reviewed, [pullRef]: reviewed, [baseRef]: base,
+            }, "Diagnostic branch, PR #135 head/source, or base moved");
+            console.log(JSON.stringify({ source, reviewed, head, base, branchRef, sourceRef, pullRef, baseRef }));
+          }
+
+          const playwright = resolve("node_modules/@playwright/test/cli.js");
+          const args = ["test", "(^|/)tests/e2e/transit-fieldwork\\.spec\\.ts$", "--grep",
+            " guided records a complete Brownline ride \\(desktop\\)$", "--project=chromium",
+            "--workers=1", "--retries=0", "--global-timeout=600000", "--output", results];
+
+          function verifyList(report) {
+            assert.deepEqual(report.errors, []);
+            const cases = [];
+            function visit(suite, parents) {
+              for (const spec of suite.specs ?? []) {
+                for (const test of spec.tests) cases.push({
+                  id: spec.id, file: spec.file, title: [...parents, spec.title].join(" > "),
+                  project: test.projectName, expectedStatus: test.expectedStatus, annotations: test.annotations,
+                });
+              }
+              for (const child of suite.suites ?? []) visit(child, [...parents, child.title]);
+            }
+            for (const suite of report.suites) visit(suite, []);
+            assert.equal(cases.length, 1, "Expected exactly one enumerated case");
+            const { id, ...actual } = cases[0];
+            assert.ok(typeof id === "string" && id.length > 0, "Missing enumerated case ID");
+            assert.deepEqual(actual, { file, title, project, expectedStatus: "passed", annotations: [] });
+            const config = report.config;
+            assert.equal(config.rootDir, resolve("tests/e2e"));
+            assert.equal(config.configFile, resolve("playwright.config.ts"));
+            assert.equal(config.workers, 1);
+            assert.equal(config.globalTimeout, 600000);
+            assert.equal(config.projects.length, 1);
+            assert.equal(config.projects[0].name, project);
+            assert.equal(config.projects[0].retries, 0);
+            assert.equal(config.projects[0].repeatEach, 1);
+            assert.equal(config.projects[0].outputDir, results);
+            return { id, file, title, project };
+          }
+
+          function verifyBrowser(actual, executable, version) {
+            assert.equal(actual.executable, executable, "Chromium executable differs from Playwright's headless shell");
+            assert.equal(actual.version, version, "Chromium version differs from the installed Playwright registry");
+          }
+
+          async function preflight() {
+            assert.ok(!env.PW_TEST_CONNECT_WS_ENDPOINT, "Remote browser override is configured");
+            const require = createRequire(resolve("package.json"));
+            const { chromium } = require("@playwright/test");
+            const { registry } = require("playwright-core/lib/coreBundle").registry;
+            const expected = registry.findExecutable("chromium-headless-shell");
+            const { browsers } = require(join(dirname(require.resolve("playwright-core/package.json")), "browsers.json"));
+            const pinned = browsers.find(browser => browser.name === "chromium-headless-shell");
+            const lock = require("./package-lock.json").packages;
+            const version = require("@playwright/test/package.json").version;
+            assert.equal(version, lock["node_modules/@playwright/test"].version);
+            assert.equal(require("playwright-core/package.json").version, lock["node_modules/playwright-core"].version);
+            const browser = await chromium.launch();
+            let actual;
+            try {
+              const session = await browser.newBrowserCDPSession();
+              const { processInfo } = await session.send("SystemInfo.getProcessInfo");
+              const { id } = processInfo.find(process => process.type === "browser");
+              actual = { executable: realpathSync("/proc/" + id + "/exe"), version: browser.version() };
+              verifyBrowser(actual, realpathSync(expected.executablePath()), pinned.browserVersion);
+            } finally {
+              await browser.close();
+            }
+            const runtime = { node: process.version, npm: run("npm", ["--version"]), playwright: version,
+              browser: { ...actual, revision: pinned.revision }, platform: process.platform, arch: process.arch,
+              runnerImage: env.ImageOS, runnerImageVersion: env.ImageVersion };
+            console.log(JSON.stringify(runtime));
+            const listed = execFileSync(process.execPath, [playwright, ...args, "--list", "--reporter=json"],
+              { encoding: "utf8", maxBuffer: 8 * 1024 * 1024 });
+            const selected = verifyList(JSON.parse(listed));
+            console.log(JSON.stringify({ selected, workers: 1, retries: 0, globalTimeoutMs: 600000 }));
+            writeJson(join(dir, "preflight.json"), { selected, runtime });
+          }
+
+          function runCase() {
+            readJson(join(dir, "preflight.json"));
+            const reporter = "list," + resolve("scripts/ci-e2e-reporter.mjs");
+            const child = spawnSync(process.execPath, [playwright, ...args, "--reporter", reporter], {
+              env: { ...env, CI_TEST_REPORT: join(results, reportFile) }, stdio: "inherit",
+            });
+            const code = child.status ?? 1;
+            writeJson(join(dir, "exit.json"), { code, signal: child.signal, spawnError: child.error?.message });
+            if (child.error) console.error(child.error);
+            process.exitCode = code;
+          }
+
+          // Check every path component before reading or counting evidence.
+          function regularFile(root, path) {
+            const parts = path.split("/");
+            assert.ok(parts.every(part => part && part !== "." && part !== ".." && !part.includes("\\")),
+              "Invalid evidence path");
+            let name = root;
+            for (let index = 0; index < parts.length; index++) {
+              name = join(name, parts[index]);
+              const stat = lstatSync(name, { throwIfNoEntry: false });
+              if (!stat) return;
+              assert.ok(index === parts.length - 1 ? stat.isFile() : stat.isDirectory(), "Non-regular evidence path: " + path);
+              if (index === parts.length - 1) return { name, size: stat.size };
+            }
+          }
+
+          function caseDirectory() {
+            const stat = lstatSync(results, { throwIfNoEntry: false });
+            if (!stat) return;
+            assert.ok(stat.isDirectory(), "Invalid diagnostic output directory");
+            // Playwright's per-worker temporary artifacts are separate from its case output.
+            const dirs = readdirSync(results, { withFileTypes: true })
+              .filter(entry => entry.isDirectory() || entry.isSymbolicLink())
+              .filter(entry => !entry.isDirectory() || !/^\.playwright-artifacts-\d+$/.test(entry.name));
+            assert.ok(dirs.length <= 1 && dirs.every(entry => entry.isDirectory()), "Ambiguous or unsafe diagnostic case directory");
+            return dirs[0]?.name;
+          }
+
+          function completeInventory(audit, documents) {
+            const view = audit?.origin;
+            if (!(audit?.mode === "transit-prefix-v1" && audit.completed === true && view?.spec === file &&
+                view.title === title && view.project === project && view.controls === "guided" && view.recordTransit === true &&
+                same(view.viewport, viewport) && view.variant === "cinema-on-site")) return false;
+            if (!["duplicatePaths", "missingRetained", "referenceCountDiscrepancies"].every(key => same(audit[key], [])) ||
+                !Array.isArray(audit.requiredRetained) || !audit.requiredRetained.includes("transit-runtime-observations.json") ||
+                !Array.isArray(audit.retained) || !audit.requiredRetained.every(path => audit.retained.some(item => item.caseRelativePath === path))) return false;
+            const phases = audit.timing?.phases;
+            if (!Number.isFinite(audit.timing?.elapsedMs) || audit.timing.elapsedMs <= 0 ||
+                !["throughPower", "church", "cinema", "home", "transit"].every(name => {
+                  const phase = phases?.[name];
+                  return phase?.completed === true && Number.isFinite(phase.totalMs) && phase.totalMs > 0 &&
+                    phase.totalMs === phase.coreMs + phase.auditMs;
+                })) return false;
+            return same(audit.stages?.map(stage => stage.stage), stageNames) && audit.stages.every(stage => {
+              const document = documents.get(stage.stage);
+              const name = "transit-prefix-" + stage.stage + ".json";
+              return stage.status === "completed" && Number.isFinite(stage.auditMs) && stage.auditMs > 0 &&
+                Array.isArray(stage.expectedCaseFiles) && stage.expectedCaseFiles.includes(name) &&
+                Array.isArray(stage.observed) && stage.expectedCaseFiles.every(path =>
+                  stage.observed.filter(entry => entry.caseRelativePath === path).length === 1) &&
+                document?.mode === audit.mode && document.stage === stage.stage &&
+                ["delegation", "commands", "recording", "progress"].every(key => document[key] === stage[key]) &&
+                same(document.handoff?.viewport, viewport);
+            });
+          }
+
+          function collect() {
+            const { selected, runtime } = readJson(join(dir, "preflight.json"));
+            const exit = regularFile(dir, "exit.json") ? readJson(join(dir, "exit.json")) : null;
+            const files = [];
+            const issues = [];
+            let rawBytes = 0;
+            const rawLimit = 8 * 1024 * 1024;
+            const caseDir = caseDirectory();
+
+            function queue(path, name, { json = true, required = true } = {}) {
+              const file = regularFile(results, path);
+              if (!file || file.size === 0) {
+                if (required || file) issues.push("Missing or empty " + name);
+                return;
+              }
+              assert.ok(rawBytes + file.size <= rawLimit, "Diagnostic evidence exceeds 8 MiB");
+              const bytes = readFileSync(file.name);
+              assert.equal(bytes.length, file.size, "Evidence size changed during collection");
+              let value;
+              if (json) {
+                try { value = JSON.parse(bytes); }
+                catch { issues.push("Invalid JSON in " + name); return; }
+              }
+              rawBytes += file.size;
+              files.push({ path, name, bytes, size: file.size, sha256: sha256(bytes) });
+              return value;
+            }
+
+            const report = queue(reportFile, reportFile);
+            const expected = report?.expected;
+            const executions = report?.results;
+            // The incremental reporter includes the project and spec in its title path.
+            const expectedCase = { ...selected, title: [project, file, title].join(" > ") };
+            if (report) {
+              assert.ok(Array.isArray(expected) && Array.isArray(executions), "Invalid execution report");
+              assert.ok(!expected.length || same(expected, [expectedCase]), "Execution report identifies a different case");
+              assert.ok(!executions.length || (executions.length === 1 && executions[0].id === selected.id), "Unexpected execution identity");
+            }
+            const result = executions?.[0];
+            const passed = exit?.code === 0 && env.BROWSER_OUTCOME === "success";
+            if (!exit) issues.push("Playwright exit status was not recorded");
+            if (result && (result.retry !== 0 || result.timeoutMs !== 540000)) issues.push("Unexpected retry or effective timeout");
+            if (passed && !(report?.status === "passed" && same(expected, [expectedCase]) && result?.status === "passed" &&
+                Number.isFinite(result.durationMs) && result.durationMs > 0 && same(report.errors, []) && same(result.errors, []))) {
+              issues.push("Successful process lacks a complete passing execution report");
+            }
+            if (!passed && report?.status === "passed") issues.push("Passing report conflicts with the browser step outcome");
+
+            let audit;
+            const documents = new Map();
+            const attachments = { count: 0, bytes: 0, missing: [] };
+            if (caseDir) {
+              audit = queue(caseDir + "/transit-prefix-audit.json", "transit-prefix-audit.json");
+              for (const stage of stageNames) {
+                const name = "transit-prefix-" + stage + ".json";
+                const document = queue(caseDir + "/" + name, name);
+                if (document) documents.set(stage, document);
+              }
+              if (!passed) queue(caseDir + "/error-context.md", "error-context.md", { json: false,
+                required: result?.attachments?.some(entry => entry.name === "error-context") ?? false });
+            } else {
+              issues.push("No case output directory");
+            }
+            for (const attachment of result?.attachments ?? []) {
+              assert.ok(caseDir && attachment.path.startsWith(caseDir + "/"), "Attachment path is outside the observed case directory");
+              const observed = regularFile(results, attachment.path);
+              if (!observed || !observed.size) attachments.missing.push(attachment.path);
+              else { attachments.count++; attachments.bytes += observed.size; }
+            }
+            if (attachments.missing.length) issues.push("Reported attachment files are missing");
+            if (passed) {
+              if (!completeInventory(audit, documents)) issues.push("Incomplete six-stage audit, phase timing or retained inventory");
+              for (const name of ["transit-prefix-audit", ...stageNames.map(stage => "transit-prefix-" + stage)]) {
+                const matches = result?.attachments?.filter(item => item.name === name && item.contentType === "application/json") ?? [];
+                if (matches.length !== 1) {
+                  issues.push("Missing or ambiguous reported JSON attachment " + name);
+                  continue;
+                }
+                const original = files.find(entry => entry.name === name + ".json");
+                const copy = regularFile(results, matches[0].path);
+                if (!original || !copy || original.size !== copy.size || sha256(readFileSync(copy.name)) !== original.sha256) {
+                  issues.push("Reported JSON attachment differs from original " + name);
+                }
+              }
+            }
+            const summary = {
+              kind: "transit-runtime-diagnostic", runId: env.GITHUB_RUN_ID, runAttempt: env.GITHUB_RUN_ATTEMPT,
+              refs: { source, reviewed, diagnostic: env.DIAGNOSTIC_HEAD, base: env.REVIEWED_BASE, branchRef, sourceRef, pullRef, baseRef },
+              case: { ...selected, spec: "tests/e2e/" + file, viewport, controls: "guided", recorded: true },
+              runtime, limits: { workers: 1, retries: 0, caseMs: 540000, globalMs: 600000 },
+              browserOutcome: env.BROWSER_OUTCOME, exit, reportStatus: report?.status ?? "missing",
+              caseStatus: result?.status ?? "missing", caseDurationMs: result?.durationMs ?? null,
+              effectiveTimeoutMs: result?.timeoutMs ?? null, firstError: result?.errors?.[0] ?? report?.errors?.[0] ?? exit?.spawnError ?? null,
+              complete: passed && issues.length === 0, issues, attachments,
+              stages: stageNames.map(stage => ({ stage, jsonCollected: documents.has(stage),
+                status: audit?.stages?.find(entry => entry.stage === stage)?.status ?? "unknown" })),
+              timing: audit?.timing ?? null,
+              files: files.map(({ bytes, ...entry }) => entry), evidenceBytes: rawBytes,
+            };
+            const manifest = JSON.stringify(summary, null, 2) + "\n";
+            const total = rawBytes + Buffer.byteLength(manifest);
+            assert.ok(total <= rawLimit, "Diagnostic evidence including its inventory exceeds 8 MiB");
+
+            const staging = join(dir, "upload");
+            mkdirSync(staging);
+            for (const { name, bytes } of files) writeFileSync(join(staging, name), bytes, { flag: "wx" });
+            writeFileSync(join(staging, "diagnostic.json"), manifest, { flag: "wx" });
+            appendFileSync(env.GITHUB_STEP_SUMMARY, [
+              "### Transit runtime diagnostic",
+              "",
+              "Browser step: " + env.BROWSER_OUTCOME + "; exit: " + (exit?.code ?? "missing") +
+                "; report: " + summary.reportStatus + "; case: " + summary.caseStatus,
+              "Case elapsed: " + (summary.caseDurationMs ?? "unknown") + " ms; tail: " +
+                (audit?.timing?.phases?.transit?.totalMs ?? "unknown") + " ms.",
+              "Stage JSON: " + documents.size + "/6; observed attachments: " + attachments.count + " (" + attachments.bytes +
+                " bytes); staged: " + total + " bytes; complete diagnostic: " + summary.complete + ".",
+              ...issues.map(issue => "- " + issue), "",
+            ].join("\n"));
+            appendFileSync(env.GITHUB_OUTPUT, "staged=true\n");
+            assert.equal(issues.length, 0, issues.join("; "));
+          }
+
+          const commands = { refs: verifyRefs, preflight, run: runCase, collect };
+          try {
+            await commands[process.argv[2]]();
+          } catch (error) {
+            console.error(error.message);
+            if (process.argv[2] === "collect") {
+              appendFileSync(env.GITHUB_STEP_SUMMARY, "\nEvidence collection failed. See the collection step for details.\n");
+            }
+            process.exitCode = 1;
+          }
+          NODE
+          export DIAGNOSTIC_DIR="$diag_dir"
+          node "$diag_dir/diagnostic.mjs" refs
+          printf 'DIAGNOSTIC_DIR=%s\n' "$diag_dir" >> "$GITHUB_ENV"
+
+      - name: Set up npm
+        run: bash scripts/bootstrap-npm.sh
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Install Playwright Chromium
+        run: npx playwright install --with-deps chromium
+
+      - name: Verify browser and enumerate the exact case
+        id: preflight
+        run: node "$DIAGNOSTIC_DIR/diagnostic.mjs" preflight
+
+      - name: Run Guided desktop transit case
+        id: browser
+        timeout-minutes: 12
+        run: node "$DIAGNOSTIC_DIR/diagnostic.mjs" run
+
+      - name: Collect bounded diagnostic evidence
+        id: collect
+        if: ${{ !cancelled() && steps.preflight.outcome == 'success' }}
         env:
-          CI_SCOPE: ${{ needs.changes.outputs.scope }}
-          CHANGES_RESULT: ${{ needs.changes.result }}
-          VERIFY_RESULT: ${{ needs.verify.result }}
-          E2E_RESULT: ${{ needs.browser-e2e.result }}
-        run: node scripts/ci-scope.mjs gate
+          BROWSER_OUTCOME: ${{ steps.browser.outcome }}
+        run: node "$DIAGNOSTIC_DIR/diagnostic.mjs" collect
+
+      # The fixed file count and 8 MiB raw limit leave room for the stored ZIP headers.
+      # Check the actual GitHub ZIP size (<16 MiB), API digest and CRC after download.
+      - name: Upload diagnostic ZIP
+        id: upload
+        if: ${{ !cancelled() && steps.collect.outputs.staged == 'true' }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: transit-diagnostic-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ env.DIAGNOSTIC_DIR }}/upload
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+      - name: Record the artifact receipt
+        if: ${{ !cancelled() && steps.upload.outcome == 'success' }}
+        shell: bash
+        env:
+          ARTIFACT_ID: ${{ steps.upload.outputs.artifact-id }}
+          ARTIFACT_DIGEST: ${{ steps.upload.outputs.artifact-digest }}
+        run: |
+          [[ "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ && "$ARTIFACT_DIGEST" =~ ^[a-f0-9]{64}$ ]]
+          printf 'Diagnostic artifact ID %s, SHA-256 %s.\n' "$ARTIFACT_ID" "$ARTIFACT_DIGEST" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Recheck the diagnostic, PR source and base refs
+        if: ${{ !cancelled() && steps.refs.outcome == 'success' }}
+        run: node "$DIAGNOSTIC_DIR/diagnostic.mjs" refs
