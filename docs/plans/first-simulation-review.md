@@ -101,7 +101,14 @@ R1はnative captureのprefix/tail/待機数を分けて測り、R4はCIと同じ
 
 ## タスク
 
-Issue番号は公開時に追記する。R1は計画PRのmerge後、R2/R3はR1の実測・境界採択後に開始できる。R2とR3は独立に作業できるが、merge順はR2→R3にそろえてcurrent baseを維持する。R4は両方のmerge後に開始する。
+| タスク | Issue | 開始条件 |
+| --- | --- | --- |
+| R1 正式評価のruntime採取と境界確定 | [#136](https://github.com/5gmt/mind-forever-voyaging/issues/136) | 計画PRのmerge |
+| R2 二つの文字入力画面と履歴の限定対応 | [#137](https://github.com/5gmt/mind-forever-voyaging/issues/137) | R1のWork設計採択とmerge |
+| R3 帰還・正式評価・章冒頭の英日文案 | [#138](https://github.com/5gmt/mind-forever-voyaging/issues/138) | R1のWork設計採択とmerge |
+| R4 正式評価の統合とmilestone最終受入 | [#139](https://github.com/5gmt/mind-forever-voyaging/issues/139) | R2/R3のmerge |
+
+R2とR3は独立に作業できるが、merge順はR2→R3にそろえてcurrent baseを維持する。R4は両方のmerge後に開始する。
 
 ```mermaid
 flowchart TB

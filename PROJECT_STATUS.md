@@ -108,9 +108,9 @@ PR更新とmerge後のpushは `CI fast` の短い検証を行い、Fullが必要
 ## 基本的な作業順
 
 1. 計画PRを独立Solがレビューし、Docs/Fastとreadinessを確認してmergeする。
-2. R1: 帰還・正式評価の2成功sessionと交通だけ非録画の不足sessionを採取し、char/historyの限定契約を確定する。Sol通常レビューとWorkの新境界設計採択後にmergeする。
-3. R2: 二つのchar画面と履歴・入力の対応。R3: 実測に基づく英日文案。どちらもR1採択後に作業でき、merge順はR2→R3。通常レビューはSolが担当する。
-4. R4: 観測・翻訳・操作を統合し、既存7自然経路の交通帰着後へ評価を接続する。Sol通常レビュー、最終Full、Workの全体受入・全量復元監査、merge後Fastと#29報告で完了する。
+2. [R1 / #136](https://github.com/5gmt/mind-forever-voyaging/issues/136): 帰還・正式評価の2成功sessionと交通だけ非録画の不足sessionを採取し、char/historyの限定契約を確定する。Sol通常レビューとWorkの新境界設計採択後にmergeする。
+3. [R2 / #137](https://github.com/5gmt/mind-forever-voyaging/issues/137): 二つのchar画面と履歴・入力の対応。[R3 / #138](https://github.com/5gmt/mind-forever-voyaging/issues/138): 実測に基づく英日文案。どちらもR1採択後に作業でき、merge順はR2→R3。通常レビューはSolが担当する。
+4. [R4 / #139](https://github.com/5gmt/mind-forever-voyaging/issues/139): 観測・翻訳・操作を統合し、既存7自然経路の交通帰着後へ評価を接続する。Sol通常レビュー、最終Full、Workの全体受入・全量復元監査、merge後Fastと#29報告で完了する。
 
 Codex Cloud実装、通常PRは独立Chat Sol、R1の新境界判断とR4の最終統合はWorkという分担を継続する。既存95ケース・10群とD1–D3/六つのHome witnessを保持し、長い経路を別ケースとして複製しない。R4は短い5件を含め少なくとも100 browser casesを想定する。Actions録画正例の660秒例外は現状のまま保持し、評価tail追加時に540秒へ戻す案を実測検証する。余裕不足はFull前に設計判断へ戻す。
 
