@@ -1,3 +1,4 @@
+import { controlBridgeTranscripts } from "./controlled-bridge";
 import { switchPrefixPhase, validatePrefixAudit, type TransitPrefixAuditScope } from "./transit-prefix-audit-scope";
 import { verifyPrefixCheckpoint } from "./transit-prefix-checkpoint";
 import { expect, type FrameLocator, type Locator, type Page, type TestInfo } from "@playwright/test";
@@ -530,18 +531,9 @@ export async function probeUnrecordedLivingRoom(page: Page, testInfo: TestInfo) 
 }
 
 export async function probeHomeBoundary(page: Page, testInfo: TestInfo, scenario: "history" | "guards" | "recording") {
+  const { hold, post, restart } = await controlBridgeTranscripts(page);
   const frame = await beginHomeProbe(page);
-  await frame.locator("body").evaluate(() => {
-    const w = window as typeof window & { homePost?: typeof window.parent.postMessage };
-    const native = window.parent.postMessage.bind(window.parent);
-    w.homePost = native;
-    window.parent.postMessage = ((message: { type?: string }, origin: string) => {
-      if (message.type !== "transcript") native(message, origin);
-    }) as typeof window.parent.postMessage;
-  });
-  const post = (payload: Record<string, unknown>) => frame.locator("body").evaluate((_body, data) => {
-    (window as typeof window & { homePost?: typeof window.parent.postMessage }).homePost?.({ channel: "amfv:bridge", ...data }, location.origin);
-  }, payload);
+  await hold();
   const fixture = await homeFixture(), copy = await readHomeCopy();
   const observed = fixture.sessions[0].observations;
   const [entrance, firstDoor, hall, secondDoor, entry, on, look, off, , , , , park] = observed.slice(97, 110).map(turn => turn.presentation);
@@ -570,9 +562,7 @@ export async function probeHomeBoundary(page: Page, testInfo: TestInfo, scenario
     return current;
   };
   const fresh = async () => {
-    const opening = { type: "transcript", text: "Tomorrow never yet.\nHit any key to continue", recentText: "Tomorrow never yet.\nHit any key to continue",
-      statusText: "", inputKind: "char", acceptsInput: true, presentation: unique(fixture.sessions[0].startup.before.presentation) };
-    await post(opening);
+    const { opening } = await restart();
     reports.push(opening);
     await report(entrance, { place: "Parkview Apartments", prefix: "This simulation is based 10 years hence.\n" });
   };
@@ -672,11 +662,11 @@ export async function probeHomeBoundary(page: Page, testInfo: TestInfo, scenario
     await page.getByRole("button", { name: "Enable spoilers & load QA build" }).click();
     const qa = page.frameLocator('iframe[src*="qa=1"]');
     await expect(qa.locator(".BufferWindowInner")).toContainText("Tomorrow never yet", { timeout: 60_000 });
-    await qa.locator("body").evaluate((_body, p) => {
-      const raw = p.lines.map(line => line.text).join("\n");
-      parent.postMessage({ channel: "amfv:bridge", type: "transcript", text: "This simulation is based 10 years hence.\n" + raw,
-        recentText: raw, statusText: "Mode: Simulation Mode Location: Parkview Apartments Date: 6/2/2041", inputKind: "line", acceptsInput: true, presentation: p }, location.origin);
-    }, unique(entrance));
+    await hold(qa);
+    const qaPresentation = unique(entrance);
+    const raw = qaPresentation.lines.map(line => line.text).join("\n");
+    await post({ type: "transcript", text: "This simulation is based 10 years hence.\n" + raw,
+      recentText: raw, statusText: "Mode: Simulation Mode Location: Parkview Apartments Date: 6/2/2041", inputKind: "line", acceptsInput: true, presentation: qaPresentation }, qa);
     await expect(page.locator(".scene-home")).toHaveCount(0);
     await expect(qa.locator("#amfv-localized-presentation-host")).toBeHidden();
   } else {
@@ -700,7 +690,7 @@ export async function probeHomeBoundary(page: Page, testInfo: TestInfo, scenario
     await fresh(); await report(look); await progress(0);
     await expect(input).toBeEnabled();
   }
-  await attachEvidence(testInfo, `home-controlled-${scenario}`, JSON.stringify({ provenance: "controlled bridge reports, synthetic, separate from fresh natural sessions", scenario, reports, ...(liveAnnouncements.length ? { liveAnnouncements } : {}) }));
+  await attachEvidence(testInfo, `home-controlled-${scenario}`, JSON.stringify({ provenance: "controlled bridge replay with native restart checkpoints, separate from natural route evidence", scenario, reports, ...(liveAnnouncements.length ? { liveAnnouncements } : {}) }));
   await attachEvidence(testInfo, `home-controlled-${scenario}-accessibility`, await page.locator("body").ariaSnapshot(), "text/plain");
   await attachEvidence(testInfo, `home-controlled-${scenario}`, await page.screenshot(), "image/png");
 }

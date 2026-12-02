@@ -1,3 +1,4 @@
+import { controlBridgeTranscripts } from "./controlled-bridge";
 import { expect, test, type Locator, type Page } from "@playwright/test";
 import { acceptNewspaperFieldwork } from "./newspaper-acceptance";
 import { clickRouteStep } from "./navigation-acceptance";
@@ -473,28 +474,12 @@ for (const checkpoint of ["opening", "Part II"] as const) {
 
 test("keeps rolling first-entry state, re-entry, unknown places, and later phases in English", async ({ page }, testInfo) => {
   test.setTimeout(90_000);
-  const { frame, input, presentation } = await startJapaneseStory(page, "actions");
-  const holdReports = () => frame.locator("body").evaluate(() => {
-    const state = window as typeof window & { AMFVParentPost?: typeof window.parent.postMessage };
-    state.AMFVParentPost ??= window.parent.postMessage.bind(window.parent);
-    window.parent.postMessage = ((message: unknown, targetOrigin: string) => {
-      const bridgeMessage = message as { channel?: string; type?: string };
-      if (bridgeMessage?.channel === "amfv:bridge" && bridgeMessage?.type === "transcript") return;
-      state.AMFVParentPost?.(message, targetOrigin);
-    }) as typeof window.parent.postMessage;
+  const { hold, post, restart } = await controlBridgeTranscripts(page);
+  const { presentation } = await startJapaneseStory(page, "actions");
+  await hold();
+  const report = (text: string, statusText: string) => post({
+    type: "transcript", text, recentText: text, statusText, inputKind: "line", acceptsInput: true,
   });
-  await holdReports();
-  const report = async (text: string, statusText: string) => frame.locator("body").evaluate((_body, payload) => {
-    (window as typeof window & { AMFVParentPost?: typeof window.parent.postMessage }).AMFVParentPost?.({
-      channel: "amfv:bridge",
-      type: "transcript",
-      text: payload.text,
-      recentText: payload.text,
-      statusText: payload.statusText,
-      inputKind: "line",
-      acceptsInput: true,
-    }, window.location.origin);
-  }, { text, statusText });
 
   await report("This simulation is based 10 years hence.\n>", "Mode: Simulation Mode Location: Unobserved Room Date: 3/10/2041");
   const longFirstEntryWindow = `${"Routine observation.\n".repeat(1200)}>`;
@@ -533,27 +518,13 @@ test("keeps rolling first-entry state, re-entry, unknown places, and later phase
   await narrowDrawer.getByRole("button", { name: "地図と現地調査要項を閉じる" }).click();
   await page.setViewportSize({ width: 1440, height: 900 });
 
-  await frame.locator("body").evaluate(() => {
-    (window as typeof window & { AMFVParentPost?: typeof window.parent.postMessage }).AMFVParentPost?.({
-      channel: "amfv:bridge",
-      type: "command",
-      command: "RESTORE",
-    }, window.location.origin);
-  });
+  await post({ type: "command", command: "RESTORE" });
   await expect(page.locator(".mode-subreadout")).toHaveText("Rockvil");
   await expect(page.locator(".mode-subreadout")).toHaveAttribute("lang", "en");
 
-  // Re-arm localization through the native RESTART and its live opening.
-  await frame.locator("body").evaluate(() => {
-    window.parent.postMessage = (window as typeof window & { AMFVParentPost: typeof window.parent.postMessage }).AMFVParentPost;
+  await restart(async () => {
+    await expect(presentation.locator("cite")).toHaveText("-- William Marsden");
   });
-  await send(page, input, "RESTART");
-  const native = frame.locator(".BufferWindowInner");
-  await expect(native).toContainText("Do you wish to restart?");
-  await expect(native).not.toHaveAttribute("inert", "");
-  await native.locator("textarea.Input:not(.LineInput):not([disabled])").press("y");
-  await expect(presentation.locator("cite")).toHaveText("-- William Marsden");
-  await holdReports();
   await report("This simulation is based 10 years hence.\n>", "Mode: Simulation Mode Location: Unobserved Room Date: 3/10/2041");
   await expect(page.locator(".mode-subreadout")).toHaveText("ロックヴィル");
   await expect(page.locator(".mode-subreadout")).toHaveAttribute("lang", "ja");

@@ -1,3 +1,4 @@
+import { controlBridgeTranscripts } from "./controlled-bridge";
 import type { CinemaPrefixOptions } from "./restaurant-acceptance";
 import { expect, type Locator, type Page, type TestInfo } from "@playwright/test";
 import { readFile } from "node:fs/promises";
@@ -266,24 +267,16 @@ export async function acceptPowerStationMilestone(page: Page, controls: "classic
   return { ...prior, powerTurns: turns };
 }
 
-// Synthetic wrapper reports only. Parchment remains at its actual startup;
-// none of these messages is a route capture or a saved-game RESTORE.
+// The replay begins after a live restart. Injected turns are controlled
+// wrapper observations, separate from route and saved-game RESTORE evidence.
 export async function probePowerStationBoundary(page: Page, testInfo: TestInfo, scenario: "history" | "scope") {
+  const { hold, post, restart } = await controlBridgeTranscripts(page);
   await page.goto("/");
   await page.getByRole("dialog", { name: /A Mind Forever Voyaging/i }).getByRole("button", { name: /^Begin/ }).click();
   await page.getByRole("button", { name: /Begin the original story/i }).click();
   await expect(page.locator("#command-input")).toBeEnabled();
   const frame = page.frameLocator('iframe[src="/player.html"]');
-  await frame.locator("body").evaluate(() => {
-    const w = window as typeof window & { powerPost?: typeof window.parent.postMessage };
-    w.powerPost = window.parent.postMessage.bind(window.parent);
-    window.parent.postMessage = ((data: { type?: string }, origin: string) => {
-      if (data.type !== "transcript") w.powerPost?.(data, origin);
-    }) as typeof window.parent.postMessage;
-  });
-  const post = (payload: Record<string, unknown>) => frame.locator("body").evaluate((_body, data) => {
-    (window as typeof window & { powerPost?: typeof window.parent.postMessage }).powerPost?.({ channel: "amfv:bridge", ...data }, window.location.origin);
-  }, payload);
+  await hold();
   const fixture = JSON.parse(await readFile(new URL("../fixtures/parchment-power-station-runtime-observed.json", import.meta.url), "utf8"));
   const english = fixture.sessions[0].observations[55].presentation.lines[2].text as string;
   const japanese = (await approvedCopy()).get(english)!;
@@ -305,8 +298,7 @@ export async function probePowerStationBoundary(page: Page, testInfo: TestInfo, 
     reports.push({ location, year, prefix, statusText, presentation: observed });
   };
   const fresh = async (enter = true) => {
-    const p = structuredClone(fixture.sessions[0].startup.before.presentation) as BridgePresentation;
-    await post({ type: "transcript", text: "Tomorrow never yet.\nHit any key to continue", recentText: "Tomorrow never yet.\nHit any key to continue", statusText: "", inputKind: "char", acceptsInput: true, presentation: p });
+    await restart();
     if (enter) { await report("Power Station", 2041, "This simulation is based 10 years hence.\n"); await expect(prose(japanese)).toHaveCount(1); }
   };
   const locale = async (name: "English" | "日本語") => {
@@ -372,27 +364,17 @@ export async function probePowerStationBoundary(page: Page, testInfo: TestInfo, 
     // Restore the real transport before replacing the iframe with QA. Its
     // reports must reach the wrapper from the new active frame, not be dropped
     // by this canonical frame's transcript interceptor.
-    await frame.locator("body").evaluate(() => {
-      const saved = (window as typeof window & { powerPost?: typeof window.parent.postMessage }).powerPost;
-      if (saved) window.parent.postMessage = saved;
-    });
     await page.getByTitle(/Toggle companion|ガイドの表示を切り替える/).click();
     await page.getByRole("tab", { name: /About|この作品について/, exact: true }).click();
     await page.getByRole("button", { name: "Open spoiler/debug tools" }).click();
     await page.getByRole("button", { name: "Enable spoilers & load QA build" }).click();
     const qa = page.frameLocator('iframe[src*="qa=1"]');
     await expect(qa.locator(".BufferWindowInner")).toContainText("Tomorrow never yet", { timeout: 60_000 });
-    // Startup's debounced real report can arrive after the synthetic report.
-    // Switch this new active frame to the same controlled-report transport;
-    // leave VM output untouched and forward ready/host lifecycle notifications.
+    await hold(qa);
     const qaPresentation = unique(fixture.sessions[0].observations[55].presentation);
-    await qa.locator("body").evaluate((_body, p) => {
-      const nativePost = window.parent.postMessage.bind(window.parent);
-      window.parent.postMessage = ((data: { type?: string }, origin: string) => {
-        if (data.type !== "transcript") nativePost(data, origin);
-      }) as typeof window.parent.postMessage;
-      nativePost({ channel: "amfv:bridge", type: "transcript", text: "This simulation is based 10 years hence.\n" + p.lines.map(({ text }) => text).join("\n"), recentText: p.lines.map(({ text }) => text).join("\n"), statusText: "Mode: Simulation Mode Location: Power Station Date: 3/6/2041", inputKind: "line", acceptsInput: true, presentation: p }, window.location.origin);
-    }, qaPresentation);
+    const raw = qaPresentation.lines.map(({ text }) => text).join("\n");
+    await post({ type: "transcript", text: "This simulation is based 10 years hence.\n" + raw, recentText: raw,
+      statusText: "Mode: Simulation Mode Location: Power Station Date: 3/6/2041", inputKind: "line", acceptsInput: true, presentation: qaPresentation }, qa);
     reports.push({ frame: "noncanonical QA", presentation: qaPresentation });
     await expect(page.locator(".location-block strong")).toHaveText("Power Station");
     expect(await qa.locator("body").ariaSnapshot()).not.toContain(japanese);

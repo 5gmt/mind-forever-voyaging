@@ -1,3 +1,4 @@
+import { controlBridgeTranscripts } from "./controlled-bridge";
 import { attachPrefixInventory, beginTransitPrefixAudit, switchPrefixPhase, verifyPrefixStages } from "./transit-prefix-audit-scope";
 import { expect, type FrameLocator, type Locator, type Page, type TestInfo } from "@playwright/test";
 import { readFile } from "node:fs/promises";
@@ -738,18 +739,9 @@ type ReportOptions = {
 
 export async function probeTransitBoundary(page: Page, testInfo: TestInfo, scenario: Scenario) {
   const fixture = await readFixture(), copy = await approvedCopy();
+  const { hold, post, restart } = await controlBridgeTranscripts(page);
   const { frame, input, requests } = await beginProbe(page, true);
-  const setReportDelivery = (enabled: boolean) => frame.locator("body").evaluate((_body, deliver) => {
-    const state = window as typeof window & { transitPost?: typeof window.parent.postMessage };
-    const native = state.transitPost ??= window.parent.postMessage.bind(window.parent);
-    window.parent.postMessage = deliver ? native : ((message: { type?: string }, origin: string) => {
-      if (message.type !== "transcript") native(message, origin);
-    }) as typeof window.parent.postMessage;
-  }, enabled);
-  await setReportDelivery(false);
-  const post = (payload: Record<string, unknown>) => frame.locator("body").evaluate((_body, data) => {
-    (window as typeof window & { transitPost?: typeof window.parent.postMessage }).transitPost?.({ channel: "amfv:bridge", ...data }, location.origin);
-  }, payload);
+  await hold();
   const turn = (index: number) => fixture.sessions[0].observations[index].presentation;
   const ground = turn(112), university = turn(113), plain = turn(114), train = turn(124), boarded = turn(125),
     departure = turn(126), on = turn(129), arrive = turn(130), out = turn(131), off = turn(132), skybus = turn(133), park = turn(135);
@@ -790,31 +782,12 @@ export async function probeTransitBoundary(page: Page, testInfo: TestInfo, scena
     p.activeInput!.line = p.terminalLine;
     return p;
   };
-  const showNativeBuffer = async () => {
-    await page.locator(frameSelector).evaluate((iframe: HTMLIFrameElement) => {
-      iframe.contentWindow!.postMessage({ channel: "amfv:bridge", type: "presentation-mode", mode: "canonical" }, location.origin);
-    });
-    await expect(frame.locator("#windowport .BufferWindowInner")).not.toHaveAttribute("inert", "");
-  };
   const fresh = async () => {
     prior = "";
-    // Restart the canonical player without adding any parent command requests.
-    // Replay the Transit turns after the wrapper observes the live opening.
-    await setReportDelivery(true);
-    await showNativeBuffer();
-    const nativeLine = frame.locator("textarea.LineInput:not([disabled])");
-    const nativeChar = frame.locator("textarea.Input:not(.LineInput):not([disabled])");
-    await nativeLine.fill("RESTART");
-    await nativeLine.press("Enter");
-    await expect(frame.locator(".BufferWindowInner")).toContainText("Do you wish to restart?");
-    await nativeChar.press("y");
-    await expect(host.locator("cite")).toHaveText("-- William Marsden");
-    const opening = await snapshotFrame(frame);
-    reports.push({ type: "transcript", inputKind: "char", acceptsInput: true, ...opening });
-    await showNativeBuffer();
-    await nativeChar.press("Space");
-    await expect(nativeLine).toBeEnabled();
-    await setReportDelivery(false);
+    const beforeRequests = await requests();
+    const { opening } = await restart();
+    expect(await requests()).toEqual(beforeRequests);
+    reports.push(opening);
     await report(ground, { place: "entrance", prefix: "PRISM\nThis simulation is based 10 years hence.\n" });
     await expect(currentPlace(page)).toHaveText(names.entrance[2]);
   };
@@ -891,6 +864,17 @@ export async function probeTransitBoundary(page: Page, testInfo: TestInfo, scena
       const accepted = await station();
       await expect(signLine()).toHaveCount(1);
       expect(await signLine().textContent()).toBe(jaSign);
+      // Replay a complete opening while the native interpreter is still on a line.
+      const previousOpening = reports[0];
+      const historyBeforeOpeningReplay = await page.evaluate(() => localStorage.getItem("amfv:history"));
+      expect(historyBeforeOpeningReplay).toBeTruthy();
+      await post(previousOpening);
+      expect(await page.evaluate(() => localStorage.getItem("amfv:history"))).toBe(historyBeforeOpeningReplay);
+      await expect(signLine()).toHaveCount(1);
+      await expect(input).toBeEnabled();
+      await expect(currentPlace(page)).toHaveText(names.university[2]);
+      observations.push({ kind: "opening-replay", acceptedHistoryRetained: true });
+
       const otherName = "          (Red Tubeline Terminus)";
       const conflicting = appendReportLines(replaceLine(accepted.presentation!, 5, otherName), train, 3, 4);
       conflicting.lines.at(-2)!.id = "transit-conflicting-extra-line";
@@ -970,11 +954,10 @@ export async function probeTransitBoundary(page: Page, testInfo: TestInfo, scena
       await page.getByRole("button", { name: "Enable spoilers & load QA build" }).click();
       const qa = page.frameLocator('iframe[src*="qa=1"]');
       await expect(qa.locator(".BufferWindowInner")).toContainText("Tomorrow never yet", { timeout: 60_000 });
-      await qa.locator("body").evaluate((_body, p) => {
-        const raw = p.lines.map(line => line.text).join("\n");
-        parent.postMessage({ channel: "amfv:bridge", type: "transcript", text: "This simulation is based 10 years hence.\n" + raw, recentText: raw,
-          statusText: "Mode: Simulation Mode Location: Tube Station Date: 6/2/2041", inputKind: "line", acceptsInput: true, presentation: p }, location.origin);
-      }, university);
+      await hold(qa);
+      const raw = university.lines.map(line => line.text).join("\n");
+      await post({ type: "transcript", text: "This simulation is based 10 years hence.\n" + raw, recentText: raw,
+        statusText: "Mode: Simulation Mode Location: Tube Station Date: 6/2/2041", inputKind: "line", acceptsInput: true, presentation: university }, qa);
       await expect(page.locator(".transit-control")).toHaveCount(0);
       await expect(qa.locator("#amfv-localized-presentation-host")).toBeHidden();
     } else if (scenario === "controls-timing") {
