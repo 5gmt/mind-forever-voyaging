@@ -76,9 +76,6 @@
   };
 
   root.AMFVPresentationBridge = Object.freeze({ extract });
-})(globalThis);
-
-(() => {
   if (typeof window === "undefined" || typeof document === "undefined") return;
   const CHANNEL = "amfv:bridge";
   let observer;
@@ -191,13 +188,8 @@
       .replace(/\u00a0/g, " ")
       .slice(-5000);
 
-  const activeInput = () => {
-    const inputs = [...document.querySelectorAll("#windowport textarea.Input, #windowport input[type='text'], #windowport textarea")];
-    return inputs.reverse().find((input) => {
-      const style = getComputedStyle(input);
-      return !input.disabled && style.display !== "none" && style.visibility !== "hidden";
-    });
-  };
+  const activeInput = () => visibleInput(document, getComputedStyle);
+  const readFirstReviewFrame = () => ({ presentation: extract(document, getComputedStyle), statusText: statusText() });
 
   const reportState = () => post("transcript", {
     text: gameText(),
@@ -257,6 +249,27 @@
     post("command", { command });
     announceUpdate();
   };
+
+  // R2 can only deliver Space to the already identified terminal char input.
+  // Parchment's text input handler consumes one character from the input event.
+  const sendReviewSpace = (expectedDocument, terminalId, check) => {
+    const targetInput = () => {
+      if (expectedDocument !== document) return null;
+      const input = activeInput();
+      const line = input?.closest(".BufferLine");
+      return input instanceof HTMLTextAreaElement && input.maxLength === 1 && !input.classList.contains("LineInput")
+        && line && identityFor(line) === terminalId ? input : null;
+    };
+    const input = targetInput();
+    if (!input || !check(readFirstReviewFrame(), false)) return false;
+    input.focus({ preventScroll: true });
+    if (targetInput() !== input || !check(readFirstReviewFrame(), true)) return false;
+    input.value = " ";
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    announceUpdate();
+    return true;
+  };
+  root.AMFVFirstReviewBridge = Object.freeze({ read: readFirstReviewFrame, sendSpace: sendReviewSpace });
 
   window.addEventListener("message", (event) => {
     if (event.origin !== window.location.origin || event.data?.channel !== CHANNEL) return;
@@ -328,4 +341,4 @@
     restoreCanonicalBuffer();
     observer?.disconnect();
   });
-})();
+})(globalThis);

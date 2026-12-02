@@ -74,7 +74,9 @@ export const openingPresentation = (presentation: BridgePresentation | null, loc
   const quoteStart = visualLines.findIndex(({ text }) => /^"Tomorrow never yet$/i.test(text));
   const quoteEnd = visualLines.findIndex(({ text }, index) => index > quoteStart && /^On any human being rose or set\."$/i.test(text));
   const promptIndex = visualLines.findIndex(({ text }) => /^\[Hit any key to continue\.\]$/i.test(text));
-  if (quoteStart < 0 || quoteEnd < 0 || promptIndex < 0) return null;
+  const attributionIndex = visualLines.findIndex(({ text }, index) => index > quoteEnd && /^--\s*William Marsden$/i.test(text));
+  if (quoteStart < 0 || quoteEnd < 0 || attributionIndex <= quoteEnd || promptIndex <= attributionIndex
+    || visualLines.some(({ text }) => /^\*\s*PART\s+[IVX]+\s*\*$/i.test(text) && !/^\*\s*PART I\s*\*$/i.test(text))) return null;
   const promptSourceLine = visualLines[promptIndex].sourceLine;
   if (promptSourceLine !== terminalLine || activeInput.line !== promptSourceLine) return null;
 
@@ -84,10 +86,9 @@ export const openingPresentation = (presentation: BridgePresentation | null, loc
   if (lines.slice((headingIndex >= 0 ? visualLines[headingIndex].sourceLine : -1) + 1, firstQuoteLine).some(blank)) {
     blocks.push(spacer(lines.findIndex((line, index) => index < firstQuoteLine && blank(line))));
   }
-  const attributionIndex = visualLines.findIndex(({ text }, index) => index > quoteEnd && /^--\s*William Marsden$/i.test(text));
   const rawQuote = visualLines.slice(quoteStart, quoteEnd + 1).map(({ text }) => text).join("\n");
-  const quoteSources = [...new Set([firstQuoteLine, visualLines[quoteEnd].sourceLine, ...(attributionIndex >= 0 ? [visualLines[attributionIndex].sourceLine] : [])])];
-  blocks.push({ kind: "quote", text: localizeStoryTranscript(rawQuote, locale), attribution: attributionIndex >= 0 ? visualLines[attributionIndex].text : undefined, sourceLines: quoteSources });
+  const quoteSources = [...new Set([firstQuoteLine, visualLines[quoteEnd].sourceLine, visualLines[attributionIndex].sourceLine])];
+  blocks.push({ kind: "quote", text: localizeStoryTranscript(rawQuote, locale), attribution: visualLines[attributionIndex].text, sourceLines: quoteSources });
   const between = lines.findIndex((line, index) => index > Math.max(...quoteSources) && index < promptSourceLine && blank(line));
   if (between >= 0) blocks.push(spacer(between));
   blocks.push({ kind: "prompt", text: localizeStoryTranscript(visualLines[promptIndex].text, locale), sourceLines: [promptSourceLine] });

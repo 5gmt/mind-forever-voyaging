@@ -1,4 +1,5 @@
-import { storyPresentation, type BridgePresentation, type StoryPresentationBlock } from "./story-presentation.ts";
+import { openingPresentation, storyPresentation, type BridgePresentation, type StoryPresentationBlock } from "./story-presentation.ts";
+import { projectFirstReview, projectFirstReviewLine, sameFirstReviewInput, sameFirstReviewScope, type FirstReviewHistoryScope } from "./first-review-presentation.ts";
 import type { Locale } from "./localization.ts";
 
 export type PresentationHistoryEntry = {
@@ -12,6 +13,7 @@ export type PresentationHistoryEntry = {
   cinema2041?: string;
   home2041?: string;
   transit2041?: string;
+  firstReview?: FirstReviewHistoryScope;
 };
 
 export type PresentationHistory = PresentationHistoryEntry[];
@@ -61,21 +63,40 @@ const activeTurnSignature = ({ version, lines, activeInput }: BridgePresentation
 export const reconcilePresentationHistory = (
   previous: PresentationHistory,
   presentation: BridgePresentation | null,
-  scope: Omit<PresentationHistoryEntry, "id" | "presentation"> = {},
+  scope: Omit<PresentationHistoryEntry, "id" | "presentation"> & { openingRestart?: boolean } = {},
 ): PresentationReconciliation => {
   if (!isSafeObservation(presentation)) return { history: previous, representable: false };
+  const id = observationId(presentation);
+  const opening = openingPresentation(presentation, "en");
+  const restartedOpening = Boolean(opening && scope.openingRestart);
+  const existingIndex = restartedOpening ? -1 : previous.findIndex((entry) => entry.id === id);
+  const existing = previous[existingIndex];
+  if (scope.firstReview || existing?.firstReview) {
+    const review = scope.firstReview;
+    if (!review || !reviewBlocks(presentation, review, "en")) return { history: previous, representable: false };
+    if (existing) {
+      if (!existing.firstReview || !sameFirstReviewScope(existing.firstReview, review)) return { history: previous, representable: false };
+      if (presentation.lines.length <= existing.presentation.lines.length) return { history: previous, representable: true };
+      return {
+        history: previous.map((entry, index) => index === existingIndex ? { ...entry, presentation } : entry),
+        representable: true,
+      };
+    }
+    const preceding = previous.at(-1);
+    if (preceding?.id !== review.previousInput.id || preceding.presentation.activeInput?.kind !== review.previousInput.kind
+      || (review.kind !== "success" && (!preceding.firstReview
+        || !sameFirstReviewInput(preceding.firstReview.input, review.previousInput)
+        || preceding.firstReview.kind !== (review.kind === "part-ii-quote" ? "success" : "part-ii-quote")))) {
+      return { history: previous, representable: false };
+    }
+    return { history: [...previous, { id, presentation, firstReview: review }], representable: true };
+  }
+  if (opening && !restartedOpening && existingIndex < 0 && previous.length > 0) return { history: previous, representable: false };
   const localized = storyPresentation(presentation, "ja", scope.home2041, scope.transit2041);
   const fallback = fallbackTurnPresentation(presentation);
   if (!localized && !fallback) return { history: previous, representable: false };
 
-  const id = observationId(presentation);
-  const pristineOpening = presentation.activeInput?.kind === "char" && Boolean(localized);
-  // A restarted canonical window can reuse IDs after a line-input timeline.
-  // Repeated startup reports still enrich one opening without losing PART I.
-  const restartedOpening = pristineOpening && previous.some((entry) => entry.presentation.activeInput?.kind === "line");
-  const existingIndex = restartedOpening ? -1 : previous.findIndex((entry) => entry.id === id);
-  if (existingIndex >= 0) {
-    const existing = previous[existingIndex];
+  if (existing) {
     if (existing.transit2041) {
       const acceptedTurn = activeTurnSignature(existing.presentation);
       if (acceptedTurn === null || activeTurnSignature(presentation) !== acceptedTurn) return { history: previous, representable: false };
@@ -92,7 +113,7 @@ export const reconcilePresentationHistory = (
   const restoreBoundary = fallback?.[0]?.kind === "command"
     && /^RESTORE$/i.test(fallback[0].canonicalText ?? fallback[0].text);
   return {
-    history: [...(pristineOpening || restoreBoundary ? [] : previous), {
+    history: [...(restartedOpening || restoreBoundary ? [] : previous), {
       id, presentation,
       ...(scope.cityHall2041 ? { cityHall2041: scope.cityHall2041 } : {}),
       ...(scope.powerStation2041 ? { powerStation2041: scope.powerStation2041 } : {}),
@@ -185,14 +206,18 @@ const CINEMA_COPY_ROOMS: Record<string, string> = {
   "part1.simulation.cinema.square-dispenser": "BODANSKI-SQUARE",
 };
 
+const reviewBlocks = (presentation: BridgePresentation, scope: FirstReviewHistoryScope, locale: Locale) =>
+  projectFirstReview(presentation, scope, locale)?.blocks ?? projectFirstReviewLine(presentation, scope);
+
 export const projectPresentationHistory = (
   history: PresentationHistory,
   locale: Locale,
 ): Array<{ entryId: string; blocks: StoryPresentationBlock[] }> => history.map((entry) => ({
   entryId: entry.id,
-  blocks: (storyPresentation(entry.presentation, locale, entry.home2041, entry.transit2041)
-    ?? fallbackTurnPresentation(entry.presentation)
-    ?? []).map((block) => block.contentId?.startsWith("part1.simulation.city-hall.")
+  blocks: (entry.firstReview ? reviewBlocks(entry.presentation, entry.firstReview, locale) ?? []
+    : storyPresentation(entry.presentation, locale, entry.home2041, entry.transit2041)
+      ?? fallbackTurnPresentation(entry.presentation)
+      ?? []).map((block) => block.contentId?.startsWith("part1.simulation.city-hall.")
       && entry.cityHall2041 !== CITY_HALL_COPY_ROOMS[block.contentId]
       ? { ...block, text: block.canonicalText ?? block.text }
       : block.contentId?.startsWith("part1.simulation.power-station.")

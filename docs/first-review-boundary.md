@@ -136,7 +136,12 @@ function projectFirstReview(
 `sourceLines` は、受理した**今回の** `BridgePresentation.lines` に対する 0 始まりの添字である。
 同じ suffix の手前に古い rolling prefix が増えた場合も、保存した行 ID を使って各 presentation 上で添字を引き直す。
 同じ入力と判定した場合は既存の履歴項目を維持し、表示で使う添字だけを再計算する。
-R2 は実測に合う event と scope を制御試験に供給し、R4 は production の raw 入力から event を生成する。
+R2 の `projectFirstReview` は採択した二つの char を英語で表示する。
+`projectFirstReviewLine` は引用の直後に受理した通常入力から、Communications の本文と outlet 一覧を履歴に追加する。
+その入力では、どちらの locale でも新しい通常入力と受理済みの履歴を表示する。
+`PrismEdition` は受理した安定報告と同じ `Document`、世代、raw presentation、Grid の原文を `readFirstReviewScope` に渡す。
+R2 の制御試験はこの接点から scope を供給する。
+通常ページで raw 観測から event と scope を生成する処理は R4 が接続する。
 
 ## 文字入力の識別と履歴
 
@@ -232,4 +237,6 @@ R2 は実 Chromium で次の条件を検証する。
 
 Work が実 bridge handler を用いた隔離試験で受信時の宛先選択を確認した。
 R1 の自然採取は trusted な native key、制御試験は LOOK で VM を止めた状態の既存 fallback を確かめた。
-新しい同期 adapter と競合条件のブラウザー検証は R2 が実施する。 [Work の設計判断](https://github.com/5gmt/mind-forever-voyaging/pull/141#pullrequestreview-6142856614)
+R2 の制御試験は R1 の実測行を iframe の DOM で再現し、実際の親画面と bridge を使う。
+ブラウザーのキー入力と同期 adapter の入力で次の停止へ進むよう制御し、受理済み対象の再照合、履歴、表示の所有者を確かめる。
+自然経路での本番観測と一連の操作は R4 の受入対象である。 [Work の設計判断](https://github.com/5gmt/mind-forever-voyaging/pull/141#pullrequestreview-6142856614)

@@ -473,16 +473,17 @@ for (const checkpoint of ["opening", "Part II"] as const) {
 
 test("keeps rolling first-entry state, re-entry, unknown places, and later phases in English", async ({ page }, testInfo) => {
   test.setTimeout(90_000);
-  const { frame } = await startJapaneseStory(page, "actions");
-  await frame.locator("body").evaluate(() => {
+  const { frame, input, presentation } = await startJapaneseStory(page, "actions");
+  const holdReports = () => frame.locator("body").evaluate(() => {
     const state = window as typeof window & { AMFVParentPost?: typeof window.parent.postMessage };
-    state.AMFVParentPost = window.parent.postMessage.bind(window.parent);
+    state.AMFVParentPost ??= window.parent.postMessage.bind(window.parent);
     window.parent.postMessage = ((message: unknown, targetOrigin: string) => {
       const bridgeMessage = message as { channel?: string; type?: string };
       if (bridgeMessage?.channel === "amfv:bridge" && bridgeMessage?.type === "transcript") return;
       state.AMFVParentPost?.(message, targetOrigin);
     }) as typeof window.parent.postMessage;
   });
+  await holdReports();
   const report = async (text: string, statusText: string) => frame.locator("body").evaluate((_body, payload) => {
     (window as typeof window & { AMFVParentPost?: typeof window.parent.postMessage }).AMFVParentPost?.({
       channel: "amfv:bridge",
@@ -542,7 +543,17 @@ test("keeps rolling first-entry state, re-entry, unknown places, and later phase
   await expect(page.locator(".mode-subreadout")).toHaveText("Rockvil");
   await expect(page.locator(".mode-subreadout")).toHaveAttribute("lang", "en");
 
-  await report("Tomorrow never yet.\nHit any key to continue", "");
+  // Re-arm localization through the native RESTART and its live opening.
+  await frame.locator("body").evaluate(() => {
+    window.parent.postMessage = (window as typeof window & { AMFVParentPost: typeof window.parent.postMessage }).AMFVParentPost;
+  });
+  await send(page, input, "RESTART");
+  const native = frame.locator(".BufferWindowInner");
+  await expect(native).toContainText("Do you wish to restart?");
+  await expect(native).not.toHaveAttribute("inert", "");
+  await native.locator("textarea.Input:not(.LineInput):not([disabled])").press("y");
+  await expect(presentation.locator("cite")).toHaveText("-- William Marsden");
+  await holdReports();
   await report("This simulation is based 10 years hence.\n>", "Mode: Simulation Mode Location: Unobserved Room Date: 3/10/2041");
   await expect(page.locator(".mode-subreadout")).toHaveText("ロックヴィル");
   await expect(page.locator(".mode-subreadout")).toHaveAttribute("lang", "ja");

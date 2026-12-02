@@ -739,14 +739,14 @@ type ReportOptions = {
 export async function probeTransitBoundary(page: Page, testInfo: TestInfo, scenario: Scenario) {
   const fixture = await readFixture(), copy = await approvedCopy();
   const { frame, input, requests } = await beginProbe(page, true);
-  await frame.locator("body").evaluate(() => {
-    const w = window as typeof window & { transitPost?: typeof window.parent.postMessage };
-    const native = window.parent.postMessage.bind(window.parent);
-    w.transitPost = native;
-    window.parent.postMessage = ((message: { type?: string }, origin: string) => {
+  const setReportDelivery = (enabled: boolean) => frame.locator("body").evaluate((_body, deliver) => {
+    const state = window as typeof window & { transitPost?: typeof window.parent.postMessage };
+    const native = state.transitPost ??= window.parent.postMessage.bind(window.parent);
+    window.parent.postMessage = deliver ? native : ((message: { type?: string }, origin: string) => {
       if (message.type !== "transcript") native(message, origin);
     }) as typeof window.parent.postMessage;
-  });
+  }, enabled);
+  await setReportDelivery(false);
   const post = (payload: Record<string, unknown>) => frame.locator("body").evaluate((_body, data) => {
     (window as typeof window & { transitPost?: typeof window.parent.postMessage }).transitPost?.({ channel: "amfv:bridge", ...data }, location.origin);
   }, payload);
@@ -790,15 +790,31 @@ export async function probeTransitBoundary(page: Page, testInfo: TestInfo, scena
     p.activeInput!.line = p.terminalLine;
     return p;
   };
+  const showNativeBuffer = async () => {
+    await page.locator(frameSelector).evaluate((iframe: HTMLIFrameElement) => {
+      iframe.contentWindow!.postMessage({ channel: "amfv:bridge", type: "presentation-mode", mode: "canonical" }, location.origin);
+    });
+    await expect(frame.locator("#windowport .BufferWindowInner")).not.toHaveAttribute("inert", "");
+  };
   const fresh = async () => {
     prior = "";
-    const presentation = structuredClone(fixture.probes[0].startup.before.presentation);
-    const openingSerial = ++serial;
-    presentation.lines.forEach((line, index) => { line.id = `transit-opening-${openingSerial}-${index}`; });
-    const opening = { type: "transcript", text: "Tomorrow never yet.\nHit any key to continue", recentText: "Tomorrow never yet.\nHit any key to continue",
-      statusText: "", inputKind: "char", acceptsInput: true, presentation };
-    await post(opening);
-    reports.push(opening);
+    // Restart the canonical player without adding any parent command requests.
+    // Replay the Transit turns after the wrapper observes the live opening.
+    await setReportDelivery(true);
+    await showNativeBuffer();
+    const nativeLine = frame.locator("textarea.LineInput:not([disabled])");
+    const nativeChar = frame.locator("textarea.Input:not(.LineInput):not([disabled])");
+    await nativeLine.fill("RESTART");
+    await nativeLine.press("Enter");
+    await expect(frame.locator(".BufferWindowInner")).toContainText("Do you wish to restart?");
+    await nativeChar.press("y");
+    await expect(host.locator("cite")).toHaveText("-- William Marsden");
+    const opening = await snapshotFrame(frame);
+    reports.push({ type: "transcript", inputKind: "char", acceptsInput: true, ...opening });
+    await showNativeBuffer();
+    await nativeChar.press("Space");
+    await expect(nativeLine).toBeEnabled();
+    await setReportDelivery(false);
     await report(ground, { place: "entrance", prefix: "PRISM\nThis simulation is based 10 years hence.\n" });
     await expect(currentPlace(page)).toHaveText(names.entrance[2]);
   };
