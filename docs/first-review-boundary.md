@@ -2,7 +2,7 @@
 
 この契約は Release 79 の [自然採取](first-review-runtime-evidence.md) に基づく。
 R2 が表示と履歴、R3 が英日文案、R4 が観測と操作を実装する。
-新しい文字入力と履歴の契約は Work の設計採択を待つ。
+同期送信と審査状態の設計は Work が採択した。 [Work の設計判断](https://github.com/5gmt/mind-forever-voyaging/pull/141#pullrequestreview-6142856614)
 
 ## 審査の識別に使う原文
 
@@ -19,7 +19,7 @@ production の bridge は `innerText` を使うため、CSS による大文字�
 | --- | --- | --- |
 | `aborted` | 新規 `>ABORT`、`Aborting to Communications Mode.`、`  -- SIMULATION TERMINATED --`、通常入力と `Mode: Communications Mode`。直前は初回 2041 年の Simulation | `ERROR: Not currently simulating.` は拒否。録画中の source 候補 `Deactivating the record feature and aborting to Communications Mode.` は適用外 |
 | `review-started` | 帰還後の新規応答に `A message begins coming over the message line:` と `We're about to start reviewing your recordings now. I'll let you know what the experts think. Talk to you soon."` を含む同一の通知行 | 早期終了時は同じ行に `We didn't expect you to be done this soon!` が入る。単独の `Time passes...` や古い通知は状態を進めない |
-| `invited` | 審査開始の後、新規通知行が `"PRISM, this is Perelman. Please come to my office, uh, activate the communication port there, uh, well, you know what I'm trying to say. As soon as possible, please."` を含む | 後続の催促や他の来室依頼は英語表示。呼出しが現在の入力に結び付く間は `PEOF` を提示できる |
+| `invited` | 審査開始の後、新規通知行が `"PRISM, this is Perelman. Please come to my office, uh, activate the communication port there, uh, well, you know what I'm trying to say. As soon as possible, please."` を含む | 後続の催促や他の来室依頼は英語表示。呼出しを受理した通常入力が現在の送信先である間は `PEOF` を提示できる |
 | `office-arrived` | 呼出し後の新規 `>PEOF`、`Dr. Perelman's Office` の見出しと同じ場所の status、Communications Mode の通常入力 | 既存の部屋描写を再利用できる。入室時点の通常入力で成功はまだ確定しない |
 | `success` | 呼出しと入室後の新規応答に `An excellent job, PRISM. We just finished viewing your recordings, and the experts were quite pleased.` を含む評価段落、後続の二段落、末尾の `Perelman leaves.` と live char prompt。直前の通常入力へ送った WAIT の echo を伴う | `Time passes...` や Perelman の登場、挨拶は観測した応答にある場合に表示する。評価段落、末尾、prompt、入力のいずれかが欠ける場合は canonical 表示へ戻す |
 | `missing-transit` | 同じ審査文脈の通常入力。評価に `there's one omission.`、`Riding some form of public transportation.`、`Could you, ah, go back into Simulation Mode and make that one additional recording?` がそろう | 追加録画の依頼は原文で保持する。続く YES/NO のタイマーを進めず、再入場支援は提供しない |
@@ -34,41 +34,85 @@ production の bridge は `innerText` を使うため、CSS による大文字�
 
 ## 観測と表示の接点
 
-型は実装間の受け渡しを定義する。
-`sourceLines` は受理した bridge v3 の `BridgePresentation.lines` に対する 0 始まりの添字とし、表示用に行を絞ったあとも元の添字を保存する。
-イベントの根拠には echo、本文、引用、帰属、空行、prompt を含められる。
-Grid の見出しは `statusText` から参照する。
+`session` は親が管理する player の世代である。
+入力の識別には世代、terminal BufferLine の ID、入力 kind を使う。
+操作では受理した同一 origin の `Document` も照合する。
+`WindowProxy` は同じ iframe のナビゲーションをまたいで再利用され得る。
+Document 交換後の安定報告は、現在の Document の live presentation と照合してから現世代に結び付ける。
+
+`FirstReviewObservationState` は受理済みの審査文脈と、現在の送信可否を保持する。
+`accepted` は同じ世代で受理した入力の記録であり、再報告との照合に使う。
+`availability` は現在の文脈に属する。
+`pending` は最後に受理した入力に結び付き、安定入力を照合できるまで送信を止める。
+送信を観測できる場合は、その操作と対象を `submission` に残し、処理中の報告が続いても保持する。
+次の段階は raw 応答から確認する。
+呼出しの `lineId` は通知本文の行 ID、`target` はその通知を受理したときの prompt、`previousInput` はその prompt の直前に受理した入力である。
 
 ```ts
 type FirstReviewKind =
   | "aborted" | "review-started" | "invited" | "office-arrived"
   | "success" | "missing-transit" | "part-ii-quote" | "part-ii-line"
+type FirstReviewCharStage = "success" | "part-ii-quote"
+type FirstReviewStage = "first-2041" | FirstReviewKind
 type FirstReviewInput = { session: number; id: string; kind: "line" | "char" }
-type FirstReviewEvent = {
-  kind: FirstReviewKind
+type FirstReviewSignature = {
+  inputClasses: readonly string[]
+  lines: readonly Pick<BridgePresentation["lines"][number], "id" | "text" | "classes" | "runs">[]
+  status: { mode: string | null; location: string | null; chapter: "I" | "II" | null }
+}
+type FirstReviewAccepted = {
   input: FirstReviewInput
+  stage: FirstReviewStage
+  signature: FirstReviewSignature
+}
+type FirstReviewHistoryScope = Omit<FirstReviewAccepted, "stage"> & {
+  kind: FirstReviewKind
   previousInput: FirstReviewInput
-  sourceLines: readonly number[]
 }
-type FirstReviewScope =
-  | { kind: "unknown" }
-  | { kind: "first-2041"; session: number }
-  | { kind: "review"; event: FirstReviewEvent }
-  | { kind: "finished"; session: number }
-type FirstReviewFrame = {
+type FirstReviewEvent = FirstReviewHistoryScope & { sourceLines: readonly number[] }
+type FirstReviewInvitation = {
+  lineId: string
+  target: FirstReviewInput
+  previousInput: FirstReviewInput
+}
+type FirstReviewInvalidation =
+  | "busy-rejected" | "missing" | "conflicting" | "restore" | "unknown-reconnect"
+  | "reentry" | "later-phase" | "unsupported-result" | "target-changed"
+type FirstReviewSubmission = {
+  target: FirstReviewInput
+  action: "ABORT" | "WAIT FOR 5 MINUTES" | "PEOF" | "Space"
+}
+type FirstReviewAvailability =
+  | { kind: "ready" }
+  | { kind: "pending"; submission: FirstReviewSubmission | null }
+type FirstReviewObservationState = {
   session: number
-  eligibleFirst2041: boolean
-  acceptsInput: boolean
-  inputKind: "line" | "char"
-  statusText: string
-  presentation: BridgePresentation | null
-  boundary?: "restart" | "restore" | "reentry" | "player-replaced" | "busy"
+  accepted: ReadonlyMap<string, FirstReviewAccepted>
+  context:
+    | { kind: "unarmed" }
+    | { kind: "invalidated"; reason: FirstReviewInvalidation }
+    | { kind: "finished"; final: FirstReviewHistoryScope }
+    | {
+        kind: "active"
+        current: FirstReviewAccepted
+        previousInput: FirstReviewInput | null
+        invitation: FirstReviewInvitation | null
+        availability: FirstReviewAvailability
+      }
 }
-type FirstReviewHistoryScope = Readonly<Pick<FirstReviewEvent, "kind" | "input" | "previousInput">>
-type FirstReviewProjection = {
-  scope: FirstReviewHistoryScope
-  blocks: StoryPresentationBlock[]
-}
+type FirstReviewFrame =
+  | { type: "pending"; session: number; submission?: FirstReviewSubmission }
+  | {
+      type: "stable"
+      session: number
+      eligibleFirst2041: boolean
+      inputKind: "line" | "char"
+      statusText: string
+      presentation: BridgePresentation | null
+    }
+  | { type: "invalidate"; session: number; reason: FirstReviewInvalidation }
+  | { type: "reset"; session: number; reason: "player-replaced" | "opening-restart" }
+type FirstReviewProjection = { scope: FirstReviewHistoryScope; blocks: StoryPresentationBlock[] }
 function observeFirstReview(
   previous: FirstReviewObservationState,
   frame: FirstReviewFrame,
@@ -80,25 +124,33 @@ function projectFirstReview(
 ): FirstReviewProjection | null
 ```
 
-`FirstReviewObservationState` は scope、直前に受理した live input とその識別シグネチャを保持する。
-同じ通知が次の入力まで有効な場合は、その通知の観測 ID と現在の入力 ID を独立に持つ。
-リセット直後、判定不能時、および現在使える入力が無い間は、支援を無効にする。
-R2 の制御試験は、正しい event を明示的に供給して projection と履歴を検証できる。
-R4 で production の raw 入力から event を供給する。
+有効な安定入力の `activeInput.line` は v3 の `terminalLine` と一致し、kind も報告と一致する。
+段階ごとに、先行入力と結び付く新しい echo または実測済み出力の開始行から terminal prompt までの連続した行を照合する。
+必須の本文、空行、引用と帰属、prompt の順序は fixture で確かめる。
+成功の判定には評価の三段落と新しい文字入力が必要である。
+`signature` は受理した suffix の行 ID、raw text、classes と runs を順序ごと保持し、段階で使う status の値を照合する。
+本文の raw text は bridge の表記のまま扱う。
+状態欄だけの時計更新、geometry や表示設定、suffix より前に加わった古い行は段階を進めない。
+欠落、矛盾、開始位置が一意に決まらない報告は退避の対象とする。
+
+`sourceLines` は、受理した**今回の** `BridgePresentation.lines` に対する 0 始まりの添字である。
+同じ suffix の手前に古い rolling prefix が増えた場合も、保存した行 ID を使って各 presentation 上で添字を引き直す。
+同じ入力と判定した場合は既存の履歴項目を維持し、表示で使う添字だけを再計算する。
+R2 は実測に合う event と scope を制御試験に供給し、R4 は production の raw 入力から event を生成する。
 
 ## 文字入力の識別と履歴
 
 - 入力の identity は player のセッション世代と terminal BufferLine の ID、kind の組で持つ。
   二つの char で textarea は再利用された。
   文字列の `[Hit any key to continue.]`、textarea、同じ CSS クラスはどちらの停止にも現れる。
-  bridge の prompt の改行は照合時だけ空白として扱い、raw 行と run は保持する。
+  prompt を認識する際は改行を空白として扱う。署名には bridge の raw 行と run を保存する。
 - 左から `line → char → char → line` を順に受理する。
   成功 char は WAIT の echo から始まる新しい評価本文で同定する。
   引用 char とその次の通常入力は、先行 char の ID と今回の新しい行を使う。
   Space の入力によって新しい parser echo は生じない。
 - 同一 ID の再報告は kind、同じ入力段階の raw 本文とその行 ID、runs、対応する章と terminal prompt を照合する。
   古い rolling prefix だけの追加、geometry の変更、locale の変更は同じ入力として扱う。
-  同一 ID の相反する kind、本文、順序、入力位置、章はその報告を退ける。
+  同一 ID で kind、本文、順序、suffix 内の入力位置または章が相反した場合は失効させる。
   推測で行 ID を補完しない。
 - 成功 char への WAIT は一回だけ履歴に表示し、応答の評価段落と関連付ける。
   引用と帰属を一つの意味のまとまりとして表示し、四行の順序と改行を保つ。
@@ -113,21 +165,71 @@ R4 で production の raw 入力から event を供給する。
   R2 の限定 projection は既存 BufferWindow 内 host と、見出し、本文、空行、引用と帰属、prompt の既存構造を使う。
   どちらかの char が識別不能なら、canonical Buffer の accessibility と native input を有効に戻し、受理済みの履歴の本文を保持する。
 
-## 操作と失効
+## 審査状態の遷移
 
-| 条件 | 操作と履歴の扱い |
-| --- | --- |
-| 初回 2041 年の live line | `ABORT` を明示操作で送れる。初回の範囲、mode、入力が一致する間だけ支援する |
-| 帰還、審査開始、呼出し | 通常入力でだけ明示的な `WAIT FOR 5 MINUTES` を提供する。現在有効な呼出しが出たら `PEOF` を優先し、有効な入室後に必要な WAIT を送る |
-| 成功 char と引用 char | line form と移動支援を無効にする。現在の ID に対する明示的な継続 1 回で native Space を 1 回送る。送信直前に ID と kind を再照合し、同じ ID の再クリックを抑止する |
-| 同じ入力の重複、panel、locale、再描画 | 保持している観測内容だけを再利用する。ゲーム入力を送らない |
-| busy、古い呼出し、遅延、欠落、同一 ID の矛盾、切断 | 当該の支援と新規の翻訳 scope を失効させる。受理済みの履歴本文を保持し、現在の原作画面へ戻す。遅れて届いた報告だけで消費済みの操作を再有効化しない |
-| `RESTORE`、履歴不明の再接続 | 従来の recovery と同じく現在の scope と使い捨ての表示履歴を失効させる。再開先の段階を古い報告から引き継がない |
-| 新規セッション、明確な `RESTART` | セッション世代を更新して観測と履歴を初期化する。古い ID が再利用されても同一入力と扱わない |
-| 再入場、別章、多数不足、想定外の結果 | 先の審査 scope を失効させ、原文と通常の native 操作を利用できるようにする |
-| Part II の最初の通常入力 | 当該の本文は観測時の scope を履歴に持つ。次の入力を初回審査の scope に含めない |
+| 入力と条件 | 審査文脈 | 操作と履歴 |
+| --- | --- | --- |
+| 同じ世代の最初の安定した初回 2041 年 line | `unarmed` から `active/first-2041` へ移る。ここでだけ `eligibleFirst2041` を用いる | 明示 ABORT を許可する |
+| 同じ初回 2041 年内の通常入力 | Simulation Mode と 2041 年を確認し、新しい入力を受理する | ABORT の送信先を新しい prompt にする |
+| 帰還後の通知を伴わない WAIT の応答 | 直前の line ID の WAIT echo と Communications Mode、新しい入力を照合し、審査段階を保つ | 次の WAIT は新しい prompt に結び付ける。過去の呼出しを新しい prompt に結び直さない |
+| 正式な ABORT の応答と Communications の通常入力 | 受理した初回 2041 年 line の ID に ABORT echo を結び、`aborted` を受理する。以後は同じ世代の審査文脈を使う | `InitialSimulationState.complete` は審査文脈を失効させない。ABORT 拒否は原文へ退避する |
+| 新たな審査開始、呼出し、PEOF 入室、正式評価 | 直前の受理済み入力と、新規応答の段階、通知 ID、現在の prompt を照合する | live line で明示 WAIT を許可する。PEOF の操作は呼出しに結び付いた prompt に限り、送信時に対象を予約し、新しい安定入力を受けた時点で呼出しとの結び付きを解く |
+| 成功の char から Part II 引用の char | 二つ目の異なる terminal ID と Part II の章見出し、引用と帰属を受理する。Grid に mode/year が無いことはこの段階の実測と一致する | 既存履歴を保持する。文字入力中は line form と移動支援を止める |
+| 最初の Part II Communications line、または正式な交通不足の Part I line | 当該入力に event と scope を付けて `finished` に進む | 原文と履歴を保持し、審査の支援は終了する。余分な LOOK や不足時の YES/NO を送らない |
+| 通常の送信中、一時的な `acceptsInput=false` | `pending` として最後の受理済み入力、段階、通知を保持する | 送信を止める。新しい安定入力の応答を受理して先へ進む。送信を伴わない一時的な待ちでは、同じ未消費の live prompt を再確認できた場合に限り操作を戻す。消費済みの ID や遅い通知の再送で操作を再開しない |
+| 同一 ID の一致する再報告、一致する既知の古い ID | 現在の段階と prompt を維持する。現在の suffix が同じで古い prefix のみが追加された場合は添字を再計算する | 過去の通知と消費済みの操作を復活させない。panel、locale、再描画のみでは入力を送らない |
+| 実際の bridge `busy` 拒否、安定報告の欠落や矛盾、切断、照合した送信先の変化 | `invalidated` に移る。応答が無い通常の処理待ちと区別する | 関連する操作と新規翻訳の scope を失効させ、原作表示と native 操作へ戻す。受理済み履歴は保持する |
+| `RESTORE`、履歴不明の再接続、再入場、別章、多数不足、想定外の結果 | 古い審査文脈を失効させる。RESTORE 後のタイムラインに古い世代の資格を持ち越さない | 原文と native 操作を使えるようにする。RESTORE は既存 recovery に従って表示用履歴を破棄する |
+| 新規 Document、明確な `RESTART` | 世代を更新し、受理した入力と送信予約を初期化する。新しい Document の出所と現在の世代を照合する | opening の条件がそろったときに履歴を初期化する。過去の世代の報告や操作は破棄する |
 
-フォーム、Guided の下書き、Actions の一回送信は英語コマンドを使う。
-Classic では通常の parser 操作を利用できる。
-二つの char で現行 bridge の明示 Space が同じ native 入力に届くことは、R2 が UI の一回送信とともに検証する。
-R1 の自然採取は Playwright の信頼済み native key イベントで進めた。
+送信意図、待機数、補助 9/9、地名のみから審査結果を推定しない。
+フォーム、Guided の下書き、Actions の一回送信には英語コマンドを使う。
+Classic では原作の parser 操作を利用できる。
+
+## 二つの文字入力への同期送信
+
+R2 は成功評価と Part II 引用の文字入力だけを対象にする。
+明示的な継続操作は、その操作を表示したときに受理していた `Document`、セッション世代、terminal ID、`char`、段階と署名を対象として保持する。
+呼び出し時に後続の prompt を拾い直さない。
+
+```ts
+type FirstReviewCharTarget = {
+  document: Document
+  input: FirstReviewInput & { kind: "char" }
+  stage: FirstReviewCharStage
+  signature: FirstReviewSignature
+}
+function sendFirstReviewSpace(
+  iframe: HTMLIFrameElement,
+  target: FirstReviewCharTarget,
+): "sent" | "already-consumed" | "unavailable"
+```
+
+親が現在の操作可否、受理した対象と消費した ID を同期的に参照できるようにする。
+同一 origin の iframe の現在の `Document` と世代を確かめ、live DOM から bridge v3 presentation と段階の照合に使う Grid の値を読み直す。
+段階、署名、terminal ID、入力 kind を照合し、照合済み terminal に属する native input を選ぶ。
+照合、世代と ID による予約、対象要素への一回分の Space を、`await`、timer、`postMessage` を挟まず同一の同期処理で行う。
+focus が同期イベントを発生させる場合も、送信前に同じ宛先が成立することを確かめる。
+キーを配送したあとの通知は、既存の v3 観測を利用する。
+
+予約は描画を待たず有効になる。
+同じ世代の同じ ID は再送せず、新しく受理した異なる char にだけ次の明示操作を割り当てる。
+二重 click や押しっぱなしのキーから生じる継続は、次の char の新しい明示操作として扱わない。
+同じ Document 内の host 再接続では、入力の消費記録を維持する。
+入力の変化、取得不能、署名不一致、Document 交換では送信せず原作表示と native 操作へ戻す。
+
+`public/player-bridge.js` で既存 extract と native 入力処理を必要最小限に共有できる。
+現行の `postCommand(" ", true)` が送る `type: "command"` は宛先を持たず、受信時の active input を選ぶため、この二つの継続には使わない。
+VM の直接操作、本文や Grid の書き換え、汎用送信 API の追加を避け、v3 の観測形式と既存 message protocol を維持する。
+別の非同期 protocol または受入保証の変更が必要になった場合は Work の設計判断に戻す。
+
+R2 は実 Chromium で次の条件を検証する。
+
+- 最初の char の操作対象を固定した後、原作の native key を先に送る。古い操作を実行しても二つ目の char を消費しない。
+- 二重 click とキー repeat は、一回分の Space だけを配送する。処理待ちと消費済みの ID に対する遅れた報告、同一 Document の host 再接続でも再送しない。
+- 新しい Document に交換した場合は、同じ ID が再利用されても古い操作を破棄する。
+- 二つ目の異なる char は新しい明示操作で一回だけ進み、通常入力に復帰する。二つの Buffer clear の前後で履歴と WAIT echo の一回分を保持し、原作の active input と accessibility owner を照合する。
+
+Work が実 bridge handler を用いた隔離試験で受信時の宛先選択を確認した。
+R1 の自然採取は trusted な native key、制御試験は LOOK で VM を止めた状態の既存 fallback を確かめた。
+新しい同期 adapter と競合条件のブラウザー検証は R2 が実施する。 [Work の設計判断](https://github.com/5gmt/mind-forever-voyaging/pull/141#pullrequestreview-6142856614)
