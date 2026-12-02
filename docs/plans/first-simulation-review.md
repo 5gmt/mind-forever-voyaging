@@ -166,10 +166,13 @@ Sol の差分確認と現行 head/base の最終 Full、readiness を経て R1 �
 
 **Consumes:** 採択R1のexact English / observation ID / event / command / input kindとwrapper surface台帳。**Produces:** R4が機械的に照合できるstory/copyと操作label・accessible name・lang・動的値の承認packet。
 
-- [ ] ABORT後、審査開始、呼出し、PEOF、正式成功、交通不足、Part II引用・帰属・continue、最初のCommunicationsの実葉を訳す。同文のcommand・phase・input kindが異なる場合を区別する。
-- [ ] Shared copyは既承認を参照し、Grid章見出し・時計・未観測の割込みは原文扱いとする。Sourceにしかない文をobserved扱いで承認しない。Poeの訳はこのpacketで作り、既存の第三者訳を流用しない。
-- [ ] ABORT/WAIT/PEOF/continueのvisible・accessible copyとmain/companionの条件を揃える。補助9/9と正式評価を区別し、自動提出や確実な成功を示す未観測の説明を加えない。
-- [ ] 全引用とfixture、scope表、リンク、diffを確認。Solのcopy approval後、R2を含む最新baseのFull/readinessでmerge。copy packetは実行入力としてFull分類のまま。
+[英日文案](../first-review-copy-packet.md) を独立 Sol のレビューに渡す。
+
+- [x] 帰還、審査通知、PEOF 入室、成功と交通不足、Part II の引用と帰属、二つの続行プロンプト、最初の通信モードの葉を、実測の段階、コマンド、入力種別と結び付けた。
+- [x] 共用文案の参照先を記載した。Poe の引用は新訳し、Grid と未観測の葉は英語表示とした。
+- [x] ABORT、WAIT、PEOF と Continue の visible label、accessible name、表示面、入力条件を記載した。録画要項の補助件数と原作の正式評価を分けた。
+- [x] 原文と fixture、適用範囲、リンク、差分を照合した。copy packet は実行入力として Full に分類する。
+- [ ] Sol の文案承認後、R2 を取り込んだ最新 base 上で最終 Full と readiness を確認して merge する。
 
 ### R4: 正式評価の統合とmilestone最終受入
 

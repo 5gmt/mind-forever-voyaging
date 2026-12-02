@@ -107,14 +107,14 @@ PR更新とmerge後のpushは `CI fast` の短い検証を行い、Fullが必要
 [計画 PR #140](https://github.com/5gmt/mind-forever-voyaging/pull/140) は独立 Sol の採択後に merge 済み。
 R1 は採択済み 136 入力の新規セッション二件で原作の成功評価と Part II の通常入力を観測し、交通のみ非録画の 135 入力では原作がその録画の不足を報告した。
 二つの文字入力に限定した同期送信と、通常の処理待ちで審査文脈を保持する設計を Work が採択した。
-契約に反映し、Sol の差分確認を待つ。 [Work の採択](https://github.com/5gmt/mind-forever-voyaging/pull/141#pullrequestreview-6142856614)
+採択結果を境界契約に反映した R1 PR #141 は merge 済み。 [Work の採択](https://github.com/5gmt/mind-forever-voyaging/pull/141#pullrequestreview-6142856614)
 [計画](./docs/plans/first-simulation-review.md)、[実測](./docs/first-review-runtime-evidence.md)、[境界契約](./docs/first-review-boundary.md)
 
 ## 基本的な作業順
 
 1. 計画 PR #140 は独立 Sol のレビューと Docs/Fast、readiness を経て merge 済み。
-2. [R1 / #136](https://github.com/5gmt/mind-forever-voyaging/issues/136): 自然採取と採取実装は Sol が受け入れた。Work の設計判断を反映した差分を Sol が確認し、現行 head/base の Full と readiness を経て merge する。 [R1 PR #141](https://github.com/5gmt/mind-forever-voyaging/pull/141)
-3. [R2 / #137](https://github.com/5gmt/mind-forever-voyaging/issues/137): 二つの文字入力画面と履歴、対象を照合する同期送信の実装。[R3 / #138](https://github.com/5gmt/mind-forever-voyaging/issues/138): 実測に基づく英日文案。どちらも R1 の merge 後に作業でき、merge 順は R2→R3。通常レビューはSolが担当する。
+2. [R1 / #136](https://github.com/5gmt/mind-forever-voyaging/issues/136): 自然採取と境界契約を確定した。 [R1 PR #141](https://github.com/5gmt/mind-forever-voyaging/pull/141)
+3. [R2 / #137](https://github.com/5gmt/mind-forever-voyaging/issues/137): 二つの文字入力画面と履歴、対象を照合する同期送信の実装。[R3 / #138](https://github.com/5gmt/mind-forever-voyaging/issues/138): [実測に基づく英日文案](./docs/first-review-copy-packet.md) は Sol のレビュー待ち。R3 は R2 を含む最新 base で最終 Full と readiness を確認してから merge する。
 4. [R4 / #139](https://github.com/5gmt/mind-forever-voyaging/issues/139): 処理待ちと失効を分けた観測を production に組み込み、翻訳と操作を既存 7 自然経路の交通帰着後へ接続する。Sol通常レビュー、最終Full、Workの全体受入・全量復元監査、merge後Fastと#29報告で完了する。
 
 Codex Cloud実装、通常PRは独立Chat Sol、R1の新境界判断とR4の最終統合はWorkという分担を継続する。既存95ケース・10群とD1–D3/六つのHome witnessを保持し、長い経路を別ケースとして複製しない。R4は短い5件を含め少なくとも100 browser casesを想定する。Actions録画正例の660秒例外は現状のまま保持し、評価tail追加時に540秒へ戻す案を実測検証する。余裕不足はFull前に設計判断へ戻す。
