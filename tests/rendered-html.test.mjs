@@ -3780,11 +3780,12 @@ test("first review scope expires on ambiguous recovery and later phases", async 
   const noAttribution = structuredClone(steps[25].observation);
   noAttribution.presentation.lines[7].text = "";
   const wrongChapter = { ...steps[25].observation, bridgeStatusText: "* PART III *" };
+  const clippedChapter = { ...steps[25].observation, bridgeStatusText: "                                  * PART " };
   const missing = { ...invitation.observation, presentation: null };
   const refused = structuredClone(steps[0].observation);
   refused.presentation.lines[1].text = "ERROR: Not currently simulating.";
   for (const result of [
-    observe(invited, conflict), observe(invited, missing), observe(beforeQuote, noAttribution), observe(beforeQuote, wrongChapter),
+    observe(invited, conflict), observe(invited, missing), observe(beforeQuote, noAttribution), observe(beforeQuote, wrongChapter), observe(beforeQuote, clippedChapter),
     observe(initial, refused),
     observe(office, { ...observations.at(-2), presentation: structuredClone(observations.at(-2).presentation) }),
     ...["busy-rejected", "restore", "unknown-reconnect", "target-changed"].map((reason) =>

@@ -239,6 +239,13 @@ export async function acceptFirstReviewTail(page: Page, controls: Controls, info
       if (controls === "classic") await chooseControls("classic");
       raw = await continueFrom(raw);
       expect(raw.presentation.activeInput?.kind).toBe("char");
+      if (!/\* PART II \*/.test(raw.statusText)) {
+        await expect(continueButton).toHaveCount(0);
+        await expect(canonical).not.toHaveAttribute("inert", "");
+        await expect(canonical).toContainText("Edgar Allan Poe");
+        await expect(frame.locator("textarea.Input:not(.LineInput):not([disabled])")).toBeEnabled();
+        await checkpoint("first-review-quote-native-fallback");
+      }
       expect(raw.statusText).toMatch(/\* PART II \*/);
       expect(raw.statusText).not.toMatch(/Mode:|Location:|Time:|Date:/i);
       if (controls === "classic") await chooseControls("guided");

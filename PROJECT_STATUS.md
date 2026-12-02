@@ -118,6 +118,7 @@ R1 は採択済み 136 入力の新規セッション二件で原作の成功評
 4. R3 の実測に基づく英日文案は Sol の承認、最終 Full、readiness を経て merge 済み。 [英日文案](./docs/first-review-copy-packet.md) [R3 PR #142](https://github.com/5gmt/mind-forever-voyaging/pull/142)
 5. [R4 / #139](https://github.com/5gmt/mind-forever-voyaging/issues/139) の統合差分は、初回 2041 年の帰還から原作の評価を観測し、成功時は Part II 最初の通常入力、交通不足時は Part I の通常入力までを扱う。
    承認済みの英日本文と Main / companion の操作を既存の Transit 自然経路七件に接続し、短い制御ブラウザー三件を加えた。
+   デスクトップでは正式成功と交通不足を確認した。Guided desktop のタイムアウト、Actions desktop の時間余裕、390 px で原作の章見出しが欠ける表示条件は、Full 前に Work が判断する。
    独立 Sol の通常レビュー、最新 head/base の証拠付き Full、Work の全量復元と最終受入を経て、この範囲を受入済みとする。 [R4 の受入記録](./docs/first-review-acceptance.md)
 
 R4 の検証対象は67 unit、100 browser、35 CI制御である。
