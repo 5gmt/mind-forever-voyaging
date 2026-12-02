@@ -1,3 +1,4 @@
+import { controlBridgeTranscripts } from "./controlled-bridge";
 import { switchPrefixPhase, validatePrefixAudit, type TransitPrefixAuditScope } from "./transit-prefix-audit-scope";
 import { verifyPrefixCheckpoint } from "./transit-prefix-checkpoint";
 import type { CinemaPrefixOptions } from "./restaurant-acceptance";
@@ -344,24 +345,16 @@ export async function acceptChurchMilestone(page: Page, controls: "classic" | "g
   return { ...prior, churchTurns: turns, finalInputId };
 }
 
-// These probes replace only wrapper reports. Parchment stays at its actual
-// startup, and no synthetic report is counted as a canonical route or RESTORE.
+// These probes replay wrapper reports after a live restart. Replayed reports
+// are neither canonical routes nor saved-game RESTORE evidence.
 export async function probeChurchBoundary(page: Page, testInfo: TestInfo, scenario: "history" | "input-scope" | "recording") {
+  const { hold, post, restart } = await controlBridgeTranscripts(page);
   await page.goto("/");
   await page.getByRole("dialog", { name: /A Mind Forever Voyaging/i }).getByRole("button", { name: /^Begin/ }).click();
   await page.getByRole("button", { name: /Begin the original story/i }).click();
   await expect(page.locator("#command-input")).toBeEnabled();
   const frame = page.frameLocator('iframe[src="/player.html"]');
-  await frame.locator("body").evaluate(() => {
-    const w = window as typeof window & { churchPost?: typeof window.parent.postMessage };
-    w.churchPost = window.parent.postMessage.bind(window.parent);
-    window.parent.postMessage = ((data: { type?: string }, origin: string) => {
-      if (data.type !== "transcript") w.churchPost?.(data, origin);
-    }) as typeof window.parent.postMessage;
-  });
-  const post = (payload: Record<string, unknown>) => frame.locator("body").evaluate((_body, data) => {
-    (window as typeof window & { churchPost?: typeof window.parent.postMessage }).churchPost?.({ channel: "amfv:bridge", ...data }, window.location.origin);
-  }, payload);
+  await hold();
   const fixture = JSON.parse(await readFile(new URL("../fixtures/parchment-church-runtime-observed.json", import.meta.url), "utf8"));
   const arrival = fixture.sessions[0].observations[70].presentation as BridgePresentation;
   const chat = fixture.sessions[0].observations[72].presentation as BridgePresentation;
@@ -421,7 +414,7 @@ export async function probeChurchBoundary(page: Page, testInfo: TestInfo, scenar
     await post(payload); reports.push({ command, ...payload }); return current;
   };
   const fresh = async (enter: "present" | "heading" | "none" = "present") => {
-    await post({ type: "transcript", text: "Tomorrow never yet.\nHit any key to continue", recentText: "Tomorrow never yet.\nHit any key to continue", statusText: "", inputKind: "char", acceptsInput: true, presentation: unique(fixture.sessions[0].startup.before.presentation) });
+    await restart();
     if (enter !== "none") {
       await report(enter === "present" ? arrival : make("W", ["St. Michael's", " "]), { prefix: "This simulation is based 10 years hence.\n" });
       await both(enter === "present");
@@ -530,28 +523,23 @@ export async function probeChurchBoundary(page: Page, testInfo: TestInfo, scenar
     await expect(prose(PRESENCE)).toHaveCount(1);
     await fresh(); await report(arrival, { prefix: "* PART II *\n" }); await both(false); await expect(prose(PRESENCE)).toHaveCount(1);
     observed.push("2051, RESTORE unknown state, simulation re-entry and Part II reject new canonical-only translation and actor assistance");
-    await frame.locator("body").evaluate(() => {
-      const saved = (window as typeof window & { churchPost?: typeof window.parent.postMessage }).churchPost;
-      if (saved) window.parent.postMessage = saved;
-    });
     await page.getByTitle(/Toggle companion|ガイドの表示を切り替える/).click();
     await page.getByRole("tab", { name: /About|この作品について/, exact: true }).click();
     await page.getByRole("button", { name: "Open spoiler/debug tools" }).click();
     await page.getByRole("button", { name: "Enable spoilers & load QA build" }).click();
     const qa = page.frameLocator('iframe[src*="qa=1"]');
     await expect(qa.locator(".BufferWindowInner")).toContainText("Tomorrow never yet", { timeout: 60_000 });
+    await hold(qa);
     const qaPresentation = unique(arrival);
-    await qa.locator("body").evaluate((_body, p) => {
-      const nativePost = window.parent.postMessage.bind(window.parent);
-      window.parent.postMessage = ((data: { type?: string }, origin: string) => { if (data.type !== "transcript") nativePost(data, origin); }) as typeof window.parent.postMessage;
-      nativePost({ channel: "amfv:bridge", type: "command", command: "W" }, window.location.origin);
-      nativePost({ channel: "amfv:bridge", type: "transcript", text: "This simulation is based 10 years hence.\n" + p.lines.map(({ text }) => text).join("\n"), recentText: p.lines.map(({ text }) => text).join("\n"), statusText: "Mode: Simulation Mode Location: St. Michael's Date: 3/6/2041", inputKind: "line", acceptsInput: true, presentation: p }, window.location.origin);
-    }, qaPresentation);
+    const raw = qaPresentation.lines.map(({ text }) => text).join("\n");
+    await post({ type: "command", command: "W" }, qa);
+    await post({ type: "transcript", text: "This simulation is based 10 years hence.\n" + raw, recentText: raw,
+      statusText: "Mode: Simulation Mode Location: St. Michael's Date: 3/6/2041", inputKind: "line", acceptsInput: true, presentation: qaPresentation }, qa);
     await expect(talk()).toHaveCount(0); await expect(page.locator(".location-block strong")).toHaveText("St. Michael's");
     expect(await qa.locator("body").ariaSnapshot()).not.toContain(presenceJapanese);
     reports.push({ frame: "noncanonical QA", presentation: qaPresentation }); observed.push("active noncanonical QA frame receives no church-specific assistance or Japanese");
   }
-  await attachEvidence(testInfo, `church-controlled-${scenario}`, JSON.stringify({ provenance: "synthetic controlled wrapper bridge reports only; canonical VM output/state unchanged at real startup; not natural route evidence or actual saved-game RESTORE", observed, reports }));
+  await attachEvidence(testInfo, `church-controlled-${scenario}`, JSON.stringify({ provenance: "controlled bridge replay with native restart checkpoints, separate from natural route and saved-game RESTORE evidence", observed, reports }));
   await attachEvidence(testInfo, `church-controlled-${scenario}-accessibility`, await page.locator("body").ariaSnapshot(), "text/plain");
   await attachEvidence(testInfo, `church-controlled-${scenario}`, await page.screenshot(), "image/png");
 }

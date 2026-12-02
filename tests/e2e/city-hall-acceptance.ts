@@ -1,3 +1,4 @@
+import { controlBridgeTranscripts } from "./controlled-bridge";
 import type { CinemaPrefixOptions } from "./restaurant-acceptance";
 import { expect, type Locator, type Page, type TestInfo } from "@playwright/test";
 import { readFile } from "node:fs/promises";
@@ -10,26 +11,16 @@ import type { BridgePresentation } from "../../app/story-presentation";
 const PRESENCE = "A government official is sitting on a bench in the center of the lobby, eating a snack.";
 const DEPARTURE = "You have a brief chat with the government official, who cheerily comments on how well things in the city are running, and how rewarding his job has been lately. Suddenly he glances at his watch, mumbles a polite parting message, and hurries away.";
 
-// Wrapper-boundary probes only. The canonical VM stays at its real startup
-// location; these reports are never presented as runtime route evidence.
+// Wrapper-boundary probes use a live restart. Injected turns stay separate
+// from runtime route evidence.
 export async function probeCityHallBoundary(page: Page, testInfo: TestInfo, scenario: "history" | "input-scope") {
+  const { hold, post, restart } = await controlBridgeTranscripts(page);
   await page.goto("/");
   const intro = page.getByRole("dialog", { name: /A Mind Forever Voyaging/i });
   await intro.getByRole("button", { name: /^Begin/ }).click();
   await page.getByRole("button", { name: /Begin the original story/i }).click();
   await expect(page.locator("#command-input")).toBeEnabled();
-  const frame = page.frameLocator('iframe[src="/player.html"]');
-  await frame.locator("body").evaluate(() => {
-    const scope = window as typeof window & { cityHallPost?: typeof window.parent.postMessage };
-    scope.cityHallPost = window.parent.postMessage.bind(window.parent);
-    window.parent.postMessage = ((message: unknown, origin: string) => {
-      if ((message as { type?: string }).type === "transcript") return;
-      scope.cityHallPost?.(message, origin);
-    }) as typeof window.parent.postMessage;
-  });
-  const post = (payload: Record<string, unknown>) => frame.locator("body").evaluate((_body, message) => {
-    (window as typeof window & { cityHallPost?: typeof window.parent.postMessage }).cityHallPost?.({ channel: "amfv:bridge", ...message }, window.location.origin);
-  }, payload);
+  await hold();
   const arrival = `>W\nCity Hall\n${PRESENCE}\n>`;
   const report = async (text: string, recentText = text, location = "City Hall", year = 2041, kind = "line") => {
     const command = [...recentText.matchAll(/^>[^\S\r\n]*([^\r\n]+)$/gm)].at(-1)?.[1];
@@ -38,7 +29,7 @@ export async function probeCityHallBoundary(page: Page, testInfo: TestInfo, scen
       statusText: `Mode: Simulation Mode Time: 1:00pm Location: ${location} Date: 3/6/${year}`, inputKind: kind, acceptsInput: true });
   };
   const fresh = async () => {
-    await post({ type: "transcript", text: "Tomorrow never yet.\nHit any key to continue", recentText: "Tomorrow never yet.\nHit any key to continue", statusText: "", inputKind: "char", acceptsInput: true });
+    await restart();
     await report(`This simulation is based 10 years hence.\n${arrival}`);
   };
   const talk = () => page.getByRole("button", { name: /^(?:(?:government official|政府職員)\s*)?(?:Talk|話す)$/ });
@@ -109,7 +100,7 @@ export async function probeCityHallBoundary(page: Page, testInfo: TestInfo, scen
     await fresh();
     await report(">LOOK\nCity Hall\nA church official is waiting here.\n>");
     await expect(page.locator(".scene-object").filter({ hasText: /government official|政府職員/ })).toHaveCount(0);
-    await post({ type: "transcript", text: "Tomorrow never yet.\nHit any key to continue", recentText: "Tomorrow never yet.\nHit any key to continue", statusText: "", inputKind: "char", acceptsInput: true });
+    await restart();
     await report("This simulation is based 10 years hence.\n>W\nCity Hall\n>"); await expect(talk()).toHaveCount(0);
     observed.push("a different official does not expose the government-official action; a fresh session has no inherited presence");
     await page.getByTitle(/Toggle companion|ガイドの表示を切り替える/).click();
@@ -118,8 +109,10 @@ export async function probeCityHallBoundary(page: Page, testInfo: TestInfo, scen
     await page.getByRole("button", { name: "Enable spoilers & load QA build" }).click();
     const qa = page.frameLocator('iframe[src*="qa=1"]');
     await expect(qa.locator(".BufferWindowInner")).toContainText("Tomorrow never yet", { timeout: 60_000 });
-    await qa.locator("body").evaluate((_body, raw) => window.parent.postMessage({ channel: "amfv:bridge", type: "transcript", text: raw, recentText: raw,
-      statusText: "Mode: Simulation Mode Time: 1:00pm Location: City Hall Date: 3/6/2041", inputKind: "line", acceptsInput: true }, window.location.origin), `This simulation is based 10 years hence.\n${arrival}`);
+    await hold(qa);
+    const raw = `This simulation is based 10 years hence.\n${arrival}`;
+    await post({ type: "transcript", text: raw, recentText: raw,
+      statusText: "Mode: Simulation Mode Time: 1:00pm Location: City Hall Date: 3/6/2041", inputKind: "line", acceptsInput: true }, qa);
     await expect(talk()).toHaveCount(0);
     observed.push("QA never offers the canonical-only official action");
   }

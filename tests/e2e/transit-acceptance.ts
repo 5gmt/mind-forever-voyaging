@@ -1,3 +1,4 @@
+import { controlBridgeTranscripts } from "./controlled-bridge";
 import { attachPrefixInventory, beginTransitPrefixAudit, switchPrefixPhase, verifyPrefixStages } from "./transit-prefix-audit-scope";
 import { expect, type FrameLocator, type Locator, type Page, type TestInfo } from "@playwright/test";
 import { readFile } from "node:fs/promises";
@@ -738,18 +739,9 @@ type ReportOptions = {
 
 export async function probeTransitBoundary(page: Page, testInfo: TestInfo, scenario: Scenario) {
   const fixture = await readFixture(), copy = await approvedCopy();
+  const { hold, post, restart } = await controlBridgeTranscripts(page);
   const { frame, input, requests } = await beginProbe(page, true);
-  await frame.locator("body").evaluate(() => {
-    const w = window as typeof window & { transitPost?: typeof window.parent.postMessage };
-    const native = window.parent.postMessage.bind(window.parent);
-    w.transitPost = native;
-    window.parent.postMessage = ((message: { type?: string }, origin: string) => {
-      if (message.type !== "transcript") native(message, origin);
-    }) as typeof window.parent.postMessage;
-  });
-  const post = (payload: Record<string, unknown>) => frame.locator("body").evaluate((_body, data) => {
-    (window as typeof window & { transitPost?: typeof window.parent.postMessage }).transitPost?.({ channel: "amfv:bridge", ...data }, location.origin);
-  }, payload);
+  await hold();
   const turn = (index: number) => fixture.sessions[0].observations[index].presentation;
   const ground = turn(112), university = turn(113), plain = turn(114), train = turn(124), boarded = turn(125),
     departure = turn(126), on = turn(129), arrive = turn(130), out = turn(131), off = turn(132), skybus = turn(133), park = turn(135);
@@ -792,12 +784,9 @@ export async function probeTransitBoundary(page: Page, testInfo: TestInfo, scena
   };
   const fresh = async () => {
     prior = "";
-    const presentation = structuredClone(fixture.probes[0].startup.before.presentation);
-    const openingSerial = ++serial;
-    presentation.lines.forEach((line, index) => { line.id = `transit-opening-${openingSerial}-${index}`; });
-    const opening = { type: "transcript", text: "Tomorrow never yet.\nHit any key to continue", recentText: "Tomorrow never yet.\nHit any key to continue",
-      statusText: "", inputKind: "char", acceptsInput: true, presentation };
-    await post(opening);
+    const beforeRequests = await requests();
+    const { opening } = await restart();
+    expect(await requests()).toEqual(beforeRequests);
     reports.push(opening);
     await report(ground, { place: "entrance", prefix: "PRISM\nThis simulation is based 10 years hence.\n" });
     await expect(currentPlace(page)).toHaveText(names.entrance[2]);
@@ -875,6 +864,17 @@ export async function probeTransitBoundary(page: Page, testInfo: TestInfo, scena
       const accepted = await station();
       await expect(signLine()).toHaveCount(1);
       expect(await signLine().textContent()).toBe(jaSign);
+      // Replay a complete opening while the native interpreter is still on a line.
+      const previousOpening = reports[0];
+      const historyBeforeOpeningReplay = await page.evaluate(() => localStorage.getItem("amfv:history"));
+      expect(historyBeforeOpeningReplay).toBeTruthy();
+      await post(previousOpening);
+      expect(await page.evaluate(() => localStorage.getItem("amfv:history"))).toBe(historyBeforeOpeningReplay);
+      await expect(signLine()).toHaveCount(1);
+      await expect(input).toBeEnabled();
+      await expect(currentPlace(page)).toHaveText(names.university[2]);
+      observations.push({ kind: "opening-replay", acceptedHistoryRetained: true });
+
       const otherName = "          (Red Tubeline Terminus)";
       const conflicting = appendReportLines(replaceLine(accepted.presentation!, 5, otherName), train, 3, 4);
       conflicting.lines.at(-2)!.id = "transit-conflicting-extra-line";
@@ -954,11 +954,10 @@ export async function probeTransitBoundary(page: Page, testInfo: TestInfo, scena
       await page.getByRole("button", { name: "Enable spoilers & load QA build" }).click();
       const qa = page.frameLocator('iframe[src*="qa=1"]');
       await expect(qa.locator(".BufferWindowInner")).toContainText("Tomorrow never yet", { timeout: 60_000 });
-      await qa.locator("body").evaluate((_body, p) => {
-        const raw = p.lines.map(line => line.text).join("\n");
-        parent.postMessage({ channel: "amfv:bridge", type: "transcript", text: "This simulation is based 10 years hence.\n" + raw, recentText: raw,
-          statusText: "Mode: Simulation Mode Location: Tube Station Date: 6/2/2041", inputKind: "line", acceptsInput: true, presentation: p }, location.origin);
-      }, university);
+      await hold(qa);
+      const raw = university.lines.map(line => line.text).join("\n");
+      await post({ type: "transcript", text: "This simulation is based 10 years hence.\n" + raw, recentText: raw,
+        statusText: "Mode: Simulation Mode Location: Tube Station Date: 6/2/2041", inputKind: "line", acceptsInput: true, presentation: university }, qa);
       await expect(page.locator(".transit-control")).toHaveCount(0);
       await expect(qa.locator("#amfv-localized-presentation-host")).toBeHidden();
     } else if (scenario === "controls-timing") {
