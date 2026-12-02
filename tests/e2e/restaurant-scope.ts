@@ -1,25 +1,14 @@
-import { expect, type FrameLocator, type Page, type TestInfo } from "@playwright/test";
+import { expect, type Page, type TestInfo } from "@playwright/test";
+import type { controlBridgeTranscripts } from "./controlled-bridge";
 
 // Controlled bridge boundary probes after the real route. These are not VM
 // runtime observations or evidence of restoring an actual saved game.
-export async function acceptMealScope(page: Page, testInfo: TestInfo) {
+export async function acceptMealScope(page: Page, testInfo: TestInfo, { hold, post, restart }: Awaited<ReturnType<typeof controlBridgeTranscripts>>) {
   const frame = page.frameLocator('iframe[src="/player.html"]');
-  const intercept = async (target: FrameLocator) => target.locator("body").evaluate(() => {
-    const state = window as typeof window & { AMFVScopePost?: typeof window.parent.postMessage };
-    state.AMFVScopePost = window.parent.postMessage.bind(window.parent);
-    window.parent.postMessage = ((message: unknown, origin: string) => {
-      const m = message as { channel?: string; type?: string };
-      if (m.channel === "amfv:bridge" && m.type === "transcript") return;
-      state.AMFVScopePost?.(message, origin);
-    }) as typeof window.parent.postMessage;
-  });
-  const post = async (payload: Record<string, unknown>, target = frame) => target.locator("body").evaluate((_body, message) => {
-    (window as typeof window & { AMFVScopePost?: typeof window.parent.postMessage }).AMFVScopePost?.({ channel: "amfv:bridge", ...message }, window.location.origin);
-  }, payload);
+  await hold();
   const report = (text: string, location = "Roy's Pagoda", year = 2041, inputKind = "line", target = frame) => post({ type: "transcript", text, recentText: text, statusText: `Mode: Simulation Mode Location: ${location} Date: 3/10/${year} Time: 1:29pm`, inputKind, acceptsInput: true }, target);
   const meal = page.locator(".scene-actions").filter({ hasText: /Choose the meal|コマンドを1回送信/ });
   const observed: string[] = [];
-  await intercept(frame);
   await report(`${"Routine observation.\n".repeat(1200)}>S\nRoy's Pagoda\nThis is a small Chinese restaurant, crowded with students. There is an exit to the north.\n>`);
   await expect(meal.getByRole("button", { name: "食事を注文する", exact: true })).toBeEnabled();
   observed.push("long first-session history retains eligible meal UI without an entry marker in the rolling window");
@@ -52,7 +41,7 @@ export async function acceptMealScope(page: Page, testInfo: TestInfo) {
   await expect(meal).toHaveCount(0);
   await expect(page.locator(".location-block strong")).toHaveText("Roy's Pagoda");
   observed.push("RESTORE notification invalidates initial state; unknown recovered state has no meal");
-  await post({ type: "transcript", text: "Tomorrow never yet.\nHit any key to continue", recentText: "Tomorrow never yet.\nHit any key to continue", statusText: "", inputKind: "char", acceptsInput: true });
+  await restart();
   await report("This simulation is based 10 years hence.\n>S\nRoy's Pagoda\n>");
   await expect(meal.getByRole("button")).toBeEnabled();
   await post({ type: "transcript", text: ">ABORT\nCommunications Mode\n>", recentText: ">ABORT\nCommunications Mode\n>", statusText: "Mode: Communications Mode", inputKind: "line", acceptsInput: true });
@@ -66,9 +55,9 @@ export async function acceptMealScope(page: Page, testInfo: TestInfo) {
   await page.getByRole("button", { name: "Enable spoilers & load QA build" }).click();
   const qa = page.frameLocator('iframe[src*="qa=1"]');
   await expect(qa.locator(".BufferWindowInner")).toContainText("Tomorrow never yet", { timeout: 60_000 });
-  await intercept(qa);
+  await hold(qa);
   await report("This simulation is based 10 years hence.\n>S\nRoy's Pagoda\n>", "Roy's Pagoda", 2041, "line", qa);
   await expect(meal).toHaveCount(0);
   observed.push("QA active with Roy's/2041/line input excludes meal");
-  await testInfo.attach("restaurant-controlled-scope-probes", { body: JSON.stringify({ provenance: "controlled bridge messages, not VM outputs or actual saved-game RESTORE", observed }), contentType: "application/json" });
+  await testInfo.attach("restaurant-controlled-scope-probes", { body: JSON.stringify({ provenance: "controlled bridge replay after the natural route, with a live restart and no saved-game RESTORE", observed }), contentType: "application/json" });
 }

@@ -1,3 +1,4 @@
+import { controlBridgeTranscripts } from "./controlled-bridge";
 import { switchPrefixPhase, validatePrefixAudit, type TransitPrefixAuditScope } from "./transit-prefix-audit-scope";
 import { verifyPrefixCheckpoint } from "./transit-prefix-checkpoint";
 import { expect, type Locator, type Page, type TestInfo } from "@playwright/test";
@@ -245,18 +246,12 @@ export async function acceptCinemaMilestone(page: Page, controls: "classic" | "g
 
 // Controlled wrapper reports; these never stand in for a natural VM session.
 export async function probeCinemaBoundary(page: Page, testInfo: TestInfo, scenario: "history" | "input-scope" | "recording") {
+  const { hold, post, restart } = await controlBridgeTranscripts(page);
   await page.goto("/");
   await page.getByRole("dialog", { name: /A Mind Forever Voyaging/i }).getByRole("button", { name: /^Begin/ }).click();
   await page.getByRole("button", { name: /Begin the original story/i }).click(); await expect(page.locator("#command-input")).toBeEnabled();
   const frame = page.frameLocator('iframe[src="/player.html"]');
-  await frame.locator("body").evaluate(() => {
-    const w = window as typeof window & { cinemaPost?: typeof window.parent.postMessage };
-    w.cinemaPost = window.parent.postMessage.bind(window.parent);
-    window.parent.postMessage = ((data: { type?: string }, origin: string) => { if (data.type !== "transcript") w.cinemaPost?.(data, origin); }) as typeof window.parent.postMessage;
-  });
-  const post = (payload: Record<string, unknown>) => frame.locator("body").evaluate((_body, data) => {
-    (window as typeof window & { cinemaPost?: typeof window.parent.postMessage }).cinemaPost?.({ channel: "amfv:bridge", ...data }, window.location.origin);
-  }, payload);
+  await hold();
   const fixture = JSON.parse(await readFile(new URL("../fixtures/parchment-cinema-recording-a-observed.json", import.meta.url), "utf8"));
   const arrival = fixture.sessions[0].observations[84].presentation as BridgePresentation, movie = fixture.sessions[0].observations[87].presentation as BridgePresentation;
   const purchase = fixture.sessions[0].observations[85].presentation as BridgePresentation;
@@ -296,7 +291,7 @@ export async function probeCinemaBoundary(page: Page, testInfo: TestInfo, scenar
     for (const key of options.omit ?? []) delete payload[key]; await post(payload); reports.push(payload); return current;
   };
   const fresh = async (enter = true) => {
-    await post({ type: "transcript", text: "Tomorrow never yet.\nHit any key to continue", recentText: "Tomorrow never yet.\nHit any key to continue", statusText: "", inputKind: "char", acceptsInput: true, presentation: unique(fixture.sessions[0].startup.before.presentation) });
+    await restart();
     if (enter) await report(arrival, { prefix: "This simulation is based 10 years hence.\n" });
   };
   const progress = async (count: number, known = true) => {
@@ -357,10 +352,11 @@ export async function probeCinemaBoundary(page: Page, testInfo: TestInfo, scenar
     await page.getByTitle(/Toggle companion|ガイドの表示を切り替える/).click(); await page.getByRole("tab", { name: /About|この作品について/, exact: true }).click();
     await page.getByRole("button", { name: "Open spoiler/debug tools" }).click(); await page.getByRole("button", { name: "Enable spoilers & load QA build" }).click();
     const qa = page.frameLocator('iframe[src*="qa=1"]'); await expect(qa.locator(".BufferWindowInner")).toContainText("Tomorrow never yet", { timeout: 60_000 });
-    await qa.locator("body").evaluate((_body, p) => {
-      const native = window.parent.postMessage.bind(window.parent); window.parent.postMessage = ((data: { type?: string }, origin: string) => { if (data.type !== "transcript") native(data, origin); }) as typeof window.parent.postMessage;
-      const raw = p.lines.map(line => line.text).join("\n"); native({ channel: "amfv:bridge", type: "transcript", text: "This simulation is based 10 years hence.\n" + raw, recentText: raw, statusText: "Mode: Simulation Mode Location: Cinema Date: 3/6/2041", inputKind: "line", acceptsInput: true, presentation: p }, location.origin);
-    }, unique(movie));
+    await hold(qa);
+    const qaPresentation = unique(movie);
+    const raw = qaPresentation.lines.map(line => line.text).join("\n");
+    await post({ type: "transcript", text: "This simulation is based 10 years hence.\n" + raw, recentText: raw,
+      statusText: "Mode: Simulation Mode Location: Cinema Date: 3/6/2041", inputKind: "line", acceptsInput: true, presentation: qaPresentation }, qa);
     await expect(page.locator(".scene-cinema")).toHaveCount(0); expect(await qa.locator("body").ariaSnapshot()).not.toContain(movieJapanese);
     observed.push("isolated noncanonical QA never adopts cinema copy or operations");
   }

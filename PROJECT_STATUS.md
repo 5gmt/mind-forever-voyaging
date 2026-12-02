@@ -113,11 +113,11 @@ R1 は採択済み 136 入力の新規セッション二件で原作の成功評
 ## 基本的な作業順
 
 1. 計画 PR #140 は独立 Sol のレビューと Docs/Fast、readiness を経て merge 済み。
-2. [R1 / #136](https://github.com/5gmt/mind-forever-voyaging/issues/136): 自然採取と採取実装は Sol が受け入れた。Work の設計判断を反映した差分を Sol が確認し、現行 head/base の Full と readiness を経て merge する。 [R1 PR #141](https://github.com/5gmt/mind-forever-voyaging/pull/141)
-3. [R2 / #137](https://github.com/5gmt/mind-forever-voyaging/issues/137): 二つの文字入力画面と履歴、対象を照合する同期送信の実装。[R3 / #138](https://github.com/5gmt/mind-forever-voyaging/issues/138): 実測に基づく英日文案。どちらも R1 の merge 後に作業でき、merge 順は R2→R3。通常レビューはSolが担当する。
+2. R1 は自然経路の実測を採取し、Work が文字入力と履歴の契約を採択した。Sol のレビューと最終 Full、readiness を経て merge 済み。 [R1 PR #141](https://github.com/5gmt/mind-forever-voyaging/pull/141)
+3. R2 は正式評価と Part II 引用の英語表示、履歴の保持、対象を照合する同期送信を実装した。R3 は実測に基づく英日文案を担当する。通常レビューは Sol が担当し、merge 順は R2→R3 とする。 [R2 #137](https://github.com/5gmt/mind-forever-voyaging/issues/137) [R3 #138](https://github.com/5gmt/mind-forever-voyaging/issues/138)
 4. [R4 / #139](https://github.com/5gmt/mind-forever-voyaging/issues/139): 処理待ちと失効を分けた観測を production に組み込み、翻訳と操作を既存 7 自然経路の交通帰着後へ接続する。Sol通常レビュー、最終Full、Workの全体受入・全量復元監査、merge後Fastと#29報告で完了する。
 
-Codex Cloud実装、通常PRは独立Chat Sol、R1の新境界判断とR4の最終統合はWorkという分担を継続する。既存95ケース・10群とD1–D3/六つのHome witnessを保持し、長い経路を別ケースとして複製しない。R4は短い5件を含め少なくとも100 browser casesを想定する。Actions録画正例の660秒例外は現状のまま保持し、評価tail追加時に540秒へ戻す案を実測検証する。余裕不足はFull前に設計判断へ戻す。
+Codex Cloud実装、通常PRは独立Chat Sol、R1の新境界判断とR4の最終統合はWorkという分担を継続する。既存の 95 ケースと 10 群、D1–D3 と六つの Home witness を保持する。R2 の短い二件を含めて 97 ケースとなる。R4 では長い経路を複製せず、短い三件を加えて少なくとも 100 ケースを想定する。Actions録画正例の660秒例外は現状のまま保持し、評価tail追加時に540秒へ戻す案を実測検証する。余裕不足はFull前に設計判断へ戻す。
 
 正式評価とPart II冒頭は今回の新規対象、Part IIの調査・心理検査、他路線、再入場後の修復完走、後続年、他Communications outletは後続候補。Unknown output、RESTORE不明の英語fallbackを保持し、実saved-game RESTORE、実screen reader音声、本番配備、390pxで原作が出力しない時計を検証済みと扱わない。[#44](https://github.com/5gmt/mind-forever-voyaging/issues/44)は独立して扱う。
 

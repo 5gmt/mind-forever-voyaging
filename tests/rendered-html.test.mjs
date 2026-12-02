@@ -222,9 +222,10 @@ test("localizes only presentation while preserving raw English mechanics", async
   ]);
   assert.match(shell, /progressFromTranscript\(freshCanonicalOpening \? EMPTY_DISCOVERY : previous, nextTranscript\)/);
   assert.match(shell, /projectPresentationHistory\(presentationState\.history, locale\)/);
-  assert.match(shell, /reconcilePresentationHistory\(previous\.history, nextPresentation/);
+  assert.match(shell, /reconcilePresentationHistory\(previousPresentation\.history, nextPresentation/);
   assert.match(shell, /event\.data\.type === "command"[\s\S]*\^restore\$[\s\S]*setPresentationState\(\{ history: \[\], recovering: true \}\)/i);
-  assert.match(shell, /!qaEnabled && event\.data\.acceptsInput/);
+  assert.match(shell, /const ready = event\.data\.acceptsInput === true/);
+  assert.match(shell, /if \(!qaEnabled && ready\)/);
   assert.match(shell, /createPortal\(/);
   assert.match(shell, /mode: localizedMode \? "localized" : "canonical"/);
   assert.match(shell, /aria-hidden=\{qaEnabled\}/);
@@ -590,7 +591,7 @@ test("reconciles locale-neutral presentation history without duplicating observa
   assert.equal(observedOrdinaryTurnPresentation(inventory, "ja")?.[1].sourceLines[0], commandIndex + 1);
   assert.ok(english.every((entry) => entry.blocks.every((block) => !block.text.includes("通信モードに入りました"))));
 
-  const reset = reconcile(history, { ...opening, lines: opening.lines.map((line) => ({ ...line, id: `${line.id}-restart` })) });
+  const reset = reconcilePresentationHistory(history, { ...opening, lines: opening.lines.map((line) => ({ ...line, id: `${line.id}-restart` })) }, { openingRestart: true }).history;
   assert.equal(reset.length, 1, "a pristine opening starts a fresh presentation timeline");
 });
 
@@ -1181,7 +1182,7 @@ test("resets scoped history when a fresh canonical window reuses its opening inp
   const initial = reconcilePresentationHistory([], opening).history;
   const prior = reconcilePresentationHistory(initial, f.sessions[0].observations[55].presentation, { powerStation2041: "POWER-STATION" }).history;
   assert.equal(projectPresentationHistory(prior, "ja")[1].blocks[1].text, "発電所");
-  const restarted = reconcilePresentationHistory(prior, structuredClone(opening)).history;
+  const restarted = reconcilePresentationHistory(prior, structuredClone(opening), { openingRestart: true }).history;
   assert.equal(restarted.length, 1, "a fresh VM may restart line IDs; old display timeline must be discarded");
   assert.equal(restarted[0].powerStation2041, undefined);
   assert.equal(projectPresentationHistory(restarted, "ja").some(({ blocks }) => blocks.some(({ text }) => text === "発電所")), false);
@@ -1982,7 +1983,7 @@ test("retains church observation scope after movement, locale switching and reco
   assert.equal(history.length, 1);
   assert.equal(history[0].church2041, undefined);
   assert.doesNotMatch(projectPresentationHistory(history, "ja")[0].blocks.map(({ text }) => text).join("\n"), /教会の長老/);
-  const restarted = reconcilePresentationHistory(combined, f.sessions[0].startup.before.presentation).history;
+  const restarted = reconcilePresentationHistory(combined, f.sessions[0].startup.before.presentation, { openingRestart: true }).history;
   assert.equal(restarted.length, 1);
   assert.equal(restarted[0].church2041, undefined);
 });
@@ -2896,7 +2897,7 @@ test("projects approved cinema leaves with observation-time room scope and exact
   assert.deepEqual(projectPresentationHistory(both, "ja"), ja);
   const restored = structuredClone(later); restored.lines[0].text = ">RESTORE"; restored.lines.at(-1).id = "movie-restore";
   assert.equal(reconcilePresentationHistory(both, restored).history.length, 1);
-  assert.equal(reconcilePresentationHistory(both, f.sessions[0].startup.before.presentation).history.length, 1);
+  assert.equal(reconcilePresentationHistory(both, f.sessions[0].startup.before.presentation, { openingRestart: true }).history.length, 1);
   const purchase = f.sessions[0].observations[85].presentation.lines[1].text;
   assert.equal(observedStoryLeafTranslation(purchase.replace("$554", "$539"), "ja", "BUY TICKET"), undefined);
   assert.equal(localizeSimulationPlace("ja", "Cinema"), "映画館");
@@ -3533,4 +3534,96 @@ test("preserves both first review character-input boundaries", async () => {
     assert.equal(steps[2].observation.presentation.lines.at(-1).text, ">");
     assert.deepEqual(steps.slice(1).map(({ echo }) => echo), [null, null]);
   }
+});
+
+const firstReviewTurns = async () => {
+  const { sessions } = await readFirstReviewFixture();
+  const { steps } = sessions[0].review;
+  const [before, ...continuations] = steps.slice(-4);
+  return [before.observation.presentation, ...continuations.map((step, index) => {
+    const { presentation, status, inputId, inputKind } = step.observation;
+    const lines = [...(step.echo ? [step.echo] : []), ...step.response];
+    return {
+      presentation,
+      scope: {
+        kind: ["success", "part-ii-quote", "part-ii-line"][index],
+        input: { session: 1, id: inputId, kind: inputKind },
+        previousInput: { session: 1, id: step.request.inputId, kind: step.request.kind },
+        signature: {
+          inputClasses: presentation.activeInput.classes,
+          lines: lines.map(({ id, text, classes, runs }) => ({ id, text, classes, runs })),
+          status: { mode: status.mode, location: status.location, chapter: status.chapterHeading },
+        },
+      },
+    };
+  })];
+};
+
+test("review character turns do not reset opening history", async () => {
+  const opening = JSON.parse(await readFile(new URL("./fixtures/parchment-opening-payload.json", import.meta.url), "utf8")).presentation;
+  const [before, success, quote, line] = await firstReviewTurns();
+  let result = reconcilePresentationHistory([], opening);
+  result = reconcilePresentationHistory(result.history, before);
+  const original = result.history;
+  for (const { presentation, scope } of [success, quote, line]) {
+    result = reconcilePresentationHistory(result.history, presentation, { firstReview: scope });
+    assert.equal(result.representable, true, scope.kind);
+  }
+  assert.deepEqual(result.history.slice(0, original.length), original);
+  const japanese = projectPresentationHistory(result.history, "ja");
+  const english = projectPresentationHistory(result.history, "en");
+  assert.deepEqual(japanese.slice(-3), english.slice(-3));
+  assert.deepEqual(projectPresentationHistory(result.history, "ja"), japanese);
+  const [evaluation, poem, communications] = english.slice(-3).map(({ blocks }) => blocks);
+  assert.equal(evaluation.filter(({ kind }) => kind === "command").length, 1);
+  assert.equal(evaluation[0].canonicalText, "WAIT FOR 5 MINUTES");
+  assert.equal(evaluation.filter(({ kind }) => kind === "spacer").length,
+    success.scope.signature.lines.filter(({ classes }) => classes.includes("BlankPara")).length);
+  const stanza = poem.find(({ kind }) => kind === "quote");
+  assert.deepEqual(stanza.text.split("\n"), quote.scope.signature.lines.slice(3, 7).map(({ text }) => text));
+  assert.equal(stanza.attribution, "-- Edgar Allan Poe");
+  assert.deepEqual(stanza.sourceLines, [3, 4, 5, 6, 7]);
+  assert.ok(communications.every(({ kind }) => kind !== "command"));
+  assert.match(communications[0].text, /^You have entered Communications Mode/);
+  assert.equal(reconcilePresentationHistory(result.history, opening, { openingRestart: true }).history.length, 1);
+});
+
+test("review continuation preserves identities and rejects conflicting duplicates", async () => {
+  const [before, success, quote, line] = await firstReviewTurns();
+  const earlier = reconcilePresentationHistory([], before).history;
+  const add = (history, turn) => reconcilePresentationHistory(history, turn.presentation, { firstReview: turn.scope });
+  assert.equal(add(earlier, quote).representable, false, "the quote needs the accepted evaluation input");
+  const start = success.presentation.lines.findIndex(({ id }) => id === success.scope.signature.lines[0].id);
+  const lean = structuredClone(success);
+  lean.presentation.lines = lean.presentation.lines.slice(start);
+  lean.presentation.terminalLine -= start;
+  lean.presentation.activeInput.line -= start;
+  const accepted = add(earlier, lean).history;
+  assert.equal(accepted.length, 2);
+  const enriched = add(accepted, success);
+  assert.equal(enriched.representable, true);
+  assert.equal(enriched.history[1].id, accepted[1].id);
+  assert.equal(enriched.history[1].firstReview, accepted[1].firstReview);
+  assert.deepEqual(projectPresentationHistory(enriched.history, "en")[1].blocks[0].sourceLines, [start]);
+  const quoted = add(enriched.history, quote).history;
+  assert.equal(add(quoted, lean).history, quoted, "the older, leaner evaluation cannot replace history");
+  for (const mutate of [
+    ({ presentation }) => { presentation.lines[presentation.terminalLine].runs[0].text = "Different run"; },
+    ({ presentation }) => { presentation.lines[4].text = "Different verse"; },
+    ({ scope }) => { scope.signature.status.chapter = "I"; },
+    ({ scope }) => { scope.previousInput.id = "wrong"; },
+    ({ scope }) => { scope.input.session++; },
+    ({ presentation }) => { presentation.activeInput.kind = "line"; },
+  ]) {
+    const conflict = structuredClone(quote);
+    mutate(conflict);
+    assert.deepEqual(add(quoted, conflict), { history: quoted, representable: false });
+  }
+  const missingAttribution = structuredClone(quote);
+  missingAttribution.presentation.lines[7].text = "";
+  missingAttribution.scope.signature.lines[7].text = "";
+  assert.equal(add(enriched.history, missingAttribution).representable, false);
+  const complete = add(quoted, line).history;
+  assert.equal(complete.length, 4);
+  assert.deepEqual(reconcilePresentationHistory(complete, line.presentation), { history: complete, representable: false });
 });

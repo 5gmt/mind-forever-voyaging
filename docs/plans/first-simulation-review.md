@@ -140,14 +140,14 @@ flowchart TB
 
 R1 の [実測と証拠](../first-review-runtime-evidence.md) および [文字入力と履歴の契約](../first-review-boundary.md) を参照。
 [Work の採択](https://github.com/5gmt/mind-forever-voyaging/pull/141#pullrequestreview-6142856614) を受け、同期送信と処理待ちの遷移を契約に反映した。
-Sol の差分確認と現行 head/base の最終 Full、readiness を経て R1 を merge する。
+Sol の差分確認と最終 Full、readiness を経て R1 を merge した。 [R1 の完了記録](https://github.com/5gmt/mind-forever-voyaging/issues/136#issuecomment-7332250265)
 
 - [x] sourceを読み、ABORT→審査開始/呼出し→PEOF→評価→文字入力2回→最初の通常lineという候補をcaptureする。WAITは既存parserが受ける有限単位とし、仮上限は30回・合計150 game minutes。呼出しが出たら長く待たずPEOFへ進む。上限は採取の停止条件であり、UIの予測時計にはしない。
 - [x] 2成功と1不足を独立fresh sessionで採る。positiveは既存136入力、negativeは既存135入力を保持。何を不足と報告したかを保存し、9/9から成功を仮定しない。formal success不成立時は残りの成功採取とR2/R3を止め、失敗evidence-only PRとしてWork判断を求める。
 - [x] line→char→char→line、二つの文字入力の実ID、Grid/Bufferのclearと再配置、本文・quote・attribution・prompt、echoと未完了WAIT、native character、最終mode/part/inputを記録。旧line専用collectorでcharを取り落とさない。
 - [x] Unit `retains first review success and missing-transit evidence` と `preserves both first review character-input boundaries` で実fixtureのprefix・要求・境界・不足を固定しRED→GREENを示す。開始前abortや不足多数は短いprobeでraw拒否/fallbackを調べ、全不足経路を増やさない。
 - [x] `docs/first-review-boundary.md` に必須/optional/fallbackの原文と適用表、型/signature、二つのcharの履歴設計、UI送信規則、未知/再入場/RESTOREの失効表、prefix/tailの時間を確定する。既存2a+2bでの限定構造試験を制御browserで行い、自然採取と区別する。
-- [ ] lint / tsc / npm test / checksum、fixture対応・リンク・diffを確認。Solの通常レビューに加え、**新しいchar/history境界だけはWorkの設計採択**を得る。これはR2以降の開始条件。最終Full/readiness後にmergeし、失敗証拠のmergeだけではR1を完了にしない。
+- [x] lint / tsc / npm test / checksum、fixture対応・リンク・diffを確認。Solの通常レビューに加え、**新しいchar/history境界だけはWorkの設計採択**を得る。これはR2以降の開始条件。最終Full/readiness後にmergeし、失敗証拠のmergeだけではR1を完了にしない。
 
 ### R2: 二つの文字入力画面と履歴の限定対応
 
@@ -155,10 +155,14 @@ Sol の差分確認と現行 head/base の最終 Full、readiness を経て R1 �
 
 **Consumes:** Work採択済みR1のfixture、型/signature、stage/identity契約。**Produces:** 評価charとPart II引用charの限定projection、opening/restartとの区別、line復帰、English-onlyで成立する構造・入力・history保証。R3未承認の日本語を仮採用しない。
 
-- [ ] Unit `review character turns do not reset opening history`、`review continuation preserves identities and rejects conflicting duplicates` を追加。冒頭だけは従来のrestart/初期化、評価charは既存history保持、rolling-prefix enrichmentと矛盾する同一IDを分ける。
-- [ ] R1が確定した二つのstageだけに限定し、原文全量・sourceLines・blank・引用の改行/帰属・promptを保持する。構造を一般化して全charや全chapterを受理しない。翻訳前の原文で検証できる独立単位として実装する。
-- [ ] 短い実 Chromium 2 件 `first-review character history boundaries` / `first-review character input and recovery` を追加する。履歴側では locale、再描画、prefix の追加時の sourceLines、opening、二つの Buffer clear、WAIT echo 一回分、owner/inert を検証する。入力側では固定済みの対象に先行する native key、二重 click とキー repeat、処理待ちと消費済み ID への遅い報告、同一 Document の host 再接続、Document 交換、欠損 fallback、二つ目の char と line 復帰を検証する。古い操作が後続入力を消費しないことを実 adapter で示す。
-- [ ] 対象回帰、lint / tsc / npm test / checksum、全件列挙を確認。SolがR1契約との差分をレビューし、通常Full/readiness後にmerge。同期 adapter で保証できない場合や、非同期 protocol または受入保証の変更が必要な場合は Work へ戻す。
+R2 は [採択済みの同期送信と履歴の契約](../first-review-boundary.md) を実装した。
+自然経路の観測を R2 の表示と操作に結び付ける作業は R4 が担当する。
+
+- [x] Unit `review character turns do not reset opening history`、`review continuation preserves identities and rejects conflicting duplicates` を追加。冒頭だけは従来のrestart/初期化、評価charは既存history保持、rolling-prefix enrichmentと矛盾する同一IDを分ける。
+- [x] R1が確定した二つのstageだけに限定し、原文全量・sourceLines・blank・引用の改行/帰属・promptを保持する。構造を一般化して全charや全chapterを受理しない。翻訳前の原文で検証できる独立単位として実装する。
+- [x] 短い実 Chromium 2 件 `first-review character history boundaries` / `first-review character input and recovery` を追加する。履歴側では locale、再描画、prefix の追加時の sourceLines、opening、二つの Buffer clear、WAIT echo 一回分、owner/inert を検証する。入力側では固定済みの対象に先行する native key、二重 click とキー repeat、処理待ちと消費済み ID への遅い報告、同一 Document の host 再接続、Document 交換、欠損 fallback、二つ目の char と line 復帰を検証する。古い操作が後続入力を消費しないことを実 adapter で示す。
+- [x] 対象回帰、lint、tsc、npm test、checksum、全件列挙を確認する。
+- [ ] Sol が R1 契約との差分をレビューし、現行 head/base の Full と readiness を経て merge する。同期 adapter で保証できない場合や、非同期 protocol または受入保証の変更が必要な場合は Work へ戻す。
 
 ### R3: 帰還・正式評価・章冒頭の英日文案
 
