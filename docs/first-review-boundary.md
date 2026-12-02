@@ -140,7 +140,8 @@ R2 の `projectFirstReview` は採択した二つの char を英語で表示す�
 `projectFirstReviewLine` は引用の直後に受理した通常入力から、Communications の本文と outlet 一覧を履歴に追加する。
 その入力では、どちらの locale でも新しい通常入力と受理済みの履歴を表示する。
 `PrismEdition` は受理した安定報告と同じ `Document`、世代、raw presentation、Grid の原文を `readFirstReviewScope` に渡す。
-R2 の制御試験はこの接点から scope を供給する。
+R2 の制御試験はこの接点から scope の候補を供給する。
+呼び出し時点では受理は確定していないため、R4 の観測処理は親の live 照合と履歴の受理を確認してから状態を進める。
 通常ページで raw 観測から event と scope を生成する処理は R4 が接続する。
 
 ## 文字入力の識別と履歴
@@ -195,7 +196,8 @@ Classic では原作の parser 操作を利用できる。
 
 R2 は成功評価と Part II 引用の文字入力だけを対象にする。
 明示的な継続操作は、その操作を表示したときに受理していた `Document`、セッション世代、terminal ID、`char`、段階と署名を対象として保持する。
-呼び出し時に後続の prompt を拾い直さない。
+ポインターを押した時点と Space のキーを押した時点で対象を保持し、操作を終えた時点でも同じ対象が現在の操作先である場合に限り送信する。
+Enter と支援技術からのボタン起動でも、起動時に表示されている対象を照合する。
 
 ```ts
 type FirstReviewCharTarget = {
@@ -207,6 +209,7 @@ type FirstReviewCharTarget = {
 function sendFirstReviewSpace(
   iframe: HTMLIFrameElement,
   target: FirstReviewCharTarget,
+  isCurrent: () => boolean,
 ): "sent" | "already-consumed" | "unavailable"
 ```
 
@@ -214,7 +217,8 @@ function sendFirstReviewSpace(
 同一 origin の iframe の現在の `Document` と世代を確かめ、live DOM から bridge v3 presentation と段階の照合に使う Grid の値を読み直す。
 段階、署名、terminal ID、入力 kind を照合し、照合済み terminal に属する native input を選ぶ。
 照合、世代と ID による予約、対象要素への一回分の Space を、`await`、timer、`postMessage` を挟まず同一の同期処理で行う。
-focus が同期イベントを発生させる場合も、送信前に同じ宛先が成立することを確かめる。
+focus の前と予約の直前に、live DOM に加え、親の操作可否、受理した対象と失効の有無を `isCurrent` で照合する。
+同期 focus ハンドラから同じ操作に再入しても、元の処理が終了するまで追加の送信を受け付けない。
 キーを配送したあとの通知は、既存の v3 観測を利用する。
 
 予約は描画を待たず有効になる。
@@ -230,8 +234,9 @@ VM の直接操作、本文や Grid の書き換え、汎用送信 API の追加
 
 R2 は実 Chromium で次の条件を検証する。
 
-- 最初の char の操作対象を固定した後、原作の native key を先に送る。古い操作を実行しても二つ目の char を消費しない。
-- 二重 click とキー repeat は、一回分の Space だけを配送する。処理待ちと消費済みの ID に対する遅れた報告、同一 Document の host 再接続でも再送しない。
+- 最初の char の表示中に開始したクリックや Space の押下を、二つ目の char の受理後に完了する。古い操作では二つ目を消費せず、別の明示操作で進める。
+- 二つ目の char の受理をまたぐ Chromium の二重クリックとキー repeat では、一回分の Space だけを配送する。処理待ちと消費済みの ID に対する遅れた報告、同一 Document の host 再接続でも再送しない。
+- focus 中の対象変更と再入、bridge の busy 拒否、同じ ID の矛盾した再報告では、追加の入力を送らず原作表示と native 入力に戻る。
 - 新しい Document に交換した場合は、同じ ID が再利用されても古い操作を破棄する。
 - 二つ目の異なる char は新しい明示操作で一回だけ進み、通常入力に復帰する。二つの Buffer clear の前後で履歴と WAIT echo の一回分を保持し、原作の active input と accessibility owner を照合する。
 
@@ -239,4 +244,6 @@ Work が実 bridge handler を用いた隔離試験で受信時の宛先選択�
 R1 の自然採取は trusted な native key、制御試験は LOOK で VM を止めた状態の既存 fallback を確かめた。
 R2 の制御試験は R1 の実測行を iframe の DOM で再現し、実際の親画面と bridge を使う。
 ブラウザーのキー入力と同期 adapter の入力で次の停止へ進むよう制御し、受理済み対象の再照合、履歴、表示の所有者を確かめる。
-自然経路での本番観測と一連の操作は R4 の受入対象である。 [Work の設計判断](https://github.com/5gmt/mind-forever-voyaging/pull/141#pullrequestreview-6142856614)
+Release 79 の新規開始画面を使う短い試験では、Buffer が inert のときに実 bridge の Space 送信を直接呼ぶ。
+Parchment が一回の `input` イベントで通常入力へ遷移し、古い ID の再送が拒否されることを確認する。
+正式評価の自然経路における本番観測と一連の操作は R4 の受入対象である。 [Work の設計判断](https://github.com/5gmt/mind-forever-voyaging/pull/141#pullrequestreview-6142856614)

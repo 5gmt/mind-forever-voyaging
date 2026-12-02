@@ -7,7 +7,7 @@ import { createPortal } from "react-dom";
 import { INTERFACE_PORTS, InterfaceWorkbench, PackageOverlay, RockvilNavigator, SceneActions, TransitCompleteNotice, TransitControls, TransitGuidance, hasUsefulSceneAction, rockvilLandmarkLabel, rockvilLandmarks, transitPlaceName, type InteractionLevel, type MapRoutePreview, type PackageItem, type RockvilLandmark, type TransitCommand } from "./StoryTools";
 import { WORLD_OBJECTS, WORLD_ROOMS, type WorldObject, type WorldRoom } from "./world-data";
 import { companionHeaderLanguage, localizeOutletLabel, localizeSimulationPlace, navigationRouteLabel, navigationSteps, navigationUiText, plotAssignmentLabel, recordedProgress, simulationAssignment, uiText, type Locale, type UiKey } from "./localization";
-import { firstReviewFrameMatches, firstReviewSpaceConsumed, readLiveFirstReview, sameDocumentPresentation, sendFirstReviewSpace, type FirstReviewCharTarget, type FirstReviewHistoryScope } from "./first-review-presentation";
+import { firstReviewFrameMatches, firstReviewSpaceConsumed, readLiveFirstReview, sameDocumentPresentation, sameFirstReviewCharTarget, sendFirstReviewSpace, type FirstReviewCharTarget, type FirstReviewHistoryScope } from "./first-review-presentation";
 import { openingPresentation, type BridgePresentation } from "./story-presentation";
 import { projectPresentationHistory, reconcilePresentationHistory, type PresentationHistory } from "./presentation-history";
 import { churchEchoId, createChurchElderState, observeChurchElder } from "./church-elder";
@@ -361,6 +361,7 @@ const FIELD_RECORDING_RULES = [
   { tableIndex: 12, pattern: /comments on how happy he is about the recent increase in church attendance|complains about the growth of the church of god's word/i },
 ] as const;
 
+// Return a candidate for validation. This lookup does not accept a turn or advance the observer.
 type FirstReviewScopeSource = (frame: {
   document: Document;
   session: number;
@@ -383,6 +384,54 @@ type PresentationState = {
   reviewNativeOnly?: boolean;
 };
 
+function FirstReviewContinue({ target, disabled, onContinue }: {
+  target: FirstReviewCharTarget;
+  disabled: boolean;
+  onContinue: (target: FirstReviewCharTarget) => void;
+}) {
+  const pointer = useRef<{ id: number; target: FirstReviewCharTarget } | null>(null);
+  const space = useRef<FirstReviewCharTarget | null>(null);
+  const activate = (started: FirstReviewCharTarget) => {
+    if (sameFirstReviewCharTarget(started, target)) onContinue(started);
+  };
+
+  // The button can stay focused as the next prompt arrives. A gesture retains
+  // the target it started on, even when the button's props have since changed.
+  return <button id="first-review-continue" className="continue-button" lang="en" type="button" disabled={disabled}
+    onPointerDown={(event) => {
+      if (!disabled && event.isPrimary && event.button === 0) pointer.current = { id: event.pointerId, target };
+    }}
+    onPointerCancel={(event) => {
+      if (pointer.current?.id === event.pointerId) pointer.current = null;
+    }}
+    onClick={(event) => {
+      const gesture = pointer.current;
+      pointer.current = null;
+      const native = event.nativeEvent;
+      if (event.detail === 0 && !(native instanceof PointerEvent && native.pointerType)) {
+        onContinue(target); // Native accessibility activation.
+      } else if (event.detail === 1 && gesture && (!(native instanceof PointerEvent) || native.pointerId === gesture.id)) {
+        activate(gesture.target);
+      }
+    }}
+    onKeyDown={(event) => {
+      if (event.key !== " " && event.key !== "Enter") return;
+      event.preventDefault();
+      if (event.repeat || event.nativeEvent.isComposing) return;
+      if (event.key === " ") space.current = target;
+      else onContinue(target);
+    }}
+    onKeyUp={(event) => {
+      if (event.key !== " ") return;
+      event.preventDefault();
+      const started = space.current;
+      space.current = null;
+      if (started) activate(started);
+    }}
+    onBlur={() => { space.current = null; }}
+  ><span>{uiText("en", "continue")}</span><strong>{uiText("en", "pressAnyKey")}</strong></button>;
+}
+
 export default function PrismEdition({ readFirstReviewScope }: { readFirstReviewScope?: FirstReviewScopeSource }) {
   const canonicalIframeRef = useRef<HTMLIFrameElement>(null);
   const qaIframeRef = useRef<HTMLIFrameElement>(null);
@@ -404,6 +453,7 @@ export default function PrismEdition({ readFirstReviewScope }: { readFirstReview
   const followPresentationRef = useRef(true);
   const canonicalDocumentRef = useRef<CanonicalDocument | null>(null);
   const reviewReadyRef = useRef(false);
+  const sendingReviewRef = useRef(false);
   const initialSimulationRef = useRef<InitialSimulationState>("unknown");
   const churchElderRef = useRef(createChurchElderState());
   const cinemaRecordingRef = useRef(createCinemaRecordingState());
@@ -1507,17 +1557,29 @@ export default function PrismEdition({ readFirstReviewScope }: { readFirstReview
   }, [locale, localizedHost]);
 
   const continueReview = (target: FirstReviewCharTarget) => {
-    const current = presentationStateRef.current;
     const frame = canonicalIframeRef.current;
-    if (!frame || !reviewReadyRef.current || current.reviewTarget?.input.id !== target.input.id
-      || current.reviewTarget.input.session !== target.input.session || current.reviewTarget.document !== target.document) return;
-    const result = sendFirstReviewSpace(frame, target);
-    reviewReadyRef.current = false;
-    if (result === "unavailable") {
-      canonicalDocumentRef.current?.revokedReviewInputs.add(target.input.id);
-      setPresentationState({ history: current.history, recovering: true, reviewNativeOnly: true });
-    } else {
-      setAcceptsInput(false);
+    const isCurrent = () => {
+      const documentState = canonicalDocumentRef.current;
+      return canonicalIframeRef.current === frame && reviewReadyRef.current
+        && sameFirstReviewCharTarget(presentationStateRef.current.reviewTarget, target)
+        && documentState?.document === target.document && documentState.session === target.input.session
+        && !documentState.revokedReviewInputs.has(target.input.id);
+    };
+    if (!frame || sendingReviewRef.current || !isCurrent()) return;
+
+    sendingReviewRef.current = true;
+    try {
+      const result = sendFirstReviewSpace(frame, target, isCurrent);
+      if (!isCurrent() || result === "already-consumed") return;
+      reviewReadyRef.current = false;
+      if (result === "unavailable") {
+        canonicalDocumentRef.current?.revokedReviewInputs.add(target.input.id);
+        setPresentationState({ history: presentationStateRef.current.history, recovering: true, reviewNativeOnly: true });
+      } else {
+        setAcceptsInput(false);
+      }
+    } finally {
+      sendingReviewRef.current = false;
     }
   };
 
@@ -1659,13 +1721,11 @@ export default function PrismEdition({ readFirstReviewScope }: { readFirstReview
           </section>}
 
           {!assistedSecurity && !assistedYearSelector && !yesNoPrompt && (inputKind === "char" ? <div className="character-prompt">
-            {mode === "Library Mode" ? <><span className="section-kicker">Character menu active</span><div className="library-controls">{[["Previous", "p"], ["Next", "n"], ["Open", "o"], ["Read", "r"], ["Close", "c"], ["Exit", "e"]].map(([label, value]) => <button type="button" key={value} onClick={() => postCommand(value, true)} disabled={!acceptsInput}>{label}<kbd>{value.toUpperCase()}</kbd></button>)}</div></> : <button id={reviewTarget ? "first-review-continue" : undefined} className="continue-button" lang={reviewTarget ? "en" : locale} type="button"
-              onKeyDown={(event) => { if (reviewTarget && event.repeat && (event.key === " " || event.key === "Enter")) event.preventDefault(); }}
-              onClick={(event) => {
-                if (reviewTarget) {
-                  if (event.detail <= 1) continueReview(reviewTarget);
-                } else postCommand(" ", true);
-              }} disabled={!acceptsInput || reviewNativeOnly}><span>{reviewTarget ? uiText("en", "continue") : phase === "signal" ? (locale === "ja" ? "原作を始める" : "Begin the original story") : uiText(locale, "continue")}</span><strong>{uiText(reviewTarget ? "en" : locale, "pressAnyKey")}</strong></button>}
+            {mode === "Library Mode" ? <><span className="section-kicker">Character menu active</span><div className="library-controls">{[["Previous", "p"], ["Next", "n"], ["Open", "o"], ["Read", "r"], ["Close", "c"], ["Exit", "e"]].map(([label, value]) => <button type="button" key={value} onClick={() => postCommand(value, true)} disabled={!acceptsInput}>{label}<kbd>{value.toUpperCase()}</kbd></button>)}</div></> : reviewTarget
+              ? <FirstReviewContinue target={reviewTarget} disabled={!acceptsInput} onContinue={continueReview} />
+              : <button className="continue-button" lang={locale} type="button" onClick={() => postCommand(" ", true)} disabled={!acceptsInput || reviewNativeOnly}>
+                <span>{phase === "signal" ? (locale === "ja" ? "原作を始める" : "Begin the original story") : uiText(locale, "continue")}</span><strong>{uiText(locale, "pressAnyKey")}</strong>
+              </button>}
           </div> : <>
             <form onSubmit={submitCommand} className="command-form" lang={locale}>
               <label htmlFor="command-input" className="command-label">{mode === "Simulation Mode" ? uiText(locale, "simulationCommand") : discovery.identityKnown ? uiText(locale, "issueCommand") : uiText(locale, "command")}</label>

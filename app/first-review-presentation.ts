@@ -51,6 +51,9 @@ const isCommunications = (status: FirstReviewSignature["status"]) =>
 export const sameFirstReviewInput = (a: FirstReviewInput, b: FirstReviewInput) =>
   a.session === b.session && a.id === b.id && a.kind === b.kind;
 
+export const sameFirstReviewCharTarget = (a: FirstReviewCharTarget | undefined, b: FirstReviewCharTarget) =>
+  a !== undefined && a.document === b.document && a.stage === b.stage && sameFirstReviewInput(a.input, b.input);
+
 const sameStatus = (a: FirstReviewSignature["status"], b: FirstReviewSignature["status"]) =>
   a.chapter === b.chapter && fold(a.mode) === fold(b.mode) && fold(a.location) === fold(b.location);
 
@@ -193,13 +196,17 @@ export function firstReviewSpaceConsumed(target: FirstReviewCharTarget) {
   return consumed.get(target.document)?.has(consumptionKey(target.input)) ?? false;
 }
 
-export function sendFirstReviewSpace(iframe: HTMLIFrameElement, target: FirstReviewCharTarget): "sent" | "already-consumed" | "unavailable" {
+export function sendFirstReviewSpace(
+  iframe: HTMLIFrameElement,
+  target: FirstReviewCharTarget,
+  isCurrent: () => boolean,
+): "sent" | "already-consumed" | "unavailable" {
   const expectedChapter = target.stage === "part-ii-quote" ? "II" : null;
   if (iframe.contentDocument !== target.document || !iframe.isConnected
     || target.signature.status.chapter !== expectedChapter) return "unavailable";
   if (firstReviewSpaceConsumed(target)) return "already-consumed";
   const sent = bridgeFor(target.document)?.sendSpace(target.document, target.input.id, ({ presentation, statusText }, reserve) => {
-    if (iframe.contentDocument !== target.document || !iframe.isConnected || firstReviewSpaceConsumed(target)
+    if (!isCurrent() || iframe.contentDocument !== target.document || !iframe.isConnected || firstReviewSpaceConsumed(target)
       || !firstReviewStatusMatches(statusText, target.signature.status)
       || !signedSuffix(presentation, target.input, target.signature)) return false;
     if (!reserve) return true;

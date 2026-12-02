@@ -1,4 +1,4 @@
-import { expect, test, type Page, type TestInfo } from "@playwright/test";
+import { expect, test, type Browser, type Page, type TestInfo } from "@playwright/test";
 import { readFileSync } from "node:fs";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { createRequire } from "node:module";
@@ -20,7 +20,12 @@ const continueSelector = ".command-deck .continue-button";
 const stamps = ["success", "part-ii-quote", "part-ii-line"] as const;
 type Stage = typeof stamps[number];
 type Report = { channel: string; type: string; presentation?: BridgePresentation; inputKind: "line" | "char"; acceptsInput: boolean; statusText: string; text: string; recentText: string };
+type LiveBridge = {
+  read: () => { presentation: BridgePresentation; statusText: string };
+  sendSpace: (document: Document, id: string, check: (frame: ReturnType<LiveBridge["read"]>, reserve: boolean) => boolean) => boolean;
+};
 type PlayerWindow = Window & {
+  AMFVFirstReviewBridge: LiveBridge;
   AMFVPresentationBridge: { extract: (document: Document, style: typeof getComputedStyle) => BridgePresentation };
   rendered: Record<string, { report: Report; scope?: FirstReviewHistoryScope }>;
   trace: Array<{ kind: string; value: string; trusted: boolean }>;
@@ -100,7 +105,7 @@ async function installPlayerInput(body: View["player"]) {
   });
 }
 
-async function render(view: View, name: "opening" | "before" | Stage, session = 1, options: { prefix?: boolean; afterKey?: boolean } = {}) {
+async function render(view: View, name: "opening" | "before" | Stage, session = 1, options: { prefix?: boolean; afterKey?: boolean; afterFocus?: boolean } = {}) {
   const index = stamps.indexOf(name as Stage);
   const step = replay[index + 1];
   const reviewKind: FirstReviewKind | null = index < 0 ? null : stamps[index];
@@ -166,6 +171,8 @@ async function render(view: View, name: "opening" | "before" | Stage, session = 
         player.nextOnInput = undefined;
         advance();
       };
+    } else if (options.afterFocus) {
+      document.querySelector("textarea")!.addEventListener("focus", advance, { once: true });
     } else return advance();
   }, { name, lines, statusText, reviewKind, preceding, session, options, status: observation.status });
 }
@@ -212,7 +219,71 @@ async function prepare(page: Page) {
   return { view, access };
 }
 
-test("first-review character history boundaries", async ({ page }, info) => {
+// Exercise the exact delivery primitive with the real Release 79 interpreter and inert Buffer.
+async function probeRealPlayer(browser: Browser, baseURL: string | undefined, info: TestInfo) {
+  const context = await browser.newContext({ baseURL });
+  try {
+    const page = await context.newPage();
+    await page.goto("/");
+    await page.getByRole("dialog").getByRole("button", { name: /^Begin/ }).click();
+    await page.getByTitle("Reading and play settings").click();
+    await page.getByRole("button", { name: "日本語" }).click();
+    const frame = page.frameLocator(playerSelector);
+    const inner = frame.locator(innerSelector);
+    await expect(frame.locator(hostSelector).locator("cite")).toHaveText("-- William Marsden");
+    await expect(inner).toHaveAttribute("inert", "");
+    await expect(inner).toHaveAttribute("aria-hidden", "true");
+    const result = await frame.locator("body").evaluate(() => {
+      const player = window as unknown as PlayerWindow;
+      const bridge = player.AMFVFirstReviewBridge;
+      const before = bridge.read().presentation;
+      const id = before.lines[before.terminalLine].id!;
+      const input = document.querySelector<HTMLTextAreaElement>("#windowport textarea.Input:not([disabled])")!;
+      const article = input.closest(".BufferWindowInner")!;
+      const events: Array<{ kind: string; value: string; trusted: boolean }> = [];
+      const commands: string[] = [];
+      for (const type of ["keydown", "keypress", "input", "keyup"]) {
+        window.addEventListener(type, (event) => {
+          if (event.target === input) events.push({ kind: type, value: input.value, trusted: event.isTrusted });
+        }, true);
+      }
+      const recordCommand = (event: MessageEvent) => {
+        if (event.data?.channel === "amfv:bridge" && event.data.type === "command") commands.push(event.data.command);
+      };
+      window.addEventListener("message", recordCommand);
+      window.parent.addEventListener("message", recordCommand);
+      const owner = { inert: article.hasAttribute("inert"), ariaHidden: article.getAttribute("aria-hidden") };
+      let reservations = 0;
+      const sent = bridge.sendSpace(document, id, ({ presentation }, reserve) => {
+        if (presentation.activeInput?.kind !== "char" || presentation.lines[presentation.terminalLine].id !== id) return false;
+        if (reserve) reservations++;
+        return true;
+      });
+      Object.assign(player, { openingProbe: { events, commands } });
+      return { sent, id, kind: before.activeInput?.kind, owner, reservations };
+    });
+    expect(result).toMatchObject({ sent: true, kind: "char", owner: { inert: true, ariaHidden: "true" }, reservations: 1 });
+    await expect(inner).toContainText("You have entered Communications Mode.");
+    await expect(page.locator("#command-input")).toBeEnabled();
+    const after = await frame.locator("body").evaluate((_body, id) => {
+      const player = window as unknown as PlayerWindow & { openingProbe: { events: unknown[]; commands: string[] } };
+      const bridge = player.AMFVFirstReviewBridge;
+      const presentation = bridge.read().presentation;
+      const repeated = bridge.sendSpace(document, id, () => true);
+      return { repeated, kind: presentation.activeInput?.kind, id: presentation.lines[presentation.terminalLine]?.id, ...player.openingProbe };
+    }, result.id);
+    expect(after).toMatchObject({ repeated: false, kind: "line" });
+    expect(after.events).toEqual([{ kind: "input", value: " ", trusted: false }]);
+    expect(after.commands).toEqual([]);
+    expect(after.id).toBeTruthy();
+    expect(after.id).not.toBe(result.id);
+    await info.attach("release-79-opening-primitive", { body: JSON.stringify({ before: result, after }), contentType: "application/json" });
+  } finally {
+    await context.close();
+  }
+}
+
+test("first-review character history boundaries", async ({ page, browser, baseURL }, info) => {
   const { view, access } = await prepare(page);
   const wait = view.host.locator(".story-presentation-command", { hasText: "WAIT FOR 5 MINUTES" });
   await expect(wait).toHaveCount(1);
@@ -275,6 +346,7 @@ test("first-review character history boundaries", async ({ page }, info) => {
   await expect(view.host.locator("cite")).toHaveText("-- William Marsden");
   await expect(wait).toHaveCount(0);
   await ownership(view, true);
+  await probeRealPlayer(browser, baseURL, info);
 });
 
 async function reloadPlayer(page: Page, view: View, holdReports = false) {
@@ -291,11 +363,40 @@ const readTrace = (view: View) => view.player.evaluate(() => (window as unknown 
 const nativeSpace = { kind: "input", value: " ", trusted: true };
 const adapterSpace = { kind: "input", value: " ", trusted: false };
 
-async function openNativeOwner(page: Page, view: View) {
-  await page.locator(playerSelector).evaluate((frame: HTMLIFrameElement) => {
-    frame.contentWindow!.postMessage({ channel: "amfv:bridge", type: "presentation-mode", mode: "canonical" }, location.origin);
+async function setPlayerPresentation(page: Page, view: View, projected: boolean) {
+  await page.locator(playerSelector).evaluate((frame: HTMLIFrameElement, mode) => {
+    frame.contentWindow!.postMessage({ channel: "amfv:bridge", type: "presentation-mode", mode }, location.origin);
+  }, projected ? "localized" : "canonical");
+  await ownership(view, projected);
+}
+
+async function restartReview(page: Page, view: View, session: number) {
+  await reloadPlayer(page, view);
+  await render(view, "opening", session);
+  await expect(view.host.locator("cite")).toHaveText("-- William Marsden");
+  await render(view, "before", session);
+  await expect(view.form).toBeEnabled();
+  const first = await render(view, "success", session);
+  await expect(view.next).toBeEnabled();
+  await ownership(view, true);
+  return first;
+}
+
+async function assertQuoteActive(view: View) {
+  await expect(view.host.locator("cite", { hasText: "Edgar Allan Poe" })).toBeVisible();
+  await expect(view.next).toBeEnabled();
+  await expect(view.form).toHaveCount(0);
+  const ids = await view.player.evaluate(() => {
+    const player = window as unknown as PlayerWindow;
+    const { presentation } = player.AMFVFirstReviewBridge.read();
+    return { current: presentation.lines[presentation.terminalLine]?.id, quote: player.rendered["part-ii-quote"].scope?.input.id };
   });
-  await ownership(view, false);
+  expect(ids.current).toBe(ids.quote);
+}
+
+async function buttonCenter(view: View) {
+  const { x, y, width, height } = (await view.next.boundingBox())!;
+  return { x: x + width / 2, y: y + height / 2 };
 }
 
 test("first-review character input and recovery", async ({ page }, info) => {
@@ -306,7 +407,7 @@ test("first-review character input and recovery", async ({ page }, info) => {
   // Let a trusted browser key advance the reused native textarea while the parent still holds the old target.
   await view.player.evaluate(() => { (window as unknown as PlayerWindow).holdReports = true; });
   await render(view, "part-ii-quote", 1, { afterKey: true });
-  await openNativeOwner(page, view);
+  await setPlayerPresentation(page, view, false);
   const nativeInput = view.inner.locator("textarea");
   await nativeInput.focus();
   await expect(nativeInput).toBeFocused();
@@ -370,21 +471,156 @@ test("first-review character input and recovery", async ({ page }, info) => {
   await expect(view.inner.locator("textarea")).toBeEnabled();
   await checkpoint(view, info, "missing-report-canonical", false);
 
-  await reloadPlayer(page, view);
-  await render(view, "opening", 3);
-  await expect(view.host.locator("cite")).toHaveText("-- William Marsden");
-  await render(view, "before", 3);
+  const gestureRaces: Record<string, Awaited<ReturnType<typeof readTrace>>> = {};
+  for (const [gesture, session] of [["pointer", 3], ["space", 4], ["space-native", 5], ["double-click", 6]] as const) {
+    await restartReview(page, view, session);
+    await render(view, "part-ii-quote", session, { afterKey: true });
+    const { x, y } = await buttonCenter(view);
+    if (gesture === "pointer") {
+      await setPlayerPresentation(page, view, false);
+      await page.mouse.move(x, y);
+      await page.mouse.down();
+      await view.inner.locator("textarea").press("Space");
+      await setPlayerPresentation(page, view, true);
+      await assertQuoteActive(view);
+      await render(view, "part-ii-line", session, { afterKey: true });
+      await page.mouse.up();
+    } else if (gesture === "space" || gesture === "space-native") {
+      if (gesture === "space-native") await setPlayerPresentation(page, view, false);
+      await view.next.focus();
+      await page.keyboard.down("Space");
+      if (gesture === "space-native") {
+        await view.inner.locator("textarea").press("x");
+        await setPlayerPresentation(page, view, true);
+      } else {
+        // Keep focus on the button while the controlled native handler advances.
+        await view.inner.locator("textarea").evaluate((input: HTMLTextAreaElement) => {
+          input.value = "x";
+          input.dispatchEvent(new InputEvent("input", { bubbles: true }));
+        });
+      }
+      await assertQuoteActive(view);
+      await render(view, "part-ii-line", session, { afterKey: true });
+      await view.next.focus();
+      await page.keyboard.up("Space");
+    } else {
+      await view.next.evaluate((button) => {
+        const record = window as Window & { reviewDoubleClick?: Array<{ count: number; quoteVisible: boolean }> };
+        record.reviewDoubleClick = [];
+        document.addEventListener("click", (event) => {
+          if (event.target !== button && !button.contains(event.target as Node)) return;
+          const host = document.querySelector<HTMLIFrameElement>('iframe[src="/player.html"]')!.contentDocument!
+            .querySelector("#amfv-localized-presentation-host");
+          record.reviewDoubleClick!.push({ count: event.detail, quoteVisible: Boolean(host?.textContent?.includes("Edgar Allan Poe")) });
+        }, true);
+      });
+      await page.mouse.dblclick(x, y, { delay: 150 });
+      const clicks = await page.evaluate(() => (window as Window & { reviewDoubleClick?: unknown }).reviewDoubleClick);
+      expect(clicks).toEqual([{ count: 1, quoteVisible: false }, { count: 2, quoteVisible: true }]);
+      await render(view, "part-ii-line", session, { afterKey: true });
+    }
+    await assertQuoteActive(view);
+    const firstInput = gesture === "pointer" ? nativeSpace : gesture === "double-click" ? adapterSpace
+      : { kind: "input", value: "x", trusted: gesture === "space-native" };
+    expect(await readTrace(view)).toEqual([firstInput]);
+    if (gesture === "space" || gesture === "space-native") {
+      await view.next.focus();
+      await page.keyboard.press("Space");
+    } else if (gesture === "double-click") {
+      // A fresh click with no pointer gesture is what a native accessibility action exposes.
+      await view.next.evaluate((button: HTMLButtonElement) => button.click());
+    } else await view.next.click();
+    await expect(view.form).toBeEnabled();
+    gestureRaces[gesture] = await readTrace(view);
+    expect(gestureRaces[gesture]).toEqual([firstInput, adapterSpace]);
+  }
+
+  await restartReview(page, view, 7);
+  await setPlayerPresentation(page, view, false);
+  await view.inner.locator("textarea").evaluate((input) => {
+    input.addEventListener("focus", () => {
+      const player = window as unknown as PlayerWindow;
+      const button = window.parent.document.querySelector<HTMLButtonElement>("#first-review-continue")!;
+      button.click();
+      Object.assign(player, { inputsDuringFocus: player.trace.length });
+    }, { once: true });
+  });
+  await render(view, "part-ii-quote", 7, { afterFocus: true });
+  await view.next.click();
+  await assertQuoteActive(view);
+  const focusRace = await view.player.evaluate(() => {
+    const player = window as unknown as PlayerWindow & { inputsDuringFocus: number };
+    return { inputsDuringFocus: player.inputsDuringFocus, events: player.trace };
+  });
+  expect(focusRace).toEqual({ inputsDuringFocus: 0, events: [] });
+
+  await restartReview(page, view, 8);
+  await setPlayerPresentation(page, view, false);
+  await view.inner.locator("textarea").evaluate((input) => {
+    input.addEventListener("focus", () => {
+      // Invalidate the parent synchronously while the live DOM and terminal ID are still identical.
+      Object.assign(window, { focusRevoked: true });
+      const parent = window.parent as Window & typeof globalThis;
+      parent.dispatchEvent(new parent.MessageEvent("message", {
+        origin: location.origin, source: window, data: { channel: "amfv:bridge", type: "busy" },
+      }));
+    }, { once: true });
+  });
+  await view.next.click();
+  await ownership(view, false);
+  await expect(view.next).toBeDisabled();
+  expect(await view.player.evaluate(() => (window as Window & { focusRevoked?: boolean }).focusRevoked)).toBe(true);
+  const revocationDuringFocus = await readTrace(view);
+  expect(revocationDuringFocus).toEqual([]);
+
+  await restartReview(page, view, 9);
+  await view.player.evaluate(() => { (window as unknown as PlayerWindow).holdReports = true; });
+  await deliver(view, "success", "conflicting");
+  await ownership(view, false);
+  await expect(view.next).toBeDisabled();
+  await deliver(view, "success");
+  await expect(view.next).toBeDisabled();
+  await render(view, "part-ii-quote", 9, { afterKey: true });
+  await view.inner.locator("textarea").press("Space");
+  await deliver(view, "part-ii-quote");
+  await assertQuoteActive(view);
+  await view.player.evaluate(() => {
+    window.parent.addEventListener("message", function observeBusy(event) {
+      if (event.source !== window || event.data?.channel !== "amfv:bridge" || event.data.type !== "busy") return;
+      Object.assign(window, { actualBusy: true });
+      window.parent.removeEventListener("message", observeBusy);
+    });
+    document.querySelector<HTMLTextAreaElement>("#windowport textarea.Input")!.disabled = true;
+  });
+  await page.locator(playerSelector).evaluate((iframe: HTMLIFrameElement) => {
+    iframe.contentWindow!.postMessage({ channel: "amfv:bridge", type: "command", command: "LOOK" }, location.origin);
+  });
+  await ownership(view, false);
+  await expect(view.next).toBeDisabled();
+  expect(await view.player.evaluate(() => (window as Window & { actualBusy?: boolean }).actualBusy)).toBe(true);
+  await view.inner.locator("textarea").evaluate((input: HTMLTextAreaElement) => { input.disabled = false; });
+  await deliver(view, "part-ii-quote");
+  await expect(view.next).toBeDisabled();
+  await checkpoint(view, info, "busy-canonical", false);
+  await render(view, "part-ii-line", 9, { afterKey: true });
+  await view.inner.locator("textarea").press("Space");
+  await deliver(view, "part-ii-line");
   await expect(view.form).toBeEnabled();
-  expect(await render(view, "success", 3)).toBe(accepted);
-  await expect(view.next).toBeEnabled();
+  await ownership(view, true);
+  await expect(view.host.locator(".story-presentation-prose", { hasText: /An excellent job/ })).toHaveCount(1);
+  await expect(view.host.locator("cite", { hasText: "Edgar Allan Poe" })).toHaveCount(1);
+  const busyRecovery = await readTrace(view);
+  expect(busyRecovery).toEqual([nativeSpace, { kind: "command-message", value: "LOOK", trusted: true }, nativeSpace]);
+
+  expect(await restartReview(page, view, 10)).toBe(accepted);
   await reloadPlayer(page, view, true);
-  await render(view, "opening", 4);
-  await render(view, "before", 4);
-  expect(await render(view, "success", 4)).toBe(accepted);
+  await render(view, "opening", 11);
+  await render(view, "before", 11);
+  expect(await render(view, "success", 11)).toBe(accepted);
   await view.next.click();
   await ownership(view, false);
   await expect(view.next).toBeDisabled();
   const replacedDocument = await readTrace(view);
   expect(replacedDocument).toEqual([]);
-  await info.attach("controlled-input-deliveries", { body: JSON.stringify({ nativeRace, repeatAndReconnect, replacedDocument }), contentType: "application/json" });
+  await info.attach("controlled-input-deliveries", { body: JSON.stringify({ nativeRace, repeatAndReconnect, gestureRaces, focusRace, revocationDuringFocus, busyRecovery, replacedDocument }), contentType: "application/json" });
 });
