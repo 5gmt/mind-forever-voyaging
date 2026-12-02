@@ -177,6 +177,7 @@ export async function acceptFirstReviewTail(page: Page, controls: Controls, info
       if (suffix !== "ja") await locale(lang);
       const surface = await host.isVisible() ? host : canonical;
       await expect(surface).toContainText(text);
+      if (name === "part-ii-line") await expect(surface.getByText(text).last()).toBeInViewport({ ratio: 1 });
       await checkpoint(`first-review-${name}-${suffix}`);
     }
   }

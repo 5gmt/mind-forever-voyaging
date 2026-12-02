@@ -45,7 +45,7 @@ Classic の文字入力では原作の Buffer と native input を表示し、�
 | --- | --- | --- |
 | `first-review observation boundaries` | 通常の処理待ち、実 bridge の busy、同一 ID の重複と矛盾、古い呼出し、入力の種別と表示の所有者 | `first-review-observation-boundaries` |
 | `first-review assisted controls` | Main と companion、Guided の編集可能な下書き、Actions の一回送信、Classic、古い下書き、フォーカス中に切り替わった送信先の拒否 | `first-review-assisted-controls` |
-| `first-review phase and recovery fallback` | 交通不足、言語往復、RESTORE、再入場、欠落、失効後の古い報告、別章、QA 往復 | `first-review-phase-and-recovery-fallback` |
+| `first-review phase and recovery fallback` | 交通不足、言語往復、RESTORE、再入場、欠落、失効後の古い報告、別章、QA 往復、引用をスクロールした後の Part II 通常本文の可視性 | `first-review-phase-and-recovery-fallback`、`first-review-line-viewport` |
 
 上の三件は `first-review-boundaries.spec.ts` の `remaining` 群に含む。
 各ケースは JSON、PNG と `-accessibility.txt` を保存する。
@@ -95,12 +95,18 @@ Node 22、指定 Chromium、開発サーバー、1 worker、retry 0、trace `ret
 | 自然ケース | 全体 / 上限 | 使用率 | 先行 | 交通 | 審査 | 終点 |
 | --- | ---: | ---: | ---: | ---: | ---: | --- |
 | Actions desktop 録画 | 534.033 / 540秒 | 98.9% | 309.741秒 | 187.428秒 | 36.587秒 | Part II 最初の line |
+| Actions desktop 非録画 | 449.002 / 540秒 | 83.1% | 307.717秒 | 116.019秒 | 24.994秒 | Part I の交通不足 line |
 
 Actions desktop 録画正例は136通常入力と補助9/9を保持し、23回の待機、25件の審査通常入力、二回の Space で原作の成功評価を経て Part II の通常入力に到達した。
 10組の JSON、PNG、accessibility と連続する実入力 ID を照合した。
 540秒までの実測余裕は5.967秒で、設計目標の80%以下と CI の注意水準90%を超えた。
 この時点で Full の起動判断を Work に引き渡す。
 先行の録画窓、テストの上限540秒、assertion、再試行なしは採択条件どおりとする。
+
+上の二件は表示位置を修正する前の実測（`9adcb97073780d9926ec654aeb8d8cf5848f55bb`）。
+Actions 正例の最初の通常入力で、画像が直前の引用の表示位置を保っていた。
+短い制御試験で通信本文の可視率0を再現し、最初の通常入力を受理した際に表示位置を新しい本文へ進めるよう修正した。
+新しい自然ケースは通信本文の末尾が画面内にあることを各言語で検証する。
 
 ## レビュー後の受入
 

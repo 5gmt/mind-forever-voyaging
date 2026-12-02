@@ -1750,6 +1750,7 @@ export default function PrismEdition({ readFirstReviewScope }: { readFirstReview
     : [], [locale, presentationState, readFirstReviewScope]);
   const livePresentation = liveCanonicalPresentation;
   const localizedMode = presentedStory.length > 0 && !qaEnabled && !presentationState.recovering && !nativeReviewCharacter;
+  const reviewLineId = presentationState.reviewLine ? presentationState.history.at(-1)?.id : undefined;
 
   useEffect(() => {
     const frame = canonicalIframeRef.current;
@@ -1799,6 +1800,24 @@ export default function PrismEdition({ readFirstReviewScope }: { readFirstReview
     const surface = presentationRef.current;
     if (surface && followPresentationRef.current) surface.scrollTop = surface.scrollHeight;
   }, [presentedStory.length]);
+
+  useEffect(() => {
+    const surface = presentationRef.current;
+    if (!reviewLineId || readFirstReviewScope || !localizedMode || !surface) return;
+    // Returning to line input rebuilds the story viewport. Wait for the
+    // projected surface to have a layout, including when Classic reveals it.
+    let firstLayout = true;
+    const revealLine = () => {
+      if (!surface.clientHeight || (!firstLayout && !followPresentationRef.current)) return;
+      firstLayout = false;
+      followPresentationRef.current = true;
+      surface.scrollTop = surface.scrollHeight;
+    };
+    const resize = new ResizeObserver(revealLine);
+    resize.observe(surface);
+    if (surface.firstElementChild) resize.observe(surface.firstElementChild);
+    return () => resize.disconnect();
+  }, [localizedHost, localizedMode, readFirstReviewScope, reviewLineId]);
 
   return (
     <main className="prism-edition" data-era={displayYear ?? "system"} data-phase={phase} data-mode={(mode || "opening").replace(" Mode", "").toLowerCase()} data-context-open={contextOpen} data-contrast={highContrast ? "high" : "standard"} data-reduce-motion={reduceMotion} data-qa={qaEnabled ? "true" : "false"}>

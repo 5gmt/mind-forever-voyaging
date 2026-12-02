@@ -281,6 +281,21 @@ test("first-review phase and recovery fallback", async ({ page }, info) => {
   await expect(view.review).toHaveCount(0);
   await view.report("later chapter after fallback", { ...reentry, statusText: "* PART III *" });
   await expect(view.review).toHaveCount(0);
+
+  await view.open();
+  await view.arm();
+  for (const index of [0, 1, 21, 22, 23, 24, 25]) await view.step(index);
+  await expect(view.continued).toBeEnabled();
+  await view.host.locator(".story-presentation-scroll").evaluate(async (surface) => {
+    surface.scrollTop = 0;
+    await new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
+  });
+  await view.step(26);
+  await expect(view.input).toBeVisible();
+  await expect(view.host.getByText("特定のアウトレットを起動するには、対応するコードを入力してください。").last()).toBeInViewport({ ratio: 1 });
+  await expect(view.host.locator("cite").last()).toHaveText("エドガー・アラン・ポー");
+  await view.record("first-review-line-viewport", info);
+
   await view.open();
   await view.arm();
   await expect(view.review).toBeVisible();
