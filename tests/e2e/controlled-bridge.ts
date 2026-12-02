@@ -40,6 +40,22 @@ export async function controlBridgeTranscripts(page: Page) {
     (window.parent as ControlledParent).controlledTranscripts.set(window, null);
   });
 
+  const capture = (target = frame) => target.locator("body").evaluate(() => {
+    const held = (window.parent as ControlledParent).controlledTranscripts;
+    held.set(window, null);
+    window.postMessage({ channel: "amfv:bridge", type: "request-state" }, location.origin);
+    return new Promise<Transcript>((resolve, reject) => {
+      const expires = performance.now() + 2000;
+      const read = () => {
+        const report = held.get(window);
+        if (report) resolve(report);
+        else if (performance.now() < expires) requestAnimationFrame(read);
+        else reject(new Error("The controlled player did not report its current state"));
+      };
+      requestAnimationFrame(read);
+    });
+  });
+
   let sequence = 0;
   const post = (payload: Record<string, unknown>, target = frame) => target.locator("body").evaluate((_body, { payload, id }) => {
     return new Promise<void>((resolve) => {
@@ -121,5 +137,5 @@ export async function controlBridgeTranscripts(page: Page) {
     return { opening, line };
   };
 
-  return { hold, post, restart };
+  return { hold, capture, post, restart };
 }

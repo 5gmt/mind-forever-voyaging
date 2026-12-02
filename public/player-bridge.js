@@ -223,6 +223,15 @@
     }
   };
 
+  const submitLine = (input, command) => {
+    input.value = command;
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    input.dispatchEvent(new Event("change", { bubbles: true }));
+    pressEnter(input);
+    post("command", { command });
+    announceUpdate();
+  };
+
   const submitCommand = (command) => {
     const input = activeInput();
     if (!input) {
@@ -242,12 +251,7 @@
       announceUpdate();
       return;
     }
-    input.value = command;
-    input.dispatchEvent(new Event("input", { bubbles: true }));
-    input.dispatchEvent(new Event("change", { bubbles: true }));
-    pressEnter(input);
-    post("command", { command });
-    announceUpdate();
+    submitLine(input, command);
   };
 
   // R2 can only deliver Space to the already identified terminal char input.
@@ -269,7 +273,24 @@
     announceUpdate();
     return true;
   };
-  root.AMFVFirstReviewBridge = Object.freeze({ read: readFirstReviewFrame, sendSpace: sendReviewSpace });
+  // Assisted line submissions use the same parser path as the free form.
+  // Recheck the native target after focus and reserve it before delivery.
+  const sendReviewLine = (expectedDocument, terminalId, command, check) => {
+    const targetInput = () => {
+      if (expectedDocument !== document) return null;
+      const input = activeInput();
+      const line = input?.closest(".BufferLine");
+      return input instanceof HTMLTextAreaElement && input.classList.contains("LineInput")
+        && line && identityFor(line) === terminalId ? input : null;
+    };
+    const input = targetInput();
+    if (!command.trim() || !input || !check(readFirstReviewFrame(), false)) return false;
+    input.focus({ preventScroll: true });
+    if (targetInput() !== input || !check(readFirstReviewFrame(), true)) return false;
+    submitLine(input, command);
+    return true;
+  };
+  root.AMFVFirstReviewBridge = Object.freeze({ read: readFirstReviewFrame, sendSpace: sendReviewSpace, sendLine: sendReviewLine });
 
   window.addEventListener("message", (event) => {
     if (event.origin !== window.location.origin || event.data?.channel !== CHANNEL) return;

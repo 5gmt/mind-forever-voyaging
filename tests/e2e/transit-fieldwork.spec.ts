@@ -1,11 +1,13 @@
 import { test } from "@playwright/test";
+import { acceptFirstReviewTail } from "./first-review-acceptance";
 import { acceptTransitMilestone, probeStationOnly, probeTransitBoundary } from "./transit-acceptance";
 
 for (const controls of ["classic", "guided"] as const) {
   test(`${controls} records a complete Brownline ride (desktop)`, async ({ page }, testInfo) => {
     test.setTimeout(540_000);
     await page.setViewportSize({ width: 1440, height: 900 });
-    await acceptTransitMilestone(page, controls, testInfo);
+    const context = await acceptTransitMilestone(page, controls, testInfo);
+    await acceptFirstReviewTail(page, controls, testInfo, context);
   });
 }
 

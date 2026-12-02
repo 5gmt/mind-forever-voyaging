@@ -141,8 +141,8 @@ R2 の `projectFirstReview` は採択した二つの char を英語で表示す�
 その入力では、どちらの locale でも新しい通常入力と受理済みの履歴を表示する。
 `PrismEdition` は受理した安定報告と同じ `Document`、世代、raw presentation、Grid の原文を `readFirstReviewScope` に渡す。
 R2 の制御試験はこの接点から scope の候補を供給する。
-呼び出し時点では受理は確定していないため、R4 の観測処理は親の live 照合と履歴の受理を確認してから状態を進める。
-通常ページで raw 観測から event と scope を生成する処理は R4 が接続する。
+通常ページでは R4 が raw 観測から event と scope を求め、親の live 照合と履歴の受理を確認してから観測状態を確定する。
+一致する旧報告は現在地や transcript を更新する前に除く。
 
 ## 文字入力の識別と履歴
 
@@ -247,3 +247,12 @@ R2 の制御試験は R1 の実測行を iframe の DOM で再現し、実際の
 Release 79 の新規開始画面を使う短い試験では、Buffer が inert のときに実 bridge の Space 送信を直接呼ぶ。
 Parchment が一回の `input` イベントで通常入力へ遷移し、古い ID の再送が拒否されることを確認する。
 正式評価の自然経路における本番観測と一連の操作は R4 の受入対象である。 [Work の設計判断](https://github.com/5gmt/mind-forever-voyaging/pull/141#pullrequestreview-6142856614)
+
+## 審査用の通常入力
+
+R4 の Actions と Guided の下書きは、同じ Document、セッション、安定した通常入力の terminal ID と署名を参照する。
+Guided では編集後の送信も、下書きを提示した入力に結び付く。
+フォーカスを移す前と直後に live 状態欄と terminal を照合し、送信先を同期的に予約する。
+有効な入力には既存の line parser への配送処理を使う。
+送信先が変わった場合は審査支援を失効させ、原作の操作に戻す。
+汎用フォームのメッセージ形式と v3 の観測形式は従来どおりである。

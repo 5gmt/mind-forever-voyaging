@@ -177,7 +177,7 @@ R2 は [採択済みの同期送信と履歴の契約](../first-review-boundary.
 - [x] ABORT、WAIT、PEOF と Continue の visible label、accessible name、表示面、入力条件を記載した。録画要項の補助件数と原作の正式評価を分けた。
 - [x] 原文と fixture、適用範囲、リンク、差分を照合した。copy packet は実行入力として Full に分類する。
 - [x] R2 を含む base を取り込み、共有文書に両方の結果を反映した。
-- [ ] Sol が取り込み差分と CI 分類を確認し、現行 head/base の最終 Full と readiness を経て merge する。
+- [x] Sol が取り込み差分と CI 分類を確認し、最終 Full と readiness を経て merge した。 [R3 最終レビュー](https://github.com/5gmt/mind-forever-voyaging/pull/142#pullrequestreview-6147415842)
 
 ### R4: 正式評価の統合とmilestone最終受入
 
@@ -185,10 +185,12 @@ R2 は [採択済みの同期送信と履歴の契約](../first-review-boundary.
 
 **Consumes:** R1契約、R2の構造・履歴・input、R3承認文案、既存live contextと95ケース。**Produces:** boundedな帰還・評価copy/UI、6正式成功と1正式不足の自然経路、3短い境界回帰、全証拠索引と完了roll-up。
 
-- [ ] Unitで `first review observes canonical results independently of the auxiliary checklist`、`first review scope expires on ambiguous recovery and later phases`、`first review copy respects event and input kind` の失敗を先に確認する。raw観測以外から成功を作らない。
-- [ ] 初回 2041 年の安定入力から ABORT 応答を経て審査文脈を継承し、通知、live target、直前の受理済み入力を結ぶ。処理待ちと失効を分け、実測した suffix と入力から event を生成する。英語の fallback と観測時の履歴 scope を維持し、最初の Part II line を受理した時点で初回審査の支援を終了する。
+[R4 の受入記録](../first-review-acceptance.md)に、実装の対象、ケースと証拠の対応、検証済み範囲、レビュー時の残件を記録する。
+
+- [x] Unitで `first review observes canonical results independently of the auxiliary checklist`、`first review scope expires on ambiguous recovery and later phases`、`first review copy respects event and input kind` の失敗を先に確認する。raw観測以外から成功を作らない。
+- [x] 初回 2041 年の安定入力から ABORT 応答を経て審査文脈を継承し、通知、live target、直前の受理済み入力を結ぶ。処理待ちと失効を分け、実測した suffix と入力から event を生成する。英語の fallback と観測時の履歴 scope を維持し、最初の Part II line を受理した時点で初回審査の支援を終了する。
 - [ ] 既存7自然caseのT3証拠を終えた後にlive contextを返し、評価tailを接続する。既存95のidentity・assertion・六つのHome witness・D1–D3保持集合を比較する。Actions録画正例の上限はこの変更で540秒へ戻し、同じheadの実測で確認する。
-- [ ] 短い3ケース `first-review observation boundaries` / `first-review assisted controls` / `first-review phase and recovery fallback` を追加。処理待ちと実 busy 拒否、同じ ID の矛盾、欠落と既知の古い通知、8/9 の不足、char 中の line 送信抑止、Guided の下書きと Actions の一回送信、Classic、locale、QA、RESTORE 不明、再入場、別章を固定する。
+- [x] 短い3ケース `first-review observation boundaries` / `first-review assisted controls` / `first-review phase and recovery fallback` を追加。処理待ちと実 busy 拒否、同じ ID の矛盾、欠落と既知の古い通知、8/9 の不足、char 中の line 送信抑止、Guided の下書きと Actions の一回送信、Classic、locale、QA、RESTORE 不明、再入場、別章を固定する。
 - [ ] 各自然caseで本書のsettled checkpointと要求列を記録する。negativeを成功へ直さずPart Iで止める。Guided/Actions/narrowの区間時間、個別上限使用率、群時間の見込みを確認し、余裕不足はFull前にWorkへ戻す。
 - [ ] lint / tsc / npm test / checksum、短い回帰、影響する自然経路、CI制御と完全分配を確認し、ローカルFullを一律に重ねない。受入対応表・正確なcase/path・保持と委譲の一覧・失敗/未検証事項をまとめる。
 - [ ] Sol通常レビュー後、最終head/current baseで証拠付きFullを1回行う。Workが全体受入・全10群の全量復元と内容監査を行い、readiness / behind=0 / mergeableでmerge。merge後Fast、#29報告、R4 closeを行う。最終CI/merge SHAはPRレビュー記録を正本にし、自己参照commitでFullを無効にしない。

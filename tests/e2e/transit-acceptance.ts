@@ -235,8 +235,9 @@ async function checkGuidance(region: Locator, sentences: [string, string][], lan
 
 export async function acceptTransitMilestone(page: Page, controls: Controls, testInfo: TestInfo, recordTransit = true) {
   const scope = beginTransitPrefixAudit(page, controls, testInfo, recordTransit);
+  let context: Awaited<ReturnType<typeof acceptHomeMilestone>>;
   try {
-    const context = await acceptHomeMilestone(page, controls, testInfo, true, scope);
+    context = await acceptHomeMilestone(page, controls, testInfo, true, scope);
     verifyPrefixStages(scope);
     await acceptTransitTail(page, controls, testInfo, recordTransit, context);
     switchPrefixPhase(scope, "transit");
@@ -246,6 +247,7 @@ export async function acceptTransitMilestone(page: Page, controls: Controls, tes
     throw error;
   }
   await attachPrefixInventory(scope, true);
+  return context;
 }
 
 async function acceptTransitTail(page: Page, controls: Controls, testInfo: TestInfo, recordTransit: boolean,

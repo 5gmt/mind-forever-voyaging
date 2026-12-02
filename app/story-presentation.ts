@@ -30,6 +30,7 @@ export type StoryPresentationBlock = {
   canonicalText?: string;
   canonicalItems?: string[];
   attribution?: string;
+  canonicalAttribution?: string;
   securityChallenge?: { color: string; innerNumber: number };
   sourceLines: number[];
 };

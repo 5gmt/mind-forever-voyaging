@@ -1,0 +1,286 @@
+import { expect, type Page, type TestInfo } from "@playwright/test";
+import type { BridgePresentation } from "../../app/story-presentation";
+import type { acceptTransitMilestone } from "./transit-acceptance";
+import { attachEvidence } from "./evidence-attachments";
+
+type Controls = "classic" | "guided" | "actions";
+type Context = Awaited<ReturnType<typeof acceptTransitMilestone>>;
+type LineCommand = "ABORT" | "WAIT FOR 5 MINUTES" | "PEOF";
+type NativeInputAudit = { lines: string[]; characters: { value: string; trusted: boolean }[] };
+type Snapshot = { presentation: BridgePresentation; statusText: string };
+const labels = {
+  ABORT: "シミュレーションを終了",
+  "WAIT FOR 5 MINUTES": "5分待つ",
+  PEOF: "ペレルマン博士のオフィスに接続",
+};
+const reviewNotice = "We're about to start reviewing your recordings now.";
+const invite = "Please come to my office, uh, activate the communication port there";
+const success = "An excellent job, PRISM.";
+const omission = "Riding some form of public transportation.";
+const wait = "WAIT FOR 5 MINUTES";
+
+function inputId({ presentation }: Snapshot) {
+  return presentation.activeInput?.line === presentation.terminalLine
+    ? presentation.lines[presentation.terminalLine]?.id : undefined;
+}
+
+function response({ presentation }: Snapshot, preceding: string) {
+  const start = presentation.lines.findIndex(({ id }) => id === preceding);
+  return presentation.lines.slice(Math.max(start, 0));
+}
+
+export async function acceptFirstReviewTail(page: Page, controls: Controls, info: TestInfo, context: Context, recorded = true) {
+  const started = performance.now();
+  const { frame, input, rawTrace, locale } = context;
+  const read = () => frame.locator("body").evaluate(() =>
+    (window as unknown as { AMFVFirstReviewBridge: { read: () => Snapshot } }).AMFVFirstReviewBridge.read());
+  const host = frame.locator("#amfv-localized-presentation-host");
+  const canonical = frame.locator("#windowport .BufferWindowInner");
+  const deck = page.locator(".command-deck");
+  const continueButton = deck.locator("#first-review-continue");
+  const review = deck.getByRole("region", { name: "録画の審査" });
+  const prefix = await rawTrace();
+  await frame.locator("body").evaluate(() => {
+    const nativeAudit: NativeInputAudit = { lines: [], characters: [] };
+    (window as unknown as { firstReviewNativeAudit: NativeInputAudit }).firstReviewNativeAudit = nativeAudit;
+    window.addEventListener("input", (event) => {
+      const node = event.target;
+      if (!(node instanceof HTMLTextAreaElement)) return;
+      if (node.classList.contains("LineInput")) nativeAudit.lines.push(node.value);
+      else if (!event.isTrusted && node.maxLength === 1) nativeAudit.characters.push({ value: node.value, trusted: false });
+    }, true);
+    window.addEventListener("keydown", (event) => {
+      if (event.isTrusted && event.key === " " && event.target instanceof HTMLTextAreaElement && event.target.maxLength === 1) {
+        nativeAudit.characters.push({ value: event.key, trusted: true });
+      }
+    }, true);
+  });
+  const nativeAudit = () => frame.locator("body").evaluate(() =>
+    (window as unknown as { firstReviewNativeAudit: NativeInputAudit }).firstReviewNativeAudit);
+  const beginning = await read();
+  const waitEcho = host.locator(".story-presentation-command").filter({ hasText: /^> WAIT FOR 5 MINUTES$/ });
+  const prefixWaitEchoes = await waitEcho.count();
+  const returnId = inputId(beginning)!;
+  expect(returnId).toBeTruthy();
+  expect(prefix.inputs.at(-1)?.inputId).toBe(returnId);
+  expect(prefix.requests).toHaveLength(recorded ? 137 : 136);
+  const steps: { request: string; preceding: string; inputId: string; inputKind: string; elapsedMs: number; statusText: string; lines: ReturnType<typeof response> }[] = [];
+  const checkpoints: string[] = [];
+  const panels: Awaited<ReturnType<typeof measure>>[][] = [];
+  const startedAt = new Date().toISOString();
+  let result: "success" | "missing-transit" | "incomplete" = "incomplete";
+  let requestedWaits = 0;
+  let observedMinutes = 0;
+
+  async function measure() {
+    const raw = await read();
+    const owner = await host.evaluate((node) => !node.hasAttribute("hidden"));
+    const focus = await frame.locator("body").evaluate(() => ({
+      tag: document.activeElement?.tagName,
+      classes: [...(document.activeElement?.classList ?? [])],
+    }));
+    return { inputId: inputId(raw), inputKind: raw.presentation.activeInput?.kind, statusText: raw.statusText,
+      owner: owner ? "localized host" : "canonical buffer", inert: await canonical.getAttribute("inert") !== null,
+      focus, parentFocus: await page.evaluate(() => document.activeElement?.id), locale: await host.getAttribute("lang"),
+      visibleScope: await page.locator(".first-review-controls:visible").count(), browserElapsedMs: Math.round(performance.now() - started) };
+  }
+
+  async function checkpoint(name: string) {
+    const before = await measure();
+    const snapshot = ["# Reader", await page.locator("body").ariaSnapshot(), "# Player", await frame.locator("body").ariaSnapshot()].join("\n\n");
+    const image = await page.screenshot();
+    const after = await measure();
+    expect({ ...after, browserElapsedMs: 0 }).toEqual({ ...before, browserElapsedMs: 0 });
+    expect(before.inert).toBe(before.owner === "localized host");
+    await attachEvidence(info, name, JSON.stringify(before));
+    await attachEvidence(info, name + "-accessibility", snapshot, "text/plain");
+    await attachEvidence(info, name, image, "image/png");
+    checkpoints.push(name);
+  }
+
+  async function afterInput(previous: Snapshot, request: string) {
+    const preceding = inputId(previous)!;
+    let raw = previous;
+    await expect.poll(async () => {
+      raw = await read();
+      const id = inputId(raw);
+      return Boolean(id && id !== preceding);
+    }).toBe(true);
+    const lines = response(raw, preceding);
+    if (request !== " ") {
+      expect(lines[0].id).toBe(preceding);
+      expect(lines[0].text.toUpperCase()).toBe(">" + request);
+    }
+    steps.push({ request, preceding, inputId: inputId(raw)!, inputKind: raw.presentation.activeInput!.kind,
+      elapsedMs: Math.round(performance.now() - started), statusText: raw.statusText, lines });
+    return raw;
+  }
+
+  async function line(command: LineCommand, previous: Snapshot) {
+    await expect(input).toBeVisible();
+    if (controls === "classic") {
+      await expect(review).toHaveCount(0);
+      await input.fill(command);
+      await input.press("Enter");
+    } else {
+      const button = review.getByRole("button", { name: labels[command], exact: true });
+      await expect(button).toBeEnabled();
+      await button.click();
+      if (controls === "guided") {
+        await expect(input).toHaveValue(command);
+        await input.press("Enter");
+      }
+    }
+    return afterInput(previous, command);
+  }
+
+  async function chooseControls(value: "classic" | "guided") {
+    const settings = page.locator(".header-actions > button").nth(2);
+    await settings.click();
+    await page.locator(".interaction-segments button").nth(value === "classic" ? 0 : 1).click();
+    await settings.click();
+  }
+
+  async function auditReading() {
+    const settings = page.locator(".header-actions > button").nth(2);
+    await settings.click();
+    for (const size of ["S", "L", "M"]) {
+      await page.locator(".access-panel").getByRole("button", { name: size, exact: true }).click();
+      await expect.poll(() => frame.locator("html").evaluate((el) => getComputedStyle(el).getPropertyValue("--glkote-buffer-size").trim()))
+        .toBe(({ S: "15px", L: "20px", M: "17px" })[size]);
+    }
+    await settings.click();
+    const scroll = host.locator(".story-presentation-scroll");
+    await scroll.evaluate((node) => { node.scrollTop = 0; });
+    const before = await measure();
+    const toggle = page.locator(".header-actions > button").first();
+    await toggle.click();
+    const panel = page.locator(".companion-panel");
+    await expect(panel).toHaveAttribute("aria-hidden", "false");
+    await expect(panel.getByRole("region", { name: "録画の審査" })).toHaveCount(0);
+    const open = await measure();
+    await panel.locator(".close-context").click();
+    await expect(panel).toHaveAttribute("aria-hidden", "true");
+    const closed = await measure();
+    for (const measurement of [open, closed]) {
+      expect(measurement.inputId).toBe(before.inputId);
+      expect(measurement.owner).toBe(before.owner);
+    }
+    await expect.poll(() => scroll.evaluate((node) => node.scrollTop)).toBe(0);
+    await scroll.evaluate((node) => { node.scrollTop = node.scrollHeight; });
+    await expect.poll(() => scroll.evaluate((node) => Math.round(node.scrollHeight - node.scrollTop - node.clientHeight))).toBeLessThan(3);
+    panels.push([before, open, closed, await measure()]);
+  }
+
+  async function roundtrip(name: string, japanese: RegExp, english: RegExp) {
+    for (const [suffix, lang, text] of [["ja", "日本語", japanese], ["en", "English", english], ["ja-return", "日本語", japanese]] as const) {
+      if (suffix !== "ja") await locale(lang);
+      const surface = await host.isVisible() ? host : canonical;
+      await expect(surface).toContainText(text);
+      await checkpoint(`first-review-${name}-${suffix}`);
+    }
+  }
+
+  const clock = (raw: Snapshot) => {
+    const match = /Time:\s*(\d+):(\d+)(am|pm)/i.exec(raw.statusText);
+    return match ? (+match[1] % 12 + (match[3].toLowerCase() === "pm" ? 12 : 0)) * 60 + +match[2] : null;
+  };
+  const nextWait = async (previous: Snapshot) => {
+    expect(++requestedWaits).toBeLessThanOrEqual(30);
+    const raw = await line(wait, previous);
+    if (raw.presentation.activeInput?.kind === "line") {
+      const a = clock(previous), b = clock(raw);
+      if (a !== null && b !== null) observedMinutes += (b - a + 1440) % 1440;
+    }
+    return raw;
+  };
+
+  async function continueFrom(previous: Snapshot) {
+    await expect(input).toHaveCount(0);
+    if (controls === "classic") {
+      await expect(continueButton).toHaveCount(0);
+      await expect(canonical).not.toHaveAttribute("inert", "");
+      const native = frame.locator("textarea.Input:not(.LineInput):not([disabled])");
+      await expect(native).toBeEnabled();
+      await native.press("Space");
+    } else {
+      await expect(continueButton).toHaveAccessibleName("続ける");
+      await continueButton.click();
+    }
+    return afterInput(previous, " ");
+  }
+
+  try {
+    let raw = await line("ABORT", beginning);
+    expect(raw.statusText).toMatch(/Mode:\s*Communications Mode/i);
+    await expect(host).toContainText("シミュレーション終了");
+    await expect(page.locator(".transit-complete-notice")).toHaveCount(0);
+    await checkpoint("first-review-aborted-ja");
+
+    do { raw = await nextWait(raw); } while (!(steps.at(-1)!.lines.some(({ text }) => text.includes(reviewNotice))));
+    await expect(host).toContainText("これから君の録画の審査を始める");
+    do { raw = await nextWait(raw); } while (!(steps.at(-1)!.lines.some(({ text }) => text.includes(invite))));
+    await expect(host).toContainText("私のオフィスに来てくれ");
+    raw = await line("PEOF", raw);
+    expect(raw.statusText).toMatch(/Location:\s*Dr\. Perelman's Office/i);
+    await expect(host).toContainText("ペレルマン博士のオフィス");
+    do { raw = await nextWait(raw); } while (steps.at(-1)!.lines.every(({ text }) => !text.includes(success) && !text.includes(omission)));
+
+    if (recorded) {
+      expect(raw.presentation.activeInput?.kind).toBe("char");
+      expect(steps.at(-1)!.lines.some(({ text }) => text.includes(success))).toBe(true);
+      // Classic uses the native input. Exercise both locales on the bounded
+      // projection without sending a game input while changing player settings.
+      if (controls === "classic") await chooseControls("guided");
+      await expect(host).toContainText("見事な仕事だったよ");
+      await auditReading();
+      await roundtrip("success", /見事な仕事だったよ/, /An excellent job, PRISM\./);
+      if (controls === "classic") await chooseControls("classic");
+      raw = await continueFrom(raw);
+      expect(raw.presentation.activeInput?.kind).toBe("char");
+      expect(raw.statusText).toMatch(/\* PART II \*/);
+      expect(raw.statusText).not.toMatch(/Mode:|Location:|Time:|Date:/i);
+      if (controls === "classic") await chooseControls("guided");
+      const quote = host.locator("blockquote").last();
+      await expect(quote.locator("cite")).toHaveText("エドガー・アラン・ポー");
+      expect((await quote.locator("p").textContent())!.split("\n")).toHaveLength(4);
+      await roundtrip("quote", /その闇の奥を見つめ/, /Deep into that darkness peering/);
+      if (controls === "classic") await chooseControls("classic");
+      raw = await continueFrom(raw);
+      expect(raw.presentation.activeInput?.kind).toBe("line");
+      expect(raw.statusText).toMatch(/Mode:\s*Communications Mode/i);
+      await expect(input).toBeVisible();
+      await expect(host.locator("li > span[lang=en]").last()).toHaveText("(WNNF)");
+      await expect(host).toContainText("見事な仕事だったよ");
+      await roundtrip("part-ii-line", /特定のアウトレットを起動するには/, /To activate a specific outlet/);
+      result = "success";
+    } else {
+      expect(raw.presentation.activeInput?.kind).toBe("line");
+      expect(raw.statusText).toMatch(/Mode:\s*Communications Mode/i);
+      expect(raw.statusText).not.toMatch(/\* PART II \*/);
+      await expect(host).not.toContainText(/見事な仕事だったよ|An excellent job, PRISM/);
+      await roundtrip("missing-transit", /何らかの公共交通機関に乗ることだ/, /Riding some form of public transportation/);
+      result = "missing-transit";
+    }
+    await expect(continueButton).toHaveCount(0);
+    await expect(review).toHaveCount(0);
+    await expect(waitEcho).toHaveCount(prefixWaitEchoes + requestedWaits);
+    const final = await rawTrace();
+    const commands = steps.filter(({ request }) => request !== " ").map(({ request }) => request);
+    expect(final.requests).toEqual(controls === "classic" ? [...prefix.requests, ...commands] : prefix.requests);
+    expect(await nativeAudit()).toEqual({ lines: commands,
+      characters: recorded ? Array.from({ length: 2 }, () => ({ value: " ", trusted: controls === "classic" })) : [] });
+    expect(final.inputs.at(-1)?.inputId).toBe(inputId(raw));
+  } finally {
+    const trace = await rawTrace().catch(() => null);
+    await attachEvidence(info, "first-review-runtime-observations", JSON.stringify({
+      provenance: "Fresh Release 79 and the same live session as the completed Transit case",
+      controls, viewport: page.viewportSize(), startedAt, result, returnId, checkpoints, panels, steps, requestedWaits,
+      observedMinutes: clock(beginning) === null ? null : observedMinutes,
+      elapsedMs: Math.round(performance.now() - started), timeoutMs: info.timeout,
+      prefixLineSubmissions: prefix.requests.length - 1, actualBridgeRequests: trace?.requests,
+      nativeSubmissions: await nativeAudit().catch(() => null),
+      observedBridgeInputs: trace?.inputs.map(({ inputId, previousInputId, inputKind }) => ({ inputId, previousInputId, inputKind })),
+    }));
+  }
+}

@@ -1,4 +1,4 @@
-import type { Locale } from "./localization.ts";
+import { localizeFirstReviewLeaf, localizeStoryContent, localizeStoryLeaves, type Locale } from "./localization.ts";
 import type { BridgePresentation, StoryPresentationBlock } from "./story-presentation.ts";
 
 export type FirstReviewKind = "aborted" | "review-started" | "invited" | "office-arrived"
@@ -24,10 +24,11 @@ export type FirstReviewCharTarget = {
   signature: FirstReviewSignature;
 };
 
-type LiveReviewFrame = { presentation: BridgePresentation; statusText: string };
+export type LiveReviewFrame = { presentation: BridgePresentation; statusText: string };
 type FirstReviewBridge = {
   read: () => LiveReviewFrame;
   sendSpace: (document: Document, id: string, check: (frame: LiveReviewFrame, reserve: boolean) => boolean) => boolean;
+  sendLine: (document: Document, id: string, command: string, check: (frame: LiveReviewFrame, reserve: boolean) => boolean) => boolean;
 };
 
 const prompt = "[Hit any key to continue.]";
@@ -40,7 +41,14 @@ const quote = [
   "-- Edgar Allan Poe",
 ];
 const communications = "You have entered Communications Mode. The following locations are equipped with communication outlets:";
-const outletCodes = ["PPCC", "RCRO", "PEOF", "PCAF", "MACO", "WNNF"];
+const outlets = [
+  ["PPCC", "   PRISM Project Control Center (PPCC)"],
+  ["RCRO", "    Research Center Rooftop (RCRO)"],
+  ["PEOF", "    Dr. Perelman's Office (PEOF)"],
+  ["PCAF", "    PRISM Facility Cafeteria (PCAF)"],
+  ["MACO", "    Maintenance Core (MACO)"],
+  ["WNNF", "    World News Network Feed (WNNF)"],
+];
 const outletInstruction = "To activate a specific outlet, submit the associated code.";
 const clean = (text: string) => text.replace(/\s+/g, " ").trim();
 const fold = (text: string | null) => text === null ? null : clean(text).toLowerCase();
@@ -74,13 +82,23 @@ export const sameFirstReviewScope = (a: FirstReviewHistoryScope, b: FirstReviewH
   a.kind === b.kind && sameFirstReviewInput(a.input, b.input) && sameFirstReviewInput(a.previousInput, b.previousInput)
   && sameStatus(a.signature.status, b.signature.status) && bodySignature(a.signature) === bodySignature(b.signature);
 
-export function firstReviewStatusMatches(statusText: string, status: FirstReviewSignature["status"]) {
-  const mode = /\bMode:\s*([^\n]*?)(?=\s+Time:|\s+Location:|\n|$)/i.exec(statusText)?.[1] ?? null;
-  const location = /\bLocation:\s*([^\n]*?)(?=\s+Date:|\n|$)/i.exec(statusText)?.[1] ?? null;
+export function readFirstReviewStatus(statusText: string): FirstReviewSignature["status"] | null {
+  const modes = [...statusText.matchAll(/\bMode:\s*([^\n]*?)(?=\s+Time:|\s+Location:|\n|$)/gi)];
+  const locations = [...statusText.matchAll(/\bLocation:\s*([^\n]*?)(?=\s+Date:|\n|$)/gi)];
   const headings = [...statusText.matchAll(/\*\s*PART\s+([IVX]+)\s*\*/gi)];
   const chapter = headings[0]?.[1].toUpperCase() ?? null;
-  if (headings.length > 1 || (chapter !== null && chapter !== "I" && chapter !== "II")) return false;
-  return sameStatus({ mode, location, chapter }, status);
+  const dates = [...statusText.matchAll(/\bDate:/gi)];
+  if (modes.length > 1 || locations.length > 1 || headings.length > 1 || dates.length > 1 || (chapter !== null && chapter !== "I" && chapter !== "II")) return null;
+  return { mode: modes[0] ? clean(modes[0][1]) : null, location: locations[0] ? clean(locations[0][1]) : null, chapter };
+}
+
+export function firstReviewStatusMatches(statusText: string, status: FirstReviewSignature["status"]) {
+  const observed = readFirstReviewStatus(statusText);
+  return Boolean(observed && sameStatus(observed, status));
+}
+
+export function firstReviewYear(statusText: string) {
+  return /\bDate:\s*\d+\/\d+\/(\d{4})\b/i.exec(statusText)?.[1];
 }
 
 // Locate the unchanged suffix by terminal identity, independent of the rolling prefix and geometry.
@@ -114,9 +132,7 @@ function paragraph(line: BridgePresentation["lines"][number], index: number): St
 export function projectFirstReview(
   presentation: BridgePresentation,
   scope: FirstReviewHistoryScope,
-  // R2 uses the observed English in both locales. R4 connects the approved leaves here.
-  // eslint-disable-next-line @typescript-eslint/no-unused-vars -- signature shared with R4
-  _locale: Locale,
+  locale: Locale,
 ): FirstReviewProjection | null {
   const { input, kind, signature } = scope;
   if (input.kind !== "char" || (kind !== "success" && kind !== "part-ii-quote")) return null;
@@ -148,35 +164,62 @@ export function projectFirstReview(
       || signature.status.mode !== null || signature.status.location !== null || firstVerse < 1
       || quote.some((text, index) => clean(lines[firstVerse + index]?.text ?? "") !== text)
       || attribution >= end - 1 || !lines.slice(attribution + 1, end).every(blank)) return null;
-    const text = lines.slice(firstVerse, attribution).map((line) => line.text).join("\n");
+    const rawVerse = lines.slice(firstVerse, attribution).map(({ text }) => text);
+    const verse = rawVerse.map((line) => localizeFirstReviewLeaf(locale, kind, line));
+    const rawAttribution = lines[attribution].text;
+    const localizedAttribution = localizeFirstReviewLeaf(locale, kind, rawAttribution);
+    const translated = localizedAttribution !== rawAttribution && verse.every((line, index) => line !== rawVerse[index]);
     const sourceLines = quote.map((_, index) => start + firstVerse + index);
-    blocks.splice(firstVerse, quote.length, { ...englishBlock("quote", text, sourceLines), attribution: lines[attribution].text.trim() });
+    blocks.splice(firstVerse, quote.length, {
+      ...englishBlock("quote", rawVerse.join("\n"), sourceLines),
+      text: (translated ? verse : rawVerse).join("\n"),
+      attribution: (translated ? localizedAttribution : rawAttribution).trim(),
+      canonicalAttribution: rawAttribution.trim(),
+    });
   }
-  return { scope, blocks };
+  return { scope, blocks: blocks.map((block) => block.kind === "command" || block.kind === "quote"
+    ? block : { ...block, text: localizeFirstReviewLeaf(locale, kind, block.text) }) };
 }
 
-export function firstReviewFrameMatches(frame: LiveReviewFrame, scope: FirstReviewHistoryScope) {
+export function firstReviewFrameMatches(frame: LiveReviewFrame, scope: Pick<FirstReviewHistoryScope, "input" | "signature">) {
   return firstReviewStatusMatches(frame.statusText, scope.signature.status)
     && Boolean(signedSuffix(frame.presentation, scope.input, scope.signature));
 }
 
-export function projectFirstReviewLine(presentation: BridgePresentation, scope: FirstReviewHistoryScope): StoryPresentationBlock[] | null {
-  if (scope.kind !== "part-ii-line" || scope.input.kind !== "line" || !isCommunications(scope.signature.status)
-    || !validPredecessor(scope, "char")) return null;
-  const suffix = signedSuffix(presentation, scope.input, scope.signature);
+export function projectFirstReviewLine(presentation: BridgePresentation, scope: FirstReviewHistoryScope, locale: Locale = "en"): StoryPresentationBlock[] | null {
+  const { kind, input, signature } = scope;
+  if (input.kind !== "line" || kind === "success" || kind === "part-ii-quote" || !isCommunications(signature.status)
+    || !validPredecessor(scope, kind === "part-ii-line" ? "char" : "line")) return null;
+  const suffix = signedSuffix(presentation, input, signature);
   if (!suffix) return null;
   const { lines, start } = suffix;
   const end = lines.length - 1;
-  const list = lines.slice(1, 1 + outletCodes.length);
-  if (lines[0].text !== communications || list.length !== outletCodes.length
-    || list.some(({ text }, index) => !text.trimEnd().endsWith(`(${outletCodes[index]})`))
-    || lines[1 + outletCodes.length]?.text !== outletInstruction || clean(lines[end].text) !== ">"
-    || !lines.slice(2 + outletCodes.length, end).every(blank) || end <= 1 + outletCodes.length) return null;
-  const items = list.map(({ text }) => text);
+  if (clean(lines[end].text) !== ">") return null;
+  if (kind !== "part-ii-line") {
+    const echo = lines[0];
+    if (echo.id !== scope.previousInput.id || !/^>\S/.test(clean(echo.text))
+      || !echo.runs.some(({ classes }) => classes.includes("Style_input"))) return null;
+    const response = lines.slice(1, end).map((line, index) => {
+      const block = paragraph(line, start + index + 1);
+      return { ...block, kind: kind === "office-arrived" && line.text === "Dr. Perelman's Office" ? "title" as const : block.kind,
+        text: block.kind === "spacer" ? "" : localizeFirstReviewLeaf(locale, kind, line.text) };
+    });
+    return [englishBlock("command", echo.text.slice(1), [start]), ...response];
+  }
+  const list = lines.slice(1, 1 + outlets.length);
+  if (lines[0].text !== communications || list.length !== outlets.length
+    || list.some(({ text }, index) => !text.trimEnd().endsWith(`(${outlets[index][0]})`))
+    || lines[1 + outlets.length]?.text !== outletInstruction
+    || !lines.slice(2 + outlets.length, end).every(blank) || end <= 1 + outlets.length) return null;
+  const canonicalItems = list.map(({ text }) => text);
+  const items = localizeStoryLeaves("part1.initial.outlets", canonicalItems, locale)
+    .map((item, index) => canonicalItems[index] === outlets[index][1] ? item : canonicalItems[index]);
+  const [instruction] = localizeStoryLeaves("part1.initial.outlets", [outletInstruction], locale);
   return [
-    paragraph(lines[0], start),
-    { ...englishBlock("list", items.join("\n"), list.map((_, index) => start + index + 1)), items, canonicalItems: items },
-    ...lines.slice(1 + outletCodes.length, end).map((line, index) => paragraph(line, start + 1 + outletCodes.length + index)),
+    { ...paragraph(lines[0], start), text: localizeStoryContent("part1.initial.communications", lines[0].text, locale) },
+    { ...englishBlock("list", canonicalItems.join("\n"), list.map((_, index) => start + index + 1)), items, canonicalItems, text: items.join("\n") },
+    { ...paragraph(lines[1 + list.length], start + 1 + list.length), text: instruction },
+    ...lines.slice(2 + list.length, end).map((line, index) => paragraph(line, start + 2 + list.length + index)),
   ];
 }
 
@@ -186,6 +229,17 @@ function bridgeFor(document: Document | null) {
 
 export function readLiveFirstReview(document: Document | null) {
   return bridgeFor(document)?.read() ?? null;
+}
+
+export function sendFirstReviewLine(
+  iframe: HTMLIFrameElement,
+  target: { document: Document; input: FirstReviewInput; signature: FirstReviewSignature },
+  command: string,
+  check: (frame: LiveReviewFrame, reserve: boolean) => boolean,
+) {
+  if (!iframe.isConnected || iframe.contentDocument !== target.document || target.input.kind !== "line") return false;
+  return bridgeFor(target.document)?.sendLine(target.document, target.input.id, command, (frame, reserve) =>
+    iframe.isConnected && iframe.contentDocument === target.document && firstReviewFrameMatches(frame, target) && check(frame, reserve)) ?? false;
 }
 
 // Host reparenting and React renders do not create new native targets.

@@ -1,3 +1,5 @@
+import type { FirstReviewKind } from "./first-review-presentation.ts";
+
 import { HOME_FURNISHINGS, HOME_LIVING_ROOM } from "./home-recording.ts";
 
 export type Locale = "en" | "ja";
@@ -16,6 +18,10 @@ const UI = {
     commandPlaceholder: "Type a command…",
     send: "SEND",
     continue: "Continue",
+    firstReviewHeading: "Recording review",
+    firstReviewAbort: "End Simulation",
+    firstReviewWait: "Wait 5 minutes",
+    firstReviewOffice: "Connect to Dr. Perelman’s office",
     pressAnyKey: "Press any key →",
     toggleCompanion: "Toggle companion",
     openPackage: "Open original package materials",
@@ -230,6 +236,10 @@ const UI = {
     commandPlaceholder: "英語でコマンドを入力…",
     send: "送信",
     continue: "続ける",
+    firstReviewHeading: "録画の審査",
+    firstReviewAbort: "シミュレーションを終了",
+    firstReviewWait: "5分待つ",
+    firstReviewOffice: "ペレルマン博士のオフィスに接続",
     pressAnyKey: "いずれかのキーを押す →",
     toggleCompanion: "ガイドの表示を切り替える",
     openPackage: "オリジナルの付属資料を開く",
@@ -1426,3 +1436,49 @@ for (const [room, commands, leaves] of TRANSIT_OBSERVED_STORY_CATALOG) {
 
 export const observedTransitLeafTranslation = (leaf: string, command: string, room: string) =>
   TRANSIT_OBSERVED_STORY_INDEX.get(`${room}\u0000${command.toUpperCase()}\u0000${leaf}`);
+
+// The first review projection supplies an accepted event before looking up an
+// exact English leaf. The catalog never participates in observing the result.
+const FIRST_REVIEW_LEAVES = {
+  "aborted": new Map([
+    ["Aborting to Communications Mode.", "通信モードに戻ります。"],
+    ["  -- SIMULATION TERMINATED --", "シミュレーション終了"],
+  ]),
+  "review-started": new Map([
+    ["A message begins coming over the message line: \"Perelman here. We see that you're out of Simulation Mode. We're about to start reviewing your recordings now. I'll let you know what the experts think. Talk to you soon.\"", "通信回線からメッセージが流れ始める。「ペレルマンだ。シミュレーション・モードから戻ったようだね。これから君の録画の審査を始める。専門家の意見が出たら知らせるよ。それじゃ、またあとで。」"],
+  ]),
+  "invited": new Map([
+    ["A message begins coming over the message line: \"PRISM, this is Perelman. Please come to my office, uh, activate the communication port there, uh, well, you know what I'm trying to say. As soon as possible, please.\"", "通信回線からメッセージが流れ始める。「PRISM、ペレルマンだ。私のオフィスに来てくれ。あー、その、そこの通信ポートを起動してくれ。ええと、まあ、言いたいことはわかるだろう。なるべく早く頼む。」"],
+  ]),
+  "success": new Map([
+    ["Perelman walks into the office and spots the active light on your communication unit immediately. \"Hello, PRISM,\" he says, sitting down at his desk. \"It looks like you beat me here. Give me a moment, please.\" He begins quickly jotting a few notes onto a pad.", "ペレルマンがオフィスに入ってくると、通信装置のランプが点灯しているのにすぐ気づく。「やあ、PRISM」と言いながら、彼は机に向かって腰を下ろす。「先に着いていたようだね。少し待ってくれ。」彼はメモ帳にさっと何かを書きつけ始める。"],
+    ["Perelman looks up, smiling. \"An excellent job, PRISM. We just finished viewing your recordings, and the experts were quite pleased.\" He pauses, as though realizing something for the first time. \"In fact, I thought they looked pretty good myself. I suppose this means the Plan'll get adopted.", "ペレルマンは笑顔で顔を上げる。「見事な仕事だったよ、PRISM。君の録画をちょうど見終わったところだ。専門家たちは大いに満足していた。」彼は今になって何かに気づいたように、ふと言葉を切る。「実を言うと、私もなかなかいいと思ったよ。これでプランは採用されそうだな。"],
+    ["\"What's next for you, I wonder? You're going to be a hero, you know. You'd probably get a call from the President congratulating you, except of course that he's against the Plan.\" Perelman notices a paper on his desk. \"Oh, apparently the Simulation Controller generated a lot of new data correlations while running your simulation. I'm not sure what the effect of that will be. Might make an even more accurate simulation possible.", "君はこれからどうするんだろうね。英雄になるんだよ。大統領がプランに反対していなければ、お祝いの電話がかかってきたかもしれないな。」ペレルマンは机の上の紙に目を留める。「おや、君のシミュレーションを実行している間に、シミュレーション・コントローラーがデータの新しい相関関係をいくつも生成したらしい。どんな影響が出るかはわからないが、もっと正確なシミュレーションができるかもしれない。"],
+    ["\"Well, I've got another meeting now, as usual. But once again, thanks for not letting me down.\" Perelman leaves.", "さて、いつものことだが、このあとまた会議なんだ。改めて、期待に応えてくれてありがとう。」ペレルマンは立ち去る。"],
+  ]),
+  "missing-transit": new Map([
+    ["Perelman looks up. \"PRISM. Uh, overall, a fine job in the simulation. I hate to be a noodge, but we just finished viewing the recordings, and there's one omission. Uh, let's see. Oh, right. Riding some form of public transportation. Could you, ah, go back into Simulation Mode and make that one additional recording?\"", "ペレルマンは顔を上げる。「PRISM。あー、シミュレーションでは全体としていい仕事をしてくれた。細かいことを言うようで悪いが、今しがた録画を見終わってね、一件だけ抜けていた。ええと、どれだったかな。ああ、そうだ。何らかの公共交通機関に乗ることだ。もう一度シミュレーション・モードに入って、ええと、その一件だけ録画してきてもらえるかな？」"],
+    ["Perelman walks into the office and spots the active light on your communication unit immediately. \"Hello, PRISM,\" he says, sitting down at his desk. \"It looks like you beat me here. Give me a moment, please.\" He begins quickly jotting a few notes onto a pad.", "ペレルマンがオフィスに入ってくると、通信装置のランプが点灯しているのにすぐ気づく。「やあ、PRISM」と言いながら、彼は机に向かって腰を下ろす。「先に着いていたようだね。少し待ってくれ。」彼はメモ帳にさっと何かを書きつけ始める。"],
+  ]),
+  "part-ii-quote": new Map([
+    ["                     \"Deep into that darkness peering,", "「その闇の奥を見つめ、"],
+    ["                           long I stood there, wondering, fearing,", "私は長いこと立ち尽くした。いぶかり、恐れ、"],
+    ["                      Doubting, dreaming dreams no mortal", "疑いながら、いまだ誰ひとり"],
+    ["                           ever dared to dream before.\"", "見る勇気を持たなかった夢を見ていた。」"],
+    ["                                        -- Edgar Allan Poe", "エドガー・アラン・ポー"],
+  ]),
+} satisfies Partial<Record<FirstReviewKind, ReadonlyMap<string, string>>>;
+
+const firstReviewLeaves: Partial<Record<FirstReviewKind, ReadonlyMap<string, string>>> = FIRST_REVIEW_LEAVES;
+
+export function localizeFirstReviewLeaf(locale: Locale, kind: FirstReviewKind, text: string) {
+  if (locale !== "ja") return text;
+  if (text === "[Hit \nany \nkey \nto \ncontinue.]" && (kind === "success" || kind === "part-ii-quote")) {
+    return localizeStoryTranscript("[Hit any key to continue.]", locale);
+  }
+  if (text === "Time passes..." && ["review-started", "invited", "office-arrived", "success", "missing-transit"].includes(kind)) {
+    return observedStoryLeafTranslation(text, locale, "WAIT")?.text ?? text;
+  }
+  if (kind === "office-arrived") return observedStoryLeafTranslation(text, locale, "PEOF")?.text ?? text;
+  return firstReviewLeaves[kind]?.get(text) ?? text;
+}

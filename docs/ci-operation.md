@@ -91,11 +91,14 @@ ForkのPRはfast検証まで行えるが、手動Fullはbase repository内のレ
 
 実測の正本は [T3最終Full](https://github.com/5gmt/mind-forever-voyaging/actions/runs/46299483694) と [Work受入記録](https://github.com/5gmt/mind-forever-voyaging/pull/134#pullrequestreview-6104721132)。旧Transit desktopは8件 / job33分27秒、全体36分02秒だった。PR #135の最終成功Full #46606624596では全体24分、全job経過時間合計9,133秒、最長Home desktopは21分13秒だった。Transit desktopは6件10分51秒、Actions群は2件13分04秒。単発の実測であり、将来の所要時間や課金額の保証ではない。
 
-95件を含むPlaywrightの全テストIDを各群の一覧と照合し、欠落・重複を拒否する。
+R4 では、従来の97件と追加三件を含む100件の Playwright ID を10群の一覧と照合し、欠落と重複を拒否する。
 全jobの上限は35分、Playwright全体25分、browser step28分。25分でPlaywrightが終了処理に入り、28分はその外側の制限となる。setupもjob時間に含まれるので、保存の猶予を常に7分保証する意味ではない。
 Matrixの `fail-fast` は無効。各自然経路は途中分割や保存状態からの再開をしない。個別ケースの上限への接近は群分配だけでは解決しない。PR #135の先行監査分担後、最終FullのGuided desktopは315.313秒 / 540秒だった。次の自然経路拡張でも余裕を測り直す。
 
-Owner承認（2026-11-30）の暫定例外として、desktop Actions録画正例 `actions records a complete Brownline ride (desktop)` の個別上限だけを660秒とする。同群の非録画負例は540秒のままで、本体の上限合計20分に対し25分globalまで5分の余裕を取る。setup・終了処理・実所要時間は最終Fullで確認する。他ケースや25 / 28 / 35分の枠、assertion、添付、retryは変更しない。自然経路の次の拡張前に重複監査の対応表を作り、構造改善後に540秒へ戻せるか実測で判定する。660秒への接近・超過が起きた場合は再延長で解決せず、[設計判断](./plans/ci-bounded-evidence.md)へ戻る。
+R4 は desktop Actions 録画正例 `actions records a complete Brownline ride (desktop)` の暫定上限を660秒から540秒に戻す。
+同群の非録画負例も540秒であり、個別上限の合計18分に対して25分の群上限まで7分を残す。
+処理と終了時の所要時間は [R4 の実測](first-review-acceptance.md) を参照する。
+余裕不足は Full の前に区間時間を添えて Work に戻す。
 
 グループ実行のreporterは期待されるcase一覧、完了結果、時間、retry、添付pathを逐次記録し、skip / retry / 期待された失敗もFull成功とは扱わない。テスト時間は保存を要求しないFullでもjob summaryに残す。通常の `npm run test:e2e` は従来の設定のまま。
 
@@ -168,7 +171,7 @@ Browser case durationsには実行時の個別timeoutと使用率を表示する
 
 [設計・保持する保証](plans/ci-bounded-evidence.md)の運用受入は[PR #135](https://github.com/5gmt/mind-forever-voyaging/pull/135)で完了した。最終head `5d2800be094c7cfbb2817c8478d85271e4140f8d` / base `e761b3422736fbfe700cb4ce96d130d7324f2319` の[Full #46606624596 / attempt 1](https://github.com/5gmt/mind-forever-voyaging/actions/runs/46606624596)は全13job・10群95件が成功。Workが同一attemptの全20 ZIP（599,680,508 bytes）の実取得とsize/digest/CRC、12,044元pathの全量復元、全6Home witnessと全Transit tailを含む内容監査を完了した。最大ZIPは127,378,278 bytes。独立Sol最終判定後、merge `a02d8fe80942ba2bc194236de52aa7e13b5781b8`、[merge後Fast](https://github.com/5gmt/mind-forever-voyaging/actions/runs/46657622417)も成功。これは既存受入記録の反映で、ここでの再監査ではない。
 
-全体24分、旧36分02秒から待ち時間約33.4%減、保存量約55.7%減。全job経過時間合計は9,430→9,133秒（約3.1%減）で、課金時間や無料枠残量の測定ではない。追加O1/O2や委譲拡大、成功済みFullの再実行は不要。Actions録画正例の660秒例外は維持中であり、[次期R4計画](plans/first-simulation-review.md)は評価tail追加時に540秒へ戻す案を実測検証する。今回の成功から新しい長経路の余裕を推定だけで保証しない。
+全体24分、旧36分02秒から待ち時間約33.4%減、保存量約55.7%減。全job経過時間合計は9,430→9,133秒（約3.1%減）で、課金時間や無料枠残量の測定ではない。追加O1/O2や委譲拡大、成功済みFullの再実行は不要。当時は Actions 録画正例に660秒の暫定例外があった。R4 の評価追加後の個別上限と区間時間は [初回評価の受入](first-review-acceptance.md) を参照する。
 
 長期的にはテスト別時間、元file / unique file / payloadのbyte数を比較する。群が20〜25分に近づくか、個別テストの上限に近づいたら原因を測る。群追加は待ち時間だけを改善し、総runner時間を減らさない。全自然経路の受入と個別境界回帰の責務を対応表に整理してから、先行経路の重複実行を減らす設計を別途審査する。
 

@@ -3,7 +3,7 @@
 /* eslint-disable @next/next/no-img-element -- the viewer presents archival scans at their natural proportions */
 
 import { FormEvent, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
-import { cinemaActionUiText, homeActionUiText, homeMapArrivalText, churchTalkHelp, cityHallTalkHelp, localizeSceneActionLabel, localizeSceneObjectName, localizeSimulationMapLabel, localizeSimulationPlace, mealActionUiText, navigationSteps, navigationUiText, packageInteractiveLocale, sceneActionsLocale, sceneActionUiText, uiText, type Locale } from "./localization";
+import { cinemaActionUiText, homeActionUiText, homeMapArrivalText, churchTalkHelp, cityHallTalkHelp, localizeSceneActionLabel, localizeSceneObjectName, localizeSimulationMapLabel, localizeSimulationPlace, mealActionUiText, navigationSteps, navigationUiText, packageInteractiveLocale, sceneActionsLocale, sceneActionUiText, uiText, type Locale, type UiKey } from "./localization";
 import type { WorldObject } from "./world-data";
 
 export type PackageItem = "map" | "decoder" | "manual";
@@ -100,6 +100,32 @@ export function TransitControls({ locale, level, commands, guidance, onCommand }
         <button key={command} type="button" className="transit-control" data-command={command} onClick={() => onCommand(command)}>{TRANSIT_ACTION_LABELS[command][locale]}</button>)}</div>
     </>}
     {guidance && <TransitGuidance locale={locale} />}
+  </section>;
+}
+
+const FIRST_REVIEW_ACTIONS = {
+  ABORT: "firstReviewAbort",
+  "WAIT FOR 5 MINUTES": "firstReviewWait",
+  PEOF: "firstReviewOffice",
+} as const satisfies Record<string, UiKey>;
+
+export type FirstReviewLineCommand = keyof typeof FIRST_REVIEW_ACTIONS;
+
+export function FirstReviewControls({ locale, level, commands, disabled, onCommand }: {
+  locale: Locale;
+  level: "guided" | "actions";
+  commands: readonly FirstReviewLineCommand[];
+  disabled: boolean;
+  onCommand: (command: FirstReviewLineCommand) => void;
+}) {
+  const heading = uiText(locale, "firstReviewHeading");
+  return <section className="first-review-controls" lang={locale} aria-label={heading}>
+    <h2 className="section-kicker">{heading}</h2>
+    <p>{cinemaActionUiText(locale, level === "guided" ? "guidedInstruction" : "actionsInstruction")}</p>
+    <div className="transit-actions">{commands.map((command) =>
+      <button key={command} type="button" disabled={disabled} onClick={() => onCommand(command)}>
+        {uiText(locale, FIRST_REVIEW_ACTIONS[command])}
+      </button>)}</div>
   </section>;
 }
 

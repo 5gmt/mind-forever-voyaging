@@ -133,11 +133,11 @@ test("preserves the historical source and derives modern context from it", async
   assert.doesNotMatch(shell, /setIntroOpen\(!hasVisited\)/);
   assert.doesNotMatch(shell, /localStorage\.getItem\("amfv:(?:designation|modes|years|discoveries)"\)/);
   assert.match(shell, /const simulationInvitationSeen = qaEnabled[\s\S]*programming team has finished entering the parameters for the plan/);
-  assert.match(shell, /const simulationReady = simulationInvitationSeen && mode === "Communications Mode" && phase !== "witness" && phase !== "lockdown"/);
+  assert.match(shell, /const simulationReady = simulationInvitationSeen && !reviewLineTarget && mode === "Communications Mode" && phase !== "witness" && phase !== "lockdown"/);
   assert.doesNotMatch(shell, /const simulationReady = discovery\.simulationCleared/);
   assert.match(shell, /Simulation Controller ready/);
   assert.match(shell, /Begin the final voyage/);
-  assert.match(shell, /const nextMode = freshCanonicalOpening \? null : detectMode/);
+  assert.match(shell, /const nextMode = freshCanonicalOpening \|\| reviewChapterScreen \? null : confirmedReviewMode \?\? detectMode/);
   assert.match(shell, /actorAppearsPresent/);
   assert.match(shell, /actorHasDeparted/);
   assert.doesNotMatch(shell, /object\.initialLocation === "LOCAL-GLOBALS" && !object\.id\.endsWith/);
@@ -221,7 +221,7 @@ test("localizes only presentation while preserving raw English mechanics", async
     readFile(new URL("../public/amfv-r79-s851122.z4", import.meta.url)),
   ]);
   assert.match(shell, /progressFromTranscript\(freshCanonicalOpening \? EMPTY_DISCOVERY : previous, nextTranscript\)/);
-  assert.match(shell, /projectPresentationHistory\(presentationState\.history, locale\)/);
+  assert.match(shell, /projectPresentationHistory\(presentationState\.history, locale, (?:[^)]+)\)/);
   assert.match(shell, /reconcilePresentationHistory\(previousPresentation\.history, nextPresentation/);
   assert.match(shell, /event\.data\.type === "command"[\s\S]*\^restore\$[\s\S]*setPresentationState\(\{ history: \[\], recovering: true \}\)/i);
   assert.match(shell, /const ready = event\.data\.acceptsInput === true/);
@@ -521,7 +521,7 @@ test("builds the opening presentation from Parchment BufferLine bridge data", as
   assert.equal(blocks?.[2].attribution, "-- William Marsden");
   assert.match(blocks?.[4].text || "", /いずれかのキーを押して/);
 
-  assert.match(shell, /projectPresentationHistory\(presentationState\.history, locale\)/);
+  assert.match(shell, /projectPresentationHistory\(presentationState\.history, locale, (?:[^)]+)\)/);
   assert.match(shell, /className="story-presentation-heading"/);
   assert.match(shell, /className="story-presentation-quote"/);
   assert.match(shell, /className="story-presentation-prompt"/);
@@ -3536,17 +3536,13 @@ test("preserves both first review character-input boundaries", async () => {
   }
 });
 
-const firstReviewTurns = async () => {
-  const { sessions } = await readFirstReviewFixture();
-  const { steps } = sessions[0].review;
-  const [before, ...continuations] = steps.slice(-4);
-  return [before.observation.presentation, ...continuations.map((step, index) => {
+const firstReviewTurn = (step, kind) => {
     const { presentation, status, inputId, inputKind } = step.observation;
     const lines = [...(step.echo ? [step.echo] : []), ...step.response];
     return {
       presentation,
       scope: {
-        kind: ["success", "part-ii-quote", "part-ii-line"][index],
+        kind,
         input: { session: 1, id: inputId, kind: inputKind },
         previousInput: { session: 1, id: step.request.inputId, kind: step.request.kind },
         signature: {
@@ -3556,8 +3552,78 @@ const firstReviewTurns = async () => {
         },
       },
     };
-  })];
 };
+
+const firstReviewTurns = async () => {
+  const { sessions } = await readFirstReviewFixture();
+  const { steps } = sessions[0].review;
+  const [before, ...continuations] = steps.slice(-4);
+  return [before.observation.presentation, ...continuations.map((step, index) =>
+    firstReviewTurn(step, ["success", "part-ii-quote", "part-ii-line"][index]))];
+};
+
+test("first review copy respects event and input kind", async () => {
+  const { projectFirstReview, projectFirstReviewLine } = await import("../app/first-review-presentation.ts");
+  const { sessions, probes } = await readFirstReviewFixture();
+  const [successSteps, , missingSteps] = sessions.map(({ review }) => review.steps);
+  const cases = [
+    [successSteps[0], "aborted", "シミュレーション終了"],
+    [successSteps[1], "review-started", /これから君の録画の審査を始める/],
+    ...successSteps.slice(2, 21).map((step) => [step, "review-started", "時間が過ぎていく……"]),
+    [successSteps[21], "invited", /私のオフィスに来てくれ/],
+    [successSteps[22], "office-arrived", "ペレルマン博士のオフィス"],
+    [successSteps[23], "office-arrived", "時間が過ぎていく……"],
+    [successSteps[24], "success", /見事な仕事だったよ/],
+    [missingSteps[24], "missing-transit", /その一件だけ録画してきてもらえるかな/],
+    [successSteps[25], "part-ii-quote", /「その闇の奥を見つめ、/],
+    [successSteps[26], "part-ii-line", /PRISMプロジェクト管制センター \(PPCC\)/],
+  ];
+  const project = ({ presentation, scope }, locale) => projectFirstReview(presentation, scope, locale)?.blocks
+    ?? projectFirstReviewLine(presentation, scope, locale);
+  let history = reconcilePresentationHistory([], sessions[0].observations.at(-1).presentation).history;
+  assert.equal(history.length, 1);
+  for (const [step, kind, expected] of cases) {
+    const turn = firstReviewTurn(step, kind);
+    const ja = project(turn, "ja");
+    const en = project(turn, "en");
+    const matches = typeof expected === "string" ? (text) => text === expected : (text) => expected.test(text);
+    assert.ok(ja?.some(({ text }) => matches(text)), `approved translation for ${kind}`);
+    assert.ok(en?.every(({ text }) => !matches(text)), `English for ${kind}`);
+    assert.deepEqual(ja.map(({ sourceLines }) => sourceLines), en.map(({ sourceLines }) => sourceLines));
+    assert.deepEqual(ja.flatMap(({ kind, sourceLines }) => kind === "spacer" ? sourceLines : []),
+      step.response.filter(({ classes }) => classes.includes("BlankPara")).map(({ id }) => turn.presentation.lines.findIndex((line) => line.id === id)));
+    assert.deepEqual(ja.filter(({ kind }) => kind === "command").map(({ text }) => text), step.echo ? [step.request.value] : []);
+    const wrongKind = turn.scope.input.kind === "char" ? "line" : "char";
+    assert.equal(project({ ...turn, scope: { ...turn.scope, input: { ...turn.scope.input, kind: wrongKind } } }, "ja"), null);
+    if (kind !== "missing-transit") {
+      const reconciled = reconcilePresentationHistory(history, turn.presentation, { firstReview: turn.scope });
+      assert.equal(reconciled.representable, true, kind);
+      history = reconciled.history;
+    }
+  }
+
+  const earlyStart = firstReviewTurn(probes[1].review.steps[1], "review-started");
+  const earlyEnglish = probes[1].review.steps[1].response[2].text;
+  assert.ok(project(earlyStart, "ja").some(({ text }) => text === earlyEnglish));
+
+  const altered = structuredClone(firstReviewTurn(successSteps[24], "success"));
+  const canonical = successSteps[24].response[4];
+  const newText = `${canonical.text} Unobserved sentence.`;
+  altered.presentation.lines.find(({ id }) => id === canonical.id).text = newText;
+  altered.scope.signature.lines.find(({ id }) => id === canonical.id).text = newText;
+  assert.ok(project(altered, "ja").some(({ text }) => text === newText));
+  assert.equal(project({ ...altered, scope: { ...altered.scope, kind: "missing-transit" } }, "ja"), null);
+
+  const [evaluation, poem, communications] = projectPresentationHistory(history, "ja").slice(-3).map(({ blocks }) => blocks);
+  assert.equal(evaluation.at(-1).text, "［いずれかのキーを押して続けてください。］");
+  assert.equal(poem.at(-1).text, evaluation.at(-1).text);
+  const stanza = poem.find(({ kind }) => kind === "quote");
+  assert.equal(stanza.text.split("\n").length, 4);
+  assert.equal(stanza.attribution, "エドガー・アラン・ポー");
+  assert.equal(stanza.canonicalAttribution, "-- Edgar Allan Poe");
+  assert.equal(communications[1].items.length, 6);
+  assert.deepEqual(communications[1].canonicalItems, successSteps[26].response.slice(1, 7).map(({ text }) => text));
+});
 
 test("review character turns do not reset opening history", async () => {
   const opening = JSON.parse(await readFile(new URL("./fixtures/parchment-opening-payload.json", import.meta.url), "utf8")).presentation;
@@ -3572,7 +3638,7 @@ test("review character turns do not reset opening history", async () => {
   assert.deepEqual(result.history.slice(0, original.length), original);
   const japanese = projectPresentationHistory(result.history, "ja");
   const english = projectPresentationHistory(result.history, "en");
-  assert.deepEqual(japanese.slice(-3), english.slice(-3));
+  assert.deepEqual(japanese.slice(-3).map(({ entryId }) => entryId), english.slice(-3).map(({ entryId }) => entryId));
   assert.deepEqual(projectPresentationHistory(result.history, "ja"), japanese);
   const [evaluation, poem, communications] = english.slice(-3).map(({ blocks }) => blocks);
   assert.equal(evaluation.filter(({ kind }) => kind === "command").length, 1);
@@ -3626,4 +3692,119 @@ test("review continuation preserves identities and rejects conflicting duplicate
   const complete = add(quoted, line).history;
   assert.equal(complete.length, 4);
   assert.deepEqual(reconcilePresentationHistory(complete, line.presentation), { history: complete, representable: false });
+});
+
+const firstReviewFrame = (observation, eligibleFirst2041 = false, session = 1) => ({
+  type: "stable", session, eligibleFirst2041,
+  inputKind: observation.inputKind,
+  statusText: observation.bridgeStatusText ?? observation.statusText,
+  presentation: observation.presentation,
+});
+
+test("first review observes canonical results independently of the auxiliary checklist", async () => {
+  const { initializeFirstReview, observeFirstReview, availableFirstReviewActions } =
+    await import("../app/first-review-observation.ts");
+  const { sessions } = await readFirstReviewFixture();
+  for (const [index, { observations, review }] of sessions.entries()) {
+    const observe = (state, step) => observeFirstReview(state, firstReviewFrame(step.observation));
+    let state = initializeFirstReview(1);
+    const simulation = observations.slice(observations.findIndex(({ bridgeStatusText }) => /Date:.*2041/i.test(bridgeStatusText))).filter(({ bridgeStatusText }) => /Mode:\s*Simulation Mode/i.test(bridgeStatusText));
+    assert.ok(simulation.some(({ bridgeStatusText }) => /\(recording\)/i.test(bridgeStatusText)));
+    for (const observation of simulation) {
+      const observed = observeFirstReview(state, firstReviewFrame(observation, true));
+      assert.equal(observed.event, null);
+      state = observed.state;
+      assert.deepEqual(availableFirstReviewActions(state), ["ABORT"]);
+    }
+    for (const [stepIndex, step] of review.steps.entries()) {
+      const result = observe(state, step);
+      state = result.state;
+      const expected = ["aborted", "review-started", ...Array(19).fill("review-started"), "invited", "office-arrived", "office-arrived",
+        ...(index === 2 ? ["missing-transit"] : ["success", "part-ii-quote", "part-ii-line"])][stepIndex];
+      assert.equal(result.event?.kind, expected, `session ${index}, response ${stepIndex}`);
+      assert.deepEqual(result.event.previousInput, { session: 1, id: step.request.inputId, kind: step.request.kind });
+      assert.deepEqual(result.event.input, { session: 1, id: step.observation.inputId, kind: step.observation.inputKind });
+      assert.deepEqual(result.event.sourceLines.map((line) => step.observation.presentation.lines[line]),
+        [...(step.echo ? [step.echo] : []), ...step.response]);
+      const actions = expected === "invited" ? ["WAIT FOR 5 MINUTES", "PEOF"]
+        : ["success", "part-ii-quote"].includes(expected) ? ["Space"]
+          : ["missing-transit", "part-ii-line"].includes(expected) ? [] : ["WAIT FOR 5 MINUTES"];
+      assert.deepEqual(availableFirstReviewActions(state), actions);
+    }
+    assert.equal(state.context.kind, "finished");
+    assert.equal(state.context.final.kind, index === 2 ? "missing-transit" : "part-ii-line");
+    assert.deepEqual(observe(state, review.steps[21]), { state, event: null });
+    assert.equal(observe(state, review.steps.at(-1)).event.kind, state.context.final.kind);
+  }
+});
+
+test("first review scope expires on ambiguous recovery and later phases", async () => {
+  const { initializeFirstReview, observeFirstReview, availableFirstReviewActions } =
+    await import("../app/first-review-observation.ts");
+  const { sessions, probes } = await readFirstReviewFixture();
+  const { observations, review: { steps } } = sessions[0];
+  const observe = (state, observation, eligible = false) => observeFirstReview(state, firstReviewFrame(observation, eligible));
+  const initial = observe(initializeFirstReview(1), observations.at(-1), true).state;
+  const advance = (state, step) => observe(state, step.observation).state;
+  const invited = steps.slice(0, 22).reduce(advance, initial);
+  const invitation = steps[21];
+  assert.deepEqual(invited.context.invitation, {
+    lineId: invitation.response[2].id,
+    target: { session: 1, id: invitation.observation.inputId, kind: "line" },
+    previousInput: { session: 1, id: invitation.request.inputId, kind: "line" },
+  });
+  const pending = observeFirstReview(invited, { type: "pending", session: 1 }).state;
+  assert.deepEqual(availableFirstReviewActions(pending), []);
+  assert.deepEqual(observe(pending, steps[20].observation), { state: pending, event: null });
+  const rebased = structuredClone(invitation.observation);
+  rebased.presentation.lines.unshift(observations.at(-1).presentation.lines[0]);
+  rebased.presentation.terminalLine++;
+  rebased.presentation.activeInput.line++;
+  rebased.bridgeStatusText = rebased.bridgeStatusText.replace("5:29AM", "5:30AM");
+  const duplicate = observe(pending, rebased);
+  assert.equal(duplicate.event.kind, "invited");
+  assert.deepEqual(duplicate.event.sourceLines, [1, 2, 3, 4, 5, 6]);
+  assert.deepEqual(availableFirstReviewActions(duplicate.state), ["WAIT FOR 5 MINUTES", "PEOF"]);
+  const submission = { action: "PEOF", target: invited.context.invitation.target };
+  const submitted = observeFirstReview(invited, { type: "pending", session: 1, submission }).state;
+  assert.deepEqual(observeFirstReview(submitted, { type: "pending", session: 1 }).state.context.availability,
+    { kind: "pending", submission });
+  assert.deepEqual(observe(submitted, rebased), { state: submitted, event: null });
+  const office = advance(submitted, steps[22]);
+  assert.deepEqual(availableFirstReviewActions(office), ["WAIT FOR 5 MINUTES"]);
+  assert.deepEqual(observe(office, rebased), { state: office, event: null });
+
+  const conflict = structuredClone(rebased);
+  conflict.presentation.lines[3].runs[0].text = "Different invitation run";
+  const beforeQuote = steps.slice(22, 25).reduce(advance, invited);
+  const noAttribution = structuredClone(steps[25].observation);
+  noAttribution.presentation.lines[7].text = "";
+  const wrongChapter = { ...steps[25].observation, bridgeStatusText: "* PART III *" };
+  const missing = { ...invitation.observation, presentation: null };
+  const refused = structuredClone(steps[0].observation);
+  refused.presentation.lines[1].text = "ERROR: Not currently simulating.";
+  for (const result of [
+    observe(invited, conflict), observe(invited, missing), observe(beforeQuote, noAttribution), observe(beforeQuote, wrongChapter),
+    observe(initial, refused),
+    observe(office, { ...observations.at(-2), presentation: structuredClone(observations.at(-2).presentation) }),
+    ...["busy-rejected", "restore", "unknown-reconnect", "target-changed"].map((reason) =>
+      observeFirstReview(invited, { type: "invalidate", session: 1, reason })),
+  ]) {
+    assert.equal(result.event, null);
+    assert.equal(result.state.context.kind, "invalidated");
+    assert.deepEqual(availableFirstReviewActions(result.state), []);
+    assert.deepEqual(observe(result.state, invitation.observation), { state: result.state, event: null });
+  }
+  const many = probes.find(({ kind }) => kind === "many-missing");
+  const early = observe(initializeFirstReview(1), many.observations.at(-1), true).state;
+  const unsupported = many.review.steps.reduce(advance, early);
+  assert.deepEqual(unsupported.context, { kind: "invalidated", reason: "unsupported-result" });
+  const unarmed = observe(initializeFirstReview(1), probes[0].review.steps[0].observation);
+  assert.equal(unarmed.event, null);
+  assert.deepEqual(availableFirstReviewActions(unarmed.state), []);
+  const fresh = observeFirstReview(office, { type: "reset", session: 2, reason: "opening-restart" }).state;
+  assert.equal(fresh.accepted.size, 0);
+  assert.deepEqual(observe(fresh, observations.at(-1), true), { state: fresh, event: null });
+  const current = observeFirstReview(fresh, firstReviewFrame(observations.at(-1), true, 2)).state;
+  assert.deepEqual(availableFirstReviewActions(current), ["ABORT"]);
 });
