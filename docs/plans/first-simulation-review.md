@@ -1,6 +1,6 @@
 # 初回Simulationの正式評価とPart II冒頭への移行計画
 
-> 状態: 計画レビュー待ち。実装開始は独立Solによる計画PRの採択・merge後。
+> 状態: [計画 PR #140](https://github.com/5gmt/mind-forever-voyaging/pull/140) は独立 Sol の採択後に merge 済み。R1 の実測と採取実装を Sol が受け入れ、Work が文字入力と審査状態の設計を採択した。契約の反映差分は Sol の確認待ち。 [Sol の通常レビュー](https://github.com/5gmt/mind-forever-voyaging/pull/141#pullrequestreview-6140727736) [Work の設計判断](https://github.com/5gmt/mind-forever-voyaging/pull/141#pullrequestreview-6142856614)
 >
 > 実装担当: Codex Cloud。実装時は `superpowers:executing-plans` に沿って各タスクの検証とPRを分ける。通常PRは独立Chat Sol、R4の最終受入はAstra / ChatGPT Work。
 >
@@ -57,13 +57,26 @@
 
 初回Simulationを実際に終えたこと、審査開始・呼出し・評価結果、char停止、Part II冒頭は別の観測として扱う。既存の `InitialSimulationState.complete` は「初回の範囲を出た」ことを示すもので、正式達成には流用しない。local checklist、送信意図、地名、経過時間だけで成功を推定しない。
 
-R1は新しいraw turn / status / active inputと観測済みsession文脈から、有限の認識・保持・失効表を作る。ABORT拒否、busy、古い通知、欠落/遅延/矛盾、同一IDの相反する内容、別chapter、RESTORE不明時は該当する支援と新規翻訳scopeを無効にする。新規sessionと明確なrestartで初期化し、localeやpanel操作では進行させない。
+R1 は raw turn、status、active input と受理済みのセッション文脈を観測契約に定める。
+通常の処理待ちでは送信を止め、直前に受理した段階と入力を保持する。
+実際の busy 拒否、安定報告の欠落や矛盾、RESTORE や未知の再接続では該当する支援と新規翻訳 scope を失効させる。
+一致する古い入力の再報告は無視する。
+同じ世代で受理した ABORT を起点に審査文脈を引き継ぎ、引用時に Grid から mode/year が消えても段階を維持する。
+最初の Part II line の scope を保存したら、審査の支援を終了する。
 
 R2は冒頭のWilliam Marsden引用を持つ既存openingだけをrestart判定に使い、新しいchar projectionの成功をopeningの証拠にしない。受理済みの履歴とその時点のscopeを保持する。char1→char2→lineで古いcommand echoを重複表示せず、継続の入力を偽の英語commandとして履歴へ追加しない。識別不能時はcanonicalへ退避し、正しい既存履歴を別時点の本文で書き換えない。
 
-文字入力時はline formの送信や移動支援を無効にし、観測したlive promptへ明示操作1回につきnative characterを1回だけ送る。二つの停止を1回の操作で飛び越さない。パネル・locale・再描画・二重報告は入力を送らない。promptの再利用やID衝突が実測で判明したら、R1でidentity契約を解決するまでR2を始めない。
+文字入力時は line form と移動支援を止める。
+R2 は二つの対象 char に限り、確定した Document、世代、terminal ID、kind、段階と署名を送信直前に live v3 presentation と照合する。
+予約から対象の native input へ Space を一回送るまでを一つの同期処理に閉じる。
+同じ世代で消費した ID は再送せず、宛先が変わった場合は原作の表示と操作へ戻す。
+panel、locale、再描画や同一入力の再報告は入力を送らない。
 
-R1が固定するインターフェースは、(a)生観測のevent/scope型とunknown/reset、(b)二つのchar画面の識別・sourceLines・重複排除、(c)historyのopening判定とrecovery、(d)送信する実command/characterとUI条件。型名と関数のsignatureは同じ `docs/first-review-boundary.md` でR2/R4に渡す。一般的なchapter engineや新bridge protocolは本計画に含めない。既存bridgeだけでは識別できなければWorkの設計判断に戻す。
+R1 は観測型、二つの char の識別と重複排除、履歴と recovery、同期送信のインターフェースを R2/R4 に渡す。
+`sourceLines` は受理した各 presentation で行 ID から計算する。
+R2 は同期 adapter と英語での構造、R3 は実測した原文の文案、R4 は production 観測と文案の統合を担当する。
+v3 の観測形式と既存 message protocol を維持する。
+非同期 protocol や受入保証の変更が必要になった場合は Work の設計判断に戻す。 [境界契約](../first-review-boundary.md)
 
 ## 自然経路とCIの構成
 
@@ -125,23 +138,27 @@ flowchart TB
 
 **Consumes:** Transitの採択fixtureとcapture手順、PR #135のCI契約、本書。**Produces:** 正式成功2 fresh sessions（フォームと現行assisted UIを使うもの）、交通だけ非録画の不足1 fresh session、必要な短い別probes、partial failure保存、R2/R4が共有する観測・char・history契約、R3のexact English根拠。
 
-- [ ] sourceを読み、ABORT→審査開始/呼出し→PEOF→評価→文字入力2回→最初の通常lineという候補をcaptureする。WAITは既存parserが受ける有限単位とし、仮上限は30回・合計150 game minutes。呼出しが出たら長く待たずPEOFへ進む。上限は採取の停止条件であり、UIの予測時計にはしない。
-- [ ] 2成功と1不足を独立fresh sessionで採る。positiveは既存136入力、negativeは既存135入力を保持。何を不足と報告したかを保存し、9/9から成功を仮定しない。formal success不成立時は残りの成功採取とR2/R3を止め、失敗evidence-only PRとしてWork判断を求める。
-- [ ] line→char→char→line、二つの文字入力の実ID、Grid/Bufferのclearと再配置、本文・quote・attribution・prompt、echoと未完了WAIT、native character、最終mode/part/inputを記録。旧line専用collectorでcharを取り落とさない。
-- [ ] Unit `retains first review success and missing-transit evidence` と `preserves both first review character-input boundaries` で実fixtureのprefix・要求・境界・不足を固定しRED→GREENを示す。開始前abortや不足多数は短いprobeでraw拒否/fallbackを調べ、全不足経路を増やさない。
-- [ ] `docs/first-review-boundary.md` に必須/optional/fallbackの原文と適用表、型/signature、二つのcharの履歴設計、UI送信規則、未知/再入場/RESTOREの失効表、prefix/tailの時間を確定する。既存2a+2bでの限定構造試験を制御browserで行い、自然採取と区別する。
+R1 の [実測と証拠](../first-review-runtime-evidence.md) および [文字入力と履歴の契約](../first-review-boundary.md) を参照。
+[Work の採択](https://github.com/5gmt/mind-forever-voyaging/pull/141#pullrequestreview-6142856614) を受け、同期送信と処理待ちの遷移を契約に反映した。
+Sol の差分確認と現行 head/base の最終 Full、readiness を経て R1 を merge する。
+
+- [x] sourceを読み、ABORT→審査開始/呼出し→PEOF→評価→文字入力2回→最初の通常lineという候補をcaptureする。WAITは既存parserが受ける有限単位とし、仮上限は30回・合計150 game minutes。呼出しが出たら長く待たずPEOFへ進む。上限は採取の停止条件であり、UIの予測時計にはしない。
+- [x] 2成功と1不足を独立fresh sessionで採る。positiveは既存136入力、negativeは既存135入力を保持。何を不足と報告したかを保存し、9/9から成功を仮定しない。formal success不成立時は残りの成功採取とR2/R3を止め、失敗evidence-only PRとしてWork判断を求める。
+- [x] line→char→char→line、二つの文字入力の実ID、Grid/Bufferのclearと再配置、本文・quote・attribution・prompt、echoと未完了WAIT、native character、最終mode/part/inputを記録。旧line専用collectorでcharを取り落とさない。
+- [x] Unit `retains first review success and missing-transit evidence` と `preserves both first review character-input boundaries` で実fixtureのprefix・要求・境界・不足を固定しRED→GREENを示す。開始前abortや不足多数は短いprobeでraw拒否/fallbackを調べ、全不足経路を増やさない。
+- [x] `docs/first-review-boundary.md` に必須/optional/fallbackの原文と適用表、型/signature、二つのcharの履歴設計、UI送信規則、未知/再入場/RESTOREの失効表、prefix/tailの時間を確定する。既存2a+2bでの限定構造試験を制御browserで行い、自然採取と区別する。
 - [ ] lint / tsc / npm test / checksum、fixture対応・リンク・diffを確認。Solの通常レビューに加え、**新しいchar/history境界だけはWorkの設計採択**を得る。これはR2以降の開始条件。最終Full/readiness後にmergeし、失敗証拠のmergeだけではR1を完了にしない。
 
 ### R2: 二つの文字入力画面と履歴の限定対応
 
-**Files:** Create `app/first-review-presentation.ts`, `tests/e2e/first-review-presentation.spec.ts`。Modify `app/story-presentation.ts`, `app/presentation-history.ts`, `app/PrismEdition.tsx` と必要最小限のhost/CSS、`tests/rendered-html.test.mjs`、境界文書、plan/status。
+**Files:** Create `app/first-review-presentation.ts`, `tests/e2e/first-review-presentation.spec.ts`。Modify `app/story-presentation.ts`, `app/presentation-history.ts`, `app/PrismEdition.tsx`, `public/player-bridge.js` の対象 char 向け同期 adapter と必要最小限の host/CSS、`tests/rendered-html.test.mjs`、境界文書、plan/status。
 
 **Consumes:** Work採択済みR1のfixture、型/signature、stage/identity契約。**Produces:** 評価charとPart II引用charの限定projection、opening/restartとの区別、line復帰、English-onlyで成立する構造・入力・history保証。R3未承認の日本語を仮採用しない。
 
 - [ ] Unit `review character turns do not reset opening history`、`review continuation preserves identities and rejects conflicting duplicates` を追加。冒頭だけは従来のrestart/初期化、評価charは既存history保持、rolling-prefix enrichmentと矛盾する同一IDを分ける。
 - [ ] R1が確定した二つのstageだけに限定し、原文全量・sourceLines・blank・引用の改行/帰属・promptを保持する。構造を一般化して全charや全chapterを受理しない。翻訳前の原文で検証できる独立単位として実装する。
-- [ ] 短いChromium2件 `first-review character history boundaries` / `first-review character input and recovery` を追加。locale、再描画、遅延/重複、二重click、native key、host再接続、欠損fallback、char→line、opening回帰、owner/inertを実DOMで検証する。
-- [ ] 対象回帰、lint / tsc / npm test / checksum、全件列挙を確認。SolがR1契約との差分をレビューし、通常Full/readiness後にmerge。新しい観測方式やGrid rendererが必要なら実装を拡大せずWorkへ戻す。
+- [ ] 短い実 Chromium 2 件 `first-review character history boundaries` / `first-review character input and recovery` を追加する。履歴側では locale、再描画、prefix の追加時の sourceLines、opening、二つの Buffer clear、WAIT echo 一回分、owner/inert を検証する。入力側では固定済みの対象に先行する native key、二重 click とキー repeat、処理待ちと消費済み ID への遅い報告、同一 Document の host 再接続、Document 交換、欠損 fallback、二つ目の char と line 復帰を検証する。古い操作が後続入力を消費しないことを実 adapter で示す。
+- [ ] 対象回帰、lint / tsc / npm test / checksum、全件列挙を確認。SolがR1契約との差分をレビューし、通常Full/readiness後にmerge。同期 adapter で保証できない場合や、非同期 protocol または受入保証の変更が必要な場合は Work へ戻す。
 
 ### R3: 帰還・正式評価・章冒頭の英日文案
 
@@ -156,14 +173,14 @@ flowchart TB
 
 ### R4: 正式評価の統合とmilestone最終受入
 
-**Files:** Create `app/first-review-observation.ts`, `tests/e2e/first-review-acceptance.ts`, `tests/e2e/first-review-boundaries.spec.ts`, `docs/first-review-acceptance.md`。Modify `app/localization.ts`, `app/story-presentation.ts`, `app/presentation-history.ts`, `app/PrismEdition.tsx` / `app/StoryTools.tsx`、Transit helperと既存3spec、必要なunit/CI policy、AGENTS/CI運用/plan/status。新しい観測moduleとR2のprojectionの接点はR1で固定する。
+**Files:** Create `app/first-review-observation.ts`, `tests/e2e/first-review-acceptance.ts`, `tests/e2e/first-review-boundaries.spec.ts`, `docs/first-review-acceptance.md`。Modify `app/localization.ts`, `app/story-presentation.ts`, `app/presentation-history.ts`, `app/PrismEdition.tsx` / `app/StoryTools.tsx`、Transit helperと既存3spec、必要なunit/CI policy、AGENTS/CI運用/plan/status。R1 の型に沿う観測を R4 で実装し、R2 の projection と同期送信へ接続する。
 
 **Consumes:** R1契約、R2の構造・履歴・input、R3承認文案、既存live contextと95ケース。**Produces:** boundedな帰還・評価copy/UI、6正式成功と1正式不足の自然経路、3短い境界回帰、全証拠索引と完了roll-up。
 
 - [ ] Unitで `first review observes canonical results independently of the auxiliary checklist`、`first review scope expires on ambiguous recovery and later phases`、`first review copy respects event and input kind` の失敗を先に確認する。raw観測以外から成功を作らない。
-- [ ] 初回終了のsession scopeと採択eventを接続し、R3のexact-leafと操作を表示する。historyの当時のscopeとunknownの英語を維持。line入力復帰後のPart IIの未承認UI・Simulation入口等を日本語の初回scopeへ巻き込まない。
+- [ ] 初回 2041 年の安定入力から ABORT 応答を経て審査文脈を継承し、通知、live target、直前の受理済み入力を結ぶ。処理待ちと失効を分け、実測した suffix と入力から event を生成する。英語の fallback と観測時の履歴 scope を維持し、最初の Part II line を受理した時点で初回審査の支援を終了する。
 - [ ] 既存7自然caseのT3証拠を終えた後にlive contextを返し、評価tailを接続する。既存95のidentity・assertion・六つのHome witness・D1–D3保持集合を比較する。Actions録画正例の上限はこの変更で540秒へ戻し、同じheadの実測で確認する。
-- [ ] 短い3ケース `first-review observation boundaries` / `first-review assisted controls` / `first-review phase and recovery fallback` を追加。duplicate/missing/contradictory、8/9不足、stale invitation、busy/char中のline送信抑止、Guided draft・Actions一回送信、Classic支援なし、locale往復、QA/RESTORE不明/再入場/他chapterを固定する。
+- [ ] 短い3ケース `first-review observation boundaries` / `first-review assisted controls` / `first-review phase and recovery fallback` を追加。処理待ちと実 busy 拒否、同じ ID の矛盾、欠落と既知の古い通知、8/9 の不足、char 中の line 送信抑止、Guided の下書きと Actions の一回送信、Classic、locale、QA、RESTORE 不明、再入場、別章を固定する。
 - [ ] 各自然caseで本書のsettled checkpointと要求列を記録する。negativeを成功へ直さずPart Iで止める。Guided/Actions/narrowの区間時間、個別上限使用率、群時間の見込みを確認し、余裕不足はFull前にWorkへ戻す。
 - [ ] lint / tsc / npm test / checksum、短い回帰、影響する自然経路、CI制御と完全分配を確認し、ローカルFullを一律に重ねない。受入対応表・正確なcase/path・保持と委譲の一覧・失敗/未検証事項をまとめる。
 - [ ] Sol通常レビュー後、最終head/current baseで証拠付きFullを1回行う。Workが全体受入・全10群の全量復元と内容監査を行い、readiness / behind=0 / mergeableでmerge。merge後Fast、#29報告、R4 closeを行う。最終CI/merge SHAはPRレビュー記録を正本にし、自己参照commitでFullを無効にしない。
