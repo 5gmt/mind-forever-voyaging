@@ -242,10 +242,16 @@ for (const viewport of ["desktop", "narrow"] as const) for (const controls of ["
 
     const firstRecordBlockCount = await presentation.locator(".story-presentation-content > *").count();
     if (controls !== "classic") {
-      const actions = page.locator(".quick-actions").filter({ has: page.getByRole("button", { name: "持ち物" }) });
+      const mainControls = page.getByRole("region", { name: "ストーリー操作", exact: true });
+      const actions = mainControls.locator(".quick-actions").filter({ has: page.getByRole("button", { name: "持ち物" }) });
       await expect(actions.getByRole("button", { name: "持ち物" })).toBeVisible();
       await expect(actions.getByRole("button", { name: "待つ" })).toBeVisible();
-      await expect(actions.getByRole("button", { name: "中止" })).toBeVisible();
+      const review = actions.getByRole("region", { name: "録画の審査", exact: true });
+      const endSimulation = review.getByRole("button", { name: "シミュレーションを終了", exact: true });
+      await expect(review).toHaveAttribute("lang", "ja");
+      await expect(endSimulation).toBeVisible();
+      await expect(endSimulation).toBeEnabled();
+      await expect(mainControls.getByRole("button", { name: "中止", exact: true })).toHaveCount(0);
       await actions.getByRole("button", { name: "録画開始" }).click();
     } else {
       await send(page, input, "RECORD");
