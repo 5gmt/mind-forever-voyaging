@@ -465,6 +465,7 @@ export default function PrismEdition({ readFirstReviewScope }: { readFirstReview
   const fieldworkCloseRef = useRef<HTMLButtonElement>(null);
   const presentationRef = useRef<HTMLDivElement>(null);
   const followPresentationRef = useRef(true);
+  const reviewScrollRef = useRef<{ surface: HTMLDivElement; input: string; top: number | null } | null>(null);
   const canonicalDocumentRef = useRef<CanonicalDocument | null>(null);
   const reviewReadyRef = useRef(false);
   const firstReviewRef = useRef(initializeFirstReview(0));
@@ -1794,7 +1795,13 @@ export default function PrismEdition({ readFirstReviewScope }: { readFirstReview
     : [], [locale, presentationState, readFirstReviewScope]);
   const livePresentation = liveCanonicalPresentation;
   const localizedMode = presentedStory.length > 0 && !qaEnabled && !presentationState.recovering && !nativeReviewCharacter;
-  const reviewLineId = presentationState.reviewLine ? presentationState.history.at(-1)?.id : undefined;
+  const lastReview = presentationState.history.at(-1)?.firstReview;
+  const reviewStage = lastReview?.kind;
+  const reviewViewportInput = !readFirstReviewScope && lastReview
+    && (reviewStage === "success" || reviewStage === "part-ii-quote" || reviewStage === "missing-transit" || reviewStage === "part-ii-line")
+    ? `${lastReview.input.session}:${lastReview.input.id}:${reviewStage}` : undefined;
+  const reviewStartEntry = reviewViewportInput && (reviewStage === "success" || reviewStage === "part-ii-quote")
+    ? lastReview?.input.id : undefined;
 
   useEffect(() => {
     const frame = canonicalIframeRef.current;
@@ -1843,26 +1850,37 @@ export default function PrismEdition({ readFirstReviewScope }: { readFirstReview
 
   useEffect(() => {
     const surface = presentationRef.current;
-    if (surface && followPresentationRef.current) surface.scrollTop = surface.scrollHeight;
-  }, [presentedStory.length]);
+    if (surface && !reviewViewportInput && followPresentationRef.current) surface.scrollTop = surface.scrollHeight;
+  }, [presentedStory.length, reviewViewportInput]);
 
   useEffect(() => {
     const surface = presentationRef.current;
-    if (!reviewLineId || readFirstReviewScope || !localizedMode || !surface) return;
-    // Returning to line input rebuilds the story viewport. Wait for the
-    // projected surface to have a layout, including when Classic reveals it.
-    let firstLayout = true;
-    const revealLine = () => {
-      if (!surface.clientHeight || (!firstLayout && !followPresentationRef.current)) return;
-      firstLayout = false;
+    if (!reviewViewportInput || !localizedMode || !surface) {
+      reviewScrollRef.current = null;
+      return;
+    }
+    // The portal can mount while the bridge still hides its host. Restore the
+    // current input once the surface has a layout, even with unchanged history.
+    const revealReview = () => {
+      if (!surface.clientHeight) return;
+      const previous = reviewScrollRef.current;
+      if (previous?.surface === surface && previous.input === reviewViewportInput && previous.top === null) return;
+      const start = surface.querySelector("[data-review-reading-start]");
+      // Open long evaluations at the start. Align the quote itself so the
+      // original blank lines and bottom padding cannot push its opening under the Grid.
+      surface.scrollTop = start
+        ? surface.scrollTop + start.getBoundingClientRect().top - surface.getBoundingClientRect().top
+          - Number.parseFloat(getComputedStyle(surface).paddingTop)
+        : surface.scrollHeight;
+      reviewScrollRef.current = { surface, input: reviewViewportInput, top: surface.scrollTop };
       followPresentationRef.current = true;
-      surface.scrollTop = surface.scrollHeight;
     };
-    const resize = new ResizeObserver(revealLine);
+    revealReview();
+    const resize = new ResizeObserver(revealReview);
     resize.observe(surface);
     if (surface.firstElementChild) resize.observe(surface.firstElementChild);
     return () => resize.disconnect();
-  }, [localizedHost, localizedMode, readFirstReviewScope, reviewLineId]);
+  }, [localizedHost, localizedMode, locale, reviewViewportInput]);
 
   return (
     <main className="prism-edition" data-era={displayYear ?? "system"} data-phase={phase} data-mode={(mode || "opening").replace(" Mode", "").toLowerCase()} data-context-open={contextOpen} data-contrast={highContrast ? "high" : "standard"} data-reduce-motion={reduceMotion} data-qa={qaEnabled ? "true" : "false"}>
@@ -1924,14 +1942,24 @@ export default function PrismEdition({ readFirstReviewScope }: { readFirstReview
           <iframe id="canonical-story" ref={canonicalIframeRef} className={`story-frame${qaEnabled ? " story-frame-hidden" : ""}`} src="/player.html" title={uiText(locale, "canonicalStoryTitle")} aria-labelledby="canonical-story-label" aria-hidden={qaEnabled} sandbox="allow-scripts allow-same-origin allow-downloads allow-modals" />
           {qaEnabled && <iframe key={`qa-${iframeNonce}`} ref={qaIframeRef} className="story-frame" src={`/player.html?qa=1&run=${iframeNonce}`} title="A Mind Forever Voyaging — noncanonical QA story" sandbox="allow-scripts allow-same-origin allow-downloads allow-modals" />}
           {localizedMode && localizedHost && createPortal(<>
-          <div ref={presentationRef} onScroll={(event) => { const node = event.currentTarget; followPresentationRef.current = node.scrollHeight - node.scrollTop - node.clientHeight < 48; }} className="story-presentation-scroll">
+          <div ref={presentationRef} className="story-presentation-scroll" data-review-reading={reviewViewportInput ? "" : undefined}
+            onScroll={(event) => {
+              const node = event.currentTarget;
+              const reading = reviewScrollRef.current;
+              if (reading?.surface === node && reading.top !== null) {
+                if (Math.abs(node.scrollTop - reading.top) < 1) return;
+                reading.top = null;
+              }
+              followPresentationRef.current = node.scrollHeight - node.scrollTop - node.clientHeight < 48;
+            }}>
           <div className="story-presentation-content">
             {presentedStory.flatMap((entry) => entry.blocks.map((block, blockIndex) => block.kind === "heading"
               ? <h2 key={`${entry.entryId}-${blockIndex}`} className="story-presentation-heading" lang={block.text === block.canonicalText ? "en" : undefined}>{block.text}</h2>
               : block.kind === "title"
                 ? <p key={`${entry.entryId}-${blockIndex}`} className="story-presentation-title" lang={block.text === block.canonicalText ? "en" : undefined}><strong>{block.text}</strong></p>
                 : block.kind === "quote"
-                ? <blockquote key={`${entry.entryId}-${blockIndex}`} className="story-presentation-quote" lang={block.text === block.canonicalText ? "en" : undefined}><p>{block.text}</p>{block.attribution && <cite lang={block.canonicalAttribution === block.attribution ? "en" : undefined}>{block.attribution}</cite>}</blockquote>
+                ? <blockquote key={`${entry.entryId}-${blockIndex}`} className="story-presentation-quote" lang={block.text === block.canonicalText ? "en" : undefined}
+                    data-review-reading-start={entry.entryId === reviewStartEntry ? "" : undefined}><p>{block.text}</p>{block.attribution && <cite lang={block.canonicalAttribution === block.attribution ? "en" : undefined}>{block.attribution}</cite>}</blockquote>
                 : block.kind === "prompt"
                   ? <p key={`${entry.entryId}-${blockIndex}`} className="story-presentation-prompt" lang={block.text === block.canonicalText ? "en" : undefined}>{block.text}</p>
                   : block.kind === "security-prompt"
@@ -1948,7 +1976,9 @@ export default function PrismEdition({ readFirstReviewScope }: { readFirstReview
                             {code ? <>{item.slice(0, code.index)}<span lang="en">{code[0]}</span></> : item}
                           </li>;
                         })}</ul>
-                        : <p key={`${entry.entryId}-${blockIndex}`} className="story-presentation-prose" lang={block.text === block.canonicalText ? "en" : undefined}>{block.text}</p>))}
+                        : <p key={`${entry.entryId}-${blockIndex}`} className="story-presentation-prose" lang={block.text === block.canonicalText ? "en" : undefined}
+                            data-review-reading-start={entry.entryId === reviewStartEntry && reviewStage === "success"
+                              && blockIndex === entry.blocks.findIndex(({ kind }) => kind === "prose") ? "" : undefined}>{block.text}</p>))}
           </div>
           {livePresentation?.activeInput?.kind === "line" && <div className="story-presentation-active-prompt" lang={locale} aria-label={uiText(locale, "currentGamePrompt")}>&gt;</div>}
           </div>

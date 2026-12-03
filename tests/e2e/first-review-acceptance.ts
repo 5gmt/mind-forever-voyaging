@@ -1,4 +1,4 @@
-import { expect, type Page, type TestInfo } from "@playwright/test";
+import { expect, type Locator, type Page, type TestInfo } from "@playwright/test";
 import type { BridgePresentation } from "../../app/story-presentation";
 import type { acceptTransitMilestone } from "./transit-acceptance";
 import { attachEvidence } from "./evidence-attachments";
@@ -8,6 +8,7 @@ type Context = Awaited<ReturnType<typeof acceptTransitMilestone>>;
 type LineCommand = "ABORT" | "WAIT FOR 5 MINUTES" | "PEOF";
 type NativeInputAudit = { lines: string[]; characters: { value: string; trusted: boolean; inputId: string | undefined }[] };
 type Snapshot = { presentation: BridgePresentation; statusText: string };
+type ReadingTarget = { name: string; locator: Locator };
 const labels = {
   ABORT: "シミュレーションを終了",
   "WAIT FOR 5 MINUTES": "5分待つ",
@@ -27,6 +28,49 @@ function inputId({ presentation }: Snapshot) {
 function response({ presentation }: Snapshot, preceding: string) {
   const start = presentation.lines.findIndex(({ id }) => id === preceding);
   return presentation.lines.slice(Math.max(start, 0));
+}
+
+function textGeometry(locator: Locator) {
+  return locator.evaluate((element) => {
+    const clip = { top: 0, bottom: innerHeight, left: 0, right: innerWidth };
+    const frame = window.frameElement;
+    if (frame) {
+      const box = frame.getBoundingClientRect();
+      const x = box.left + frame.clientLeft, y = box.top + frame.clientTop;
+      clip.top = Math.max(clip.top, -y);
+      clip.bottom = Math.min(clip.bottom, parent.innerHeight - y);
+      clip.left = Math.max(clip.left, -x);
+      clip.right = Math.min(clip.right, parent.innerWidth - x);
+    }
+    let scroll = null;
+    for (let node: Element | null = element; node; node = node.parentElement) {
+      const box = node.getBoundingClientRect(), style = getComputedStyle(node);
+      if (/hidden|clip|auto|scroll/.test(style.overflowY)) {
+        clip.top = Math.max(clip.top, box.top + node.clientTop);
+        clip.bottom = Math.min(clip.bottom, box.top + node.clientTop + node.clientHeight);
+      }
+      if (/hidden|clip|auto|scroll/.test(style.overflowX)) {
+        clip.left = Math.max(clip.left, box.left + node.clientLeft);
+        clip.right = Math.min(clip.right, box.left + node.clientLeft + node.clientWidth);
+      }
+      if (!scroll && node.matches(".story-presentation-scroll, .BufferWindow")) {
+        scroll = { top: node.scrollTop, height: node.scrollHeight, clientHeight: node.clientHeight };
+      }
+    }
+    const range = document.createRange();
+    const textNodes = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
+    const rects: (typeof clip)[] = [];
+    for (let node = textNodes.nextNode(); node; node = textNodes.nextNode()) {
+      if (!node.textContent?.trim()) continue;
+      range.selectNodeContents(node);
+      for (const { top, bottom, left, right, width, height } of range.getClientRects()) {
+        if (width > 0 && height > 0) rects.push({ top, bottom, left, right });
+      }
+    }
+    const visible = rects.length > 0 && rects.every(({ top, bottom, left, right }) =>
+      top >= clip.top && bottom <= clip.bottom && left >= clip.left && right <= clip.right);
+    return { text: element.textContent, rects, clip, scroll, visible };
+  });
 }
 
 export async function acceptFirstReviewTail(page: Page, controls: Controls, info: TestInfo, context: Context, recorded = true) {
@@ -80,7 +124,7 @@ export async function acceptFirstReviewTail(page: Page, controls: Controls, info
   let requestedWaits = 0;
   let observedMinutes = 0;
 
-  async function measure() {
+  async function measure(targets: ReadingTarget[] = []) {
     const raw = await read();
     const owner = await host.evaluate((node) => !node.hasAttribute("hidden"));
     const focus = await frame.locator("body").evaluate(() => ({
@@ -90,17 +134,25 @@ export async function acceptFirstReviewTail(page: Page, controls: Controls, info
     return { inputId: inputId(raw), inputKind: raw.presentation.activeInput?.kind, statusText: raw.statusText,
       owner: owner ? "localized host" : "canonical buffer", inert: await canonical.getAttribute("inert") !== null,
       focus, parentFocus: await page.evaluate(() => document.activeElement?.id), locale: await host.getAttribute("lang"),
-      visibleScope: await page.locator(".first-review-controls:visible").count(), browserElapsedMs: Math.round(performance.now() - started) };
+      visibleScope: await page.locator(".first-review-controls:visible").count(), browserElapsedMs: Math.round(performance.now() - started),
+      reading: await Promise.all(targets.map(async ({ name, locator }) => ({ name, ...await textGeometry(locator) }))) };
   }
 
-  async function checkpoint(name: string) {
-    const before = await measure();
+  async function checkpoint(name: string, targets: ReadingTarget[] = [], expectedInput?: string) {
+    for (const { locator } of targets) await expect(locator).toBeVisible();
+    if (targets.length) {
+      const measureVisibility = () => Promise.all(targets.map(async ({ name, locator }) => ({ name, visible: (await textGeometry(locator)).visible })));
+      await expect.poll(measureVisibility, `${name}: visible text within the player clip`).toEqual(targets.map(({ name }) => ({ name, visible: true })));
+    }
+    const before = await measure(targets);
     const snapshot = ["# Reader", await page.locator("body").ariaSnapshot(), "# Player", await frame.locator("body").ariaSnapshot()].join("\n\n");
     const image = await page.screenshot();
-    const after = await measure();
+    const after = await measure(targets);
     expect({ ...after, browserElapsedMs: 0 }).toEqual({ ...before, browserElapsedMs: 0 });
     expect(before.inert).toBe(before.owner === "localized host");
-    await attachEvidence(info, name, JSON.stringify(before));
+    if (expectedInput) expect(before.inputId).toBe(expectedInput);
+    expect(before.reading.every(({ visible }) => visible)).toBe(true);
+    await attachEvidence(info, name, JSON.stringify({ ...before, readingAfterCapture: after.reading }));
     await attachEvidence(info, name + "-accessibility", snapshot, "text/plain");
     await attachEvidence(info, name, image, "image/png");
     checkpoints.push(name);
@@ -149,7 +201,7 @@ export async function acceptFirstReviewTail(page: Page, controls: Controls, info
     await settings.click();
   }
 
-  async function auditReading() {
+  async function auditReading(raw: Snapshot) {
     const settings = page.locator(".header-actions > button").nth(2);
     await settings.click();
     for (const size of ["S", "L", "M"]) {
@@ -158,7 +210,20 @@ export async function acceptFirstReviewTail(page: Page, controls: Controls, info
     }
     await settings.click();
     const scroll = host.locator(".story-presentation-scroll");
-    await scroll.evaluate((node) => { node.scrollTop = 0; });
+    const wheel = async (direction: -1 | 1) => {
+      const box = (await scroll.boundingBox())!;
+      await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+      await page.mouse.wheel(0, direction * await scroll.evaluate((node) => node.scrollHeight));
+    };
+    const expectEnd = () => expect.poll(() => scroll.evaluate((node) => Math.round(node.scrollHeight - node.scrollTop - node.clientHeight))).toBeLessThan(3);
+    await wheel(1);
+    await expectEnd();
+    await checkpoint("first-review-success-reading-end-ja", [
+      { name: "closing paragraph", locator: host.getByText(/ペレルマンは立ち去る。/).last() },
+      { name: "character prompt", locator: host.locator(".story-presentation-prompt").last() },
+    ], inputId(raw));
+    await wheel(-1);
+    await expect.poll(() => scroll.evaluate((node) => node.scrollTop)).toBe(0);
     const before = await measure();
     const toggle = page.locator(".header-actions > button").first();
     await toggle.click();
@@ -174,18 +239,34 @@ export async function acceptFirstReviewTail(page: Page, controls: Controls, info
       expect(measurement.owner).toBe(before.owner);
     }
     await expect.poll(() => scroll.evaluate((node) => node.scrollTop)).toBe(0);
-    await scroll.evaluate((node) => { node.scrollTop = node.scrollHeight; });
-    await expect.poll(() => scroll.evaluate((node) => Math.round(node.scrollHeight - node.scrollTop - node.clientHeight))).toBeLessThan(3);
+    await wheel(1);
+    await expectEnd();
     panels.push([before, open, closed, await measure()]);
   }
 
-  async function roundtrip(name: string, japanese: RegExp, english: RegExp) {
+  async function roundtrip(name: "success" | "quote" | "part-ii-line" | "missing-transit", raw: Snapshot, japanese: RegExp, english: RegExp) {
     for (const [suffix, lang, text] of [["ja", "日本語", japanese], ["en", "English", english], ["ja-return", "日本語", japanese]] as const) {
       if (suffix !== "ja") await locale(lang);
-      const surface = await host.isVisible() ? host : canonical;
+      const native = name === "missing-transit" && lang === "English";
+      const surface = native ? canonical : host;
+      await expect(host).toHaveAttribute("lang", native || lang === "English" ? "en" : "ja");
+      await expect(surface).toBeVisible();
+      await expect(canonical).toHaveJSProperty("inert", !native);
       await expect(surface).toContainText(text);
-      if (name === "part-ii-line") await expect(surface.getByText(text).last()).toBeInViewport({ ratio: 1 });
-      await checkpoint(`first-review-${name}-${suffix}`);
+      const targets: ReadingTarget[] = [];
+      if (name === "quote") {
+        const quote = host.locator("blockquote").filter({ hasText: text });
+        const verse = quote.locator("p");
+        await expect(quote.locator("cite")).toHaveText(lang === "English" ? "-- Edgar Allan Poe" : "エドガー・アラン・ポー");
+        expect((await verse.textContent())!.split("\n")).toHaveLength(4);
+        targets.push({ name: "four verses", locator: verse }, { name: "attribution", locator: quote.locator("cite") },
+          { name: "character prompt", locator: host.locator(".story-presentation-prompt").last() });
+      } else {
+        targets.push({ name: "review text", locator: surface.getByText(text).last() });
+        if (name !== "success") targets.push({ name: "line prompt", locator: native
+          ? canonical.locator(".BufferLine:has(textarea.LineInput) > span").first() : host.locator(".story-presentation-active-prompt") });
+      }
+      await checkpoint(`first-review-${name}-${suffix}`, targets, inputId(raw));
     }
   }
 
@@ -241,8 +322,8 @@ export async function acceptFirstReviewTail(page: Page, controls: Controls, info
       // projection without sending a game input while changing player settings.
       if (controls === "classic") await chooseControls("guided");
       await expect(host).toContainText("見事な仕事だったよ");
-      await auditReading();
-      await roundtrip("success", /見事な仕事だったよ/, /An excellent job, PRISM\./);
+      await roundtrip("success", raw, /見事な仕事だったよ/, /An excellent job, PRISM\./);
+      await auditReading(raw);
       if (controls === "classic") await chooseControls("classic");
       raw = await continueFrom(raw);
       expect(raw.presentation.activeInput?.kind).toBe("char");
@@ -263,7 +344,7 @@ export async function acceptFirstReviewTail(page: Page, controls: Controls, info
       await expect(host).toBeVisible();
       await expect(quote.locator("cite")).toHaveText("エドガー・アラン・ポー");
       expect((await quote.locator("p").textContent())!.split("\n")).toHaveLength(4);
-      await roundtrip("quote", /その闇の奥を見つめ/, /Deep into that darkness peering/);
+      await roundtrip("quote", raw, /その闇の奥を見つめ/, /Deep into that darkness peering/);
       if (controls === "classic") await chooseControls("classic");
       raw = await continueFrom(raw);
       expect(raw.presentation.activeInput?.kind).toBe("line");
@@ -271,14 +352,15 @@ export async function acceptFirstReviewTail(page: Page, controls: Controls, info
       await expect(input).toBeVisible();
       await expect(host.locator("li > span[lang=en]").last()).toHaveText("(WNNF)");
       await expect(host).toContainText("見事な仕事だったよ");
-      await roundtrip("part-ii-line", /特定のアウトレットを起動するには/, /To activate a specific outlet/);
+      await roundtrip("part-ii-line", raw, /特定のアウトレットを起動するには/, /To activate a specific outlet/);
       result = "success";
     } else {
       expect(raw.presentation.activeInput?.kind).toBe("line");
       expect(raw.statusText).toMatch(/Mode:\s*Communications Mode/i);
       expect(raw.statusText).not.toMatch(/\* PART II \*/);
       await expect(host).not.toContainText(/見事な仕事だったよ|An excellent job, PRISM/);
-      await roundtrip("missing-transit", /何らかの公共交通機関に乗ることだ/, /Riding some form of public transportation/);
+      await roundtrip("missing-transit", raw, /何らかの公共交通機関に乗ることだ.*その一件だけ録画してきてもらえるかな/,
+        /Riding some form of public transportation\..*one additional recording\?/);
       result = "missing-transit";
     }
     await expect(continueButton).toHaveCount(0);

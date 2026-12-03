@@ -119,9 +119,12 @@ R1 は採択済み 136 入力の新規セッション二件で原作の成功評
 5. [R4 / #139](https://github.com/5gmt/mind-forever-voyaging/issues/139) の統合差分は、初回 2041 年の帰還から原作の評価を観測し、成功時は Part II 最初の通常入力、交通不足時は Part I の通常入力までを扱う。
    承認済みの英日本文と Main / companion の操作を既存の Transit 自然経路七件に接続し、短い制御ブラウザー三件を加えた。
    `91e0d94` の自然経路の計測では Guided desktop のタイムアウト、Actions desktop 録画正例の時間余裕、390 px の既定 M での引用識別が残件となった。
-   Sol は修正 `120f2b8` の限定的な引用識別と 390×844・既定 M の三件を受理した。旧制御ケースの観測元と、履歴拒否後の初回資格を修正する。
-   Work はローカルの 90% 条件を Full の前提から外した。対象回帰、最終 head の Fast、Sol の差分レビューの後、現行 head/base の証拠付き Full 一回で runner の計測と最終受入候補を得る。
-   PR #144 は Draft/Open、Issue #139 は open、Full は未実行。 [Sol の再レビュー](https://github.com/5gmt/mind-forever-voyaging/pull/144#pullrequestreview-6163727038) [Work の再判断](https://github.com/5gmt/mind-forever-voyaging/pull/144#pullrequestreview-6163820918) [R4 の受入記録](./docs/first-review-acceptance.md)
+   Sol は既定 M での限定的な引用識別、旧制御ケースの観測元、履歴拒否後の初回資格の修正を確認した。
+   Full #47091690455 は `e572fda` のブラウザーテスト 100 件に成功した。
+   Work の画像監査で、Classic の操作切り替え後の Poe の引用と、非録画 Actions の言語切り替え後の交通不足本文に表示位置の問題が残った。
+   修正後のローカル Chromium で Classic desktop と narrow の引用、非録画 Actions desktop の不足評価の可視性を確認した。
+   Sol の独立再レビューと最新 Fast を経て、証拠付き Full と Work の受入監査に進む。
+   PR #144 は Draft/Open、Issue #139 は open。 [Sol の最終レビュー](https://github.com/5gmt/mind-forever-voyaging/pull/144#pullrequestreview-6171153691) [Full #47091690455](https://github.com/5gmt/mind-forever-voyaging/actions/runs/47091690455) [Work の画像監査](https://github.com/5gmt/mind-forever-voyaging/pull/144#pullrequestreview-6171520267) [R4 の受入記録](./docs/first-review-acceptance.md)
 
 `120f2b8` の検証構成は 69 unit、100 browser、35 CI 制御で、既存 97 件の ID と 10 群を保持し、追加三件を remaining に配分した。
 七つの自然経路は既存の帰着証拠を保持し、先行 D1–D3 と六つの Home witness の分担を引き継ぐ。

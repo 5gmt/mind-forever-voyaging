@@ -1,6 +1,8 @@
 # 初回Simulationの正式評価とPart II冒頭への移行計画
 
-> 計画 PR と R1–R3 は merge 済み。R4 の PR #144 は Draft/Open、Issue #139 は open。Sol は `120f2b8` の限定的な引用識別と狭幅の結果を受理した。旧制御テストと履歴拒否後の境界を直し、Sol の差分レビュー後に証拠付き Full で runner の時間と受入を確認する。 [計画 PR #140](https://github.com/5gmt/mind-forever-voyaging/pull/140) [Sol の再レビュー](https://github.com/5gmt/mind-forever-voyaging/pull/144#pullrequestreview-6163727038) [Work の再判断](https://github.com/5gmt/mind-forever-voyaging/pull/144#pullrequestreview-6163820918)
+> 計画 PR と R1–R3 は merge 済み。R4 の PR #144 は Draft/Open、Issue #139 は open。
+> 旧制御テストと履歴拒否後の初回資格を修正し、Sol の独立レビューを経た `e572fda` の Full #47091690455 は 100 件に成功した。
+> Work の画像監査で、操作方式を切り替えた後の引用と、言語を切り替えた後の交通不足本文に表示位置の問題が残った。 [計画 PR #140](https://github.com/5gmt/mind-forever-voyaging/pull/140) [Work の画像監査](https://github.com/5gmt/mind-forever-voyaging/pull/144#pullrequestreview-6171520267)
 
 **Goal:** 初回2041年の調査を終え、原作が録画を評価する場面を日本語で読み、Part II冒頭のCommunications Modeで通常入力へ戻る。補助9/9を原作の正式判定と照合する。
 
@@ -110,7 +112,7 @@ R4 では Actions desktop 録画正例の暫定 660 秒を 540 秒へ戻し、�
 同環境の Guided desktop は、base で交通帰着まで 513.836 秒、修正 `120f2b8` で審査中にタイムアウトした。修正側の失敗 trace は終了処理中にディスクが埋まり、ZIP が未完成だった。
 Work は直前 R3 Full のソースの tree が current base と一致することと runner ログを照合し、ローカルでの七件完走と 90% 未満の確認を Full 前の条件から外した。 [採取結果](../first-review-acceptance.md) [Work の判断](https://github.com/5gmt/mind-forever-voyaging/pull/144#pullrequestreview-6163820918)
 
-1. 旧制御ケースと履歴拒否後の修正を対象回帰で検証し、最終 head の Fast と独立 Sol の差分レビューを完了する。
+1. 引用と交通不足本文の表示位置の修正を対象回帰と自然経路で検証し、最終 head の Fast と独立 Sol の差分レビューを完了する。
 2. 最新 head と current base、未取り込みのないこと、証拠保存容量と一日以内の監査手順を確認する。採択済みの `save_evidence=true` の Full を一回実行する。
 3. 同一実行で七つの自然経路を完走し、ケース、群、終了処理、証拠の pack と upload の時間を分けて記録する。
 4. Work が全十群の全 payload を同一 attempt から復元・監査し、時間余裕を判断する。失敗時は該当ケース・群の資料を使って原因を絞る。
@@ -124,7 +126,7 @@ Work は直前 R3 Full のソースの tree が current base と一致するこ�
 
 - 6自然正例は各fresh sessionの開始space・decoder実値・先行111入力・交通帰着・評価tailを連続した要求列とinput IDで保存する。自然負例1件も同様。charはline submissionsとは別に数え、buffer消去・時計・part遷移は原作の出力として記録する。390pxで出力されない時計を補完しない。
 - 各正例で、ABORT後のCommunications（日本語1回）、正式成功char、Part II引用char、最初の通常line（後3地点はJA→EN→JA）のsettled JSON/PNG/accessibilityを対にする。通知の内容・順序・langはrawとDOMで検証し、未実行のlocale反復を捏造しない。
-- 成功charではS/L/M、manual scroll→panel→末尾、prompt・focus・owner/inertを確認。引用charは行・帰属・promptとlocale往復、最終lineは通常入力・history・source不変と支援のscope終了を確認する。char画面にline inputの可視性を要求しない。native Grid見出しは原文のまま残す。
+- 成功 char は評価の冒頭を各言語で確認し、S/L/M と手動スクロールで末尾の本文と文字入力案内を読む。companion の開閉では読書位置、入力 ID、表示の所有者、inert、フォーカスを確認する。引用 char は四行と帰属、文字入力案内を、交通不足と Part II 最初の通常入力は本文と入力案内を表示領域内で確認する。撮影前後に本文の矩形、クリップ範囲、スクロール位置を測り、PNG とアクセシビリティの記録に対応づける。
 - narrow の三件は 390×844 の既定 M で最初の Part II line まで通す。短い実ブラウザー回帰では引用中の S/M/L と幅変更、locale 往復、所有者と focus、二つの char ID に各一回の明示 Space を照合する。新規セッションへの引用単独投入、成功未受理、閉じ星のない別章、未知 status、本文・帰属・prompt の欠落や改変、stale ID、RESTORE と Document 交換を拒否することを確かめる。
 - 自然不足負例では原作の不足項目、Part Iのままであること、通常line、成功文・二つの成功char・Part II支援が出ないことを確認する。不足のJA→EN→JAも保存する。YES/NOや再入場による修復は行わない。
 - Controlledの5ケースは自然証拠とは明示区分する。すべての新添付と旧添付・委譲先を、case identity / checkpoint / source raw / input / expected outcome / 実pathで結ぶ索引をR4が作る。
@@ -207,11 +209,13 @@ R2 は [採択済みの同期送信と履歴の契約](../first-review-boundary.
 
 - [x] Unitで `first review observes canonical results independently of the auxiliary checklist`、`first review scope expires on ambiguous recovery and later phases`、`first review copy respects event and input kind` の失敗を先に確認する。raw観測以外から成功を作らない。
 - [x] 初回 2041 年の安定入力から ABORT 応答を経て審査文脈を継承し、通知、live target、直前の受理済み入力を結ぶ。処理待ちと失効を分け、実測した suffix と入力から event を生成する。英語の fallback と観測時の履歴 scope を維持し、最初の Part II line を受理した時点で初回審査の支援を終了する。
-- [ ] 既存7自然caseのT3証拠を終えた後にlive contextを返し、評価tailを接続する。既存95のidentity・assertion・六つのHome witness・D1–D3保持集合を比較する。Actions録画正例の上限はこの変更で540秒へ戻し、同じheadの実測で確認する。
+- [x] 既存7自然caseのT3証拠を終えた後にlive contextを返し、評価tailを接続した。Full #47091690455 で同じ VM の七経路が完走し、Work が既存 assertion、六つの Home witness、D1–D3 の保持集合と 540 秒の実測を確認した。
 - [x] 短い3ケース `first-review observation boundaries` / `first-review assisted controls` / `first-review phase and recovery fallback` を追加。処理待ちと実 busy 拒否、同じ ID の矛盾、欠落と既知の古い通知、8/9 の不足、char 中の line 送信抑止、Guided の下書きと Actions の一回送信、Classic、locale、QA、RESTORE 不明、再入場、別章を固定する。
 - [x] Sol の指摘を受けて引用の限定識別と event のない候補の確定境界を修正し、対象の単体と通常アプリ経由の制御 Chromium で検証した。live と異なる未受理の `first-2041` と carry、履歴拒否、拒否後の正当な応答と ABORT、Simulation 内の初回資格喪失、続行不能後の未知ターンを確認した。R1 の自然 fixture と R2 の制御試験用 scope を保持した。
 - [x] Guided desktop を同じ環境の base/head で比較し、Work が最終 Full を runner 計測にも使う手順を採択した。
 - [x] 旧制御ケースの現在報告は実 bridge が現在 DOM から採った報告を使う。故意の古い報告や欠落は明示的に再送し、履歴が拒否した live の帰還後に初回資格が復活しないことを確かめた。
+- [x] 先の証拠付き Full は 100 件成功。Work が全十群を復元し、引用と不足評価の PNG に表示位置の不一致を確認した。 [受入記録](../first-review-acceptance.md#full-47091690455-の画像監査)
+- [x] 操作方式と言語の切り替えで本文が画面外に残る現象を短い回帰で再現した。表示位置の修正後に短い五件と、Classic desktop と narrow、非録画 Actions desktop の自然経路を確認した。
 - [ ] lint / tsc / npm test / checksum、短い回帰、影響する自然経路、CI制御と完全分配を確認し、ローカルFullを一律に重ねない。受入対応表・正確なcase/path・保持と委譲の一覧・失敗/未検証事項をまとめる。
 - [ ] Sol の差分レビュー後、最終 head / current base で証拠付き Full を一回行い、七つの自然経路の settled checkpoint と要求列、ケース・群・終了処理時間を記録する。交通不足例は Part I で止める。Work が全十群を全量復元し、時間と内容を監査して readiness、behind=0、mergeable を確認して merge する。merge 後 Fast、#29 報告、R4 close を行う。最終 CI / merge SHA は PR の記録を正本とする。
 

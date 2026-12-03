@@ -76,6 +76,10 @@ html[data-amfv-presentation-mode="localized"] .BufferWindowInner {
   overflow: auto;
   padding: clamp(18px, 4vw, 42px) clamp(20px, 5vw, 72px) 48px;
 }
+
+.AMFVLocalizedPresentationHost .story-presentation-scroll[data-review-reading] {
+  overflow-anchor: none;
+}
 .AMFVLocalizedPresentationHost .story-presentation-content > * { margin-block: 0; }
 .AMFVLocalizedPresentationHost .story-presentation-spacer { height: 1.2rem; }
 .AMFVLocalizedPresentationHost .story-presentation-title { letter-spacing: 0.04em; }
