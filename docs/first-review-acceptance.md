@@ -56,6 +56,13 @@ Classic の文字入力では原作の Buffer と native input を表示し、�
 前段の構造・同期送信の短い二件は `first-review-presentation.spec.ts` に保持する。
 自然経路の正式評価には、同じ Release 79 のインタープリタが入力に対して出力した証拠を使う。
 
+教会、発電所、映画、市役所、自宅、交通、初回 Simulation、Restaurant と Identity shell の回帰では、現在の Buffer、Grid、入力をテスト用 DOM に置き、bridge が実際に採った v3 報告を渡す。
+過去の報告、項目の欠落、値の矛盾は個別に作り、正例の DOM 作成処理と分ける。
+ネイティブの RESTART 前には元の DOM ノードを戻し、通常の入力から開幕と最初の通信モードを確認する。
+個別のケース ID と結果は [PR #144](https://github.com/5gmt/mind-forever-voyaging/pull/144) に記録する。
+P3 の修正後に対象 Chromium 27 件が通過し、通し実行で見つかった Identity shell の旧報告を修正して同じケースの単独再試験も通過した。
+この 28 件には R2 / R4 の短い五件、QA 復帰、Restaurant Actions desktop の自然経路と制御確認を含む。
+
 単体テストは `tests/rendered-html.test.mjs` の `first review observes canonical results independently of the auxiliary checklist`、`first review scope expires on ambiguous recovery and later phases`、`first review copy respects event and input kind`。
 実測 fixture の受理結果、prefix の伸長と古い報告、失効、適用する葉と入力の種別を照合する。
 レビュー後に、受理済みの成功に続く引用の Grid 許容形と、Simulation 内の新しい通常入力に対する初回資格の単体回帰を追加した。
@@ -95,9 +102,10 @@ Main の操作を既存のショートカット列に移し、交通支援と区
 
 Work は、同じ世代の成功と固有の引用を照合する条件を採択した。
 390 px の自然経路は既定 M のまま検証し、Grid の幅や表示設定は変更しない。
-540秒の上限と 80% 以下の設計目標を維持する。
-Guided と Actions 録画正例は 90% 未満の余裕を複数の実測で確認し、七つの自然経路と既存四件を含む群の見積もりを揃えてから Full を判断する。
-この条件は Playwright の合否や CI reporter の動作を変更しない。 [Work の判断](https://github.com/5gmt/mind-forever-voyaging/pull/144#pullrequestreview-6160007883) [採択済みの判定条件](first-review-boundary.md)
+540 秒の上限と 80% 以下の設計目標を維持する。
+同環境の base が 95.2% だったため、Work はローカル七件完走と 90% 未満を Full 前の条件から外した。
+旧制御ケースの修正と対象の確認、最終 head の Fast、独立 Sol の差分確認後に、証拠付き Full 一回で runner の時間と受入候補を確認する。
+CI の 90% 以上は注意表示とし、Work はケースと群の所要、終了処理、証拠の保存状況から余裕を判断する。 [Work の再判断](https://github.com/5gmt/mind-forever-voyaging/pull/144#pullrequestreview-6163820918) [引用の判定条件](first-review-boundary.md)
 
 ### レビュー前の実測
 
@@ -151,9 +159,11 @@ remaining に追加した三件のローカル経過は約34秒であり、異�
 
 ### レビュー修正後の実測
 
-Guided desktop は同じローカル環境の base と修正 head で、開発サーバーとブラウザーを立ち上げ直して比較する。
-同一の Transit 帰着までの区間を揃え、修正 head の審査 tail、添付と終了処理を分けて記録する。
-実測の head と base、七件の結果、Full 前に残る条件は [PR #144](https://github.com/5gmt/mind-forever-voyaging/pull/144) のレビュー記録に残す。
+Guided desktop は base `a67e11a` で交通帰着まで 513.836 秒、修正 `120f2b8` では同じ帰着点のあと審査中にタイムアウトした。
+修正側の 594.837 秒は終了処理を含む。ディスクが埋まり、失敗時の trace ZIP は未完成だった。
+修正側の 390×844・既定 M は Classic 275.006 秒、Guided 413.635 秒、Actions 388.878 秒で最初の Part II 通常入力まで通過した。
+この三件は Sol が修正差分と実装者の記録を確認した。最終 Full の現行 head で得る証拠は独立して監査する。
+比較の head / base と区間、対象回帰の結果は [PR #144](https://github.com/5gmt/mind-forever-voyaging/pull/144) に記録する。
 
 ## レビュー後の受入
 

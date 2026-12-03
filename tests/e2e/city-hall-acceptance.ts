@@ -14,7 +14,7 @@ const DEPARTURE = "You have a brief chat with the government official, who cheer
 // Wrapper-boundary probes use a live restart. Injected turns stay separate
 // from runtime route evidence.
 export async function probeCityHallBoundary(page: Page, testInfo: TestInfo, scenario: "history" | "input-scope") {
-  const { hold, post, restart } = await controlBridgeTranscripts(page);
+  const { hold, post, observeCurrent, restart } = await controlBridgeTranscripts(page);
   await page.goto("/");
   const intro = page.getByRole("dialog", { name: /A Mind Forever Voyaging/i });
   await intro.getByRole("button", { name: /^Begin/ }).click();
@@ -22,11 +22,11 @@ export async function probeCityHallBoundary(page: Page, testInfo: TestInfo, scen
   await expect(page.locator("#command-input")).toBeEnabled();
   await hold();
   const arrival = `>W\nCity Hall\n${PRESENCE}\n>`;
-  const report = async (text: string, recentText = text, location = "City Hall", year = 2041, kind = "line") => {
+  const report = async (text: string, recentText = text, location = "City Hall", year = 2041, kind: "line" | "char" = "line") => {
     const command = [...recentText.matchAll(/^>[^\S\r\n]*([^\r\n]+)$/gm)].at(-1)?.[1];
     if (command) await post({ type: "command", command });
-    await post({ type: "transcript", text, recentText,
-      statusText: `Mode: Simulation Mode Time: 1:00pm Location: ${location} Date: 3/6/${year}`, inputKind: kind, acceptsInput: true });
+    return observeCurrent({ text, recentText,
+      statusText: `Mode: Simulation Mode Time: 1:00pm Location: ${location} Date: 3/6/${year}`, inputKind: kind });
   };
   const fresh = async () => {
     await restart();
@@ -48,7 +48,7 @@ export async function probeCityHallBoundary(page: Page, testInfo: TestInfo, scen
   };
   const observed: string[] = [];
   await settings("English");
-  await report(`This simulation is based 10 years hence.\n${arrival}`);
+  const firstArrival = await report(`This simulation is based 10 years hence.\n${arrival}`);
   await expect(talk()).toHaveCount(1);
   if (scenario === "history") {
     const chat = `>GOVERNMENT OFFICIAL, HELLO\n${DEPARTURE}\n>`;
@@ -63,8 +63,9 @@ export async function probeCityHallBoundary(page: Page, testInfo: TestInfo, scen
     }
     await report(`${arrival}\n${chat}\n>LOOK\nCity Hall\nThe only exit is east.\n>`, ">LOOK\nCity Hall\nThe only exit is east.\n>");
     await expect(talk()).toHaveCount(0);
-    // A cached establishing passage must not reverse the observed departure.
-    await report(arrival);
+    // The saved report carries the original live ID, while the native DOM is at LOOK.
+    await post({ type: "command", command: "W" });
+    await post(firstArrival);
     await expect(talk()).toHaveCount(0);
     observed.push("locale/drawer/LOOK and an old arrival do not revive Talk");
   } else {
@@ -92,7 +93,7 @@ export async function probeCityHallBoundary(page: Page, testInfo: TestInfo, scen
     await report(arrival); await expect(talk()).toHaveCount(0);
     observed.push("later year and RESTORE unknown state fail closed");
     await fresh();
-    await post({ type: "transcript", text: ">ABORT\nCommunications Mode\n>", recentText: ">ABORT\nCommunications Mode\n>", statusText: "Mode: Communications Mode", inputKind: "line", acceptsInput: true });
+    await observeCurrent({ text: ">ABORT\nCommunications Mode\n>", recentText: ">ABORT\nCommunications Mode\n>", statusText: "Mode: Communications Mode", inputKind: "line", acceptsInput: true });
     await report(`This simulation is based 10 years hence.\n${arrival}`); await expect(talk()).toHaveCount(0);
     await fresh();
     await report(`* PART II *\n${arrival}`); await expect(talk()).toHaveCount(0);
@@ -111,12 +112,12 @@ export async function probeCityHallBoundary(page: Page, testInfo: TestInfo, scen
     await expect(qa.locator(".BufferWindowInner")).toContainText("Tomorrow never yet", { timeout: 60_000 });
     await hold(qa);
     const raw = `This simulation is based 10 years hence.\n${arrival}`;
-    await post({ type: "transcript", text: raw, recentText: raw,
+    await observeCurrent({ text: raw, recentText: raw,
       statusText: "Mode: Simulation Mode Time: 1:00pm Location: City Hall Date: 3/6/2041", inputKind: "line", acceptsInput: true }, qa);
     await expect(talk()).toHaveCount(0);
     observed.push("QA never offers the canonical-only official action");
   }
-  await attachEvidence(testInfo, `city-hall-controlled-${scenario}`, JSON.stringify({ provenance: "controlled wrapper bridge reports, not VM mutations, runtime route or actual saved-game RESTORE", observed }));
+  await attachEvidence(testInfo, `city-hall-controlled-${scenario}`, JSON.stringify({ provenance: "controlled DOM and native bridge capture with a live restart; separate from runtime route and saved-game RESTORE evidence", observed }));
   await attachEvidence(testInfo, `city-hall-controlled-${scenario}-accessibility`, await page.locator("body").ariaSnapshot(), "text/plain");
   await attachEvidence(testInfo, `city-hall-controlled-${scenario}`, await page.screenshot(), "image/png");
 }

@@ -127,8 +127,13 @@ test("first-review observation boundaries", async ({ page }, info) => {
     late.presentation.lines[late.presentation.terminalLine].id += "-delayed";
     return late;
   };
-  await view.report("novel first-2041 report while native input differs", withUnseenTerminal(simulation));
+  const lateSimulation = withUnseenTerminal(simulation);
+  lateSimulation.statusText = lateSimulation.statusText.replace(/Kennedy Park/i, "Unknown Room");
+  lateSimulation.text += "\nYour findings were valid; that the Plan must be cancelled.";
+  await view.report("novel first-2041 report while native input differs", lateSimulation);
   await expect(view.review).toHaveCount(0);
+  await expect(page.locator(".location-block strong")).toHaveText("ケネディ公園");
+  await expect(page.locator("main")).toHaveAttribute("data-phase", "field");
   await view.step(0);
   await expect(view.host).toContainText("シミュレーション終了");
 
@@ -198,6 +203,37 @@ test("first-review observation boundaries", async ({ page }, info) => {
   await expect(view.review).toHaveCount(0);
   await view.step(0);
   await expect(view.host.getByText(/シミュレーション終了/)).toHaveCount(0);
+
+  await view.open();
+  const openingLine = await view.inner.locator(".BufferLine:has(textarea.LineInput)").elementHandle();
+  expect(openingLine).not.toBeNull();
+  const openingInput = await view.bridge.capture();
+  await view.arm();
+  const departure = view.fixtureReview[0];
+  await view.render(departure.observation, [departure.echo!, ...departure.response], true);
+  // Reuse a live node whose ID is already in the ordinary history. Its
+  // signed ABORT suffix is valid, but history cannot replace that entry.
+  await view.inner.evaluate((buffer, original) => {
+    const newlyRendered = buffer.querySelector("textarea.LineInput")!.closest(".BufferLine")!;
+    original.replaceChildren(...newlyRendered.childNodes);
+    newlyRendered.replaceWith(original);
+    const older = document.createElement("div");
+    older.className = "BufferLine";
+    older.textContent = "* PART II *";
+    buffer.prepend(older);
+  }, openingLine!);
+  const rejectedExit = await view.bridge.capture();
+  expect(rejectedExit.presentation.lines[rejectedExit.presentation.terminalLine].id)
+    .toBe(openingInput.presentation.lines[openingInput.presentation.terminalLine].id);
+  await view.report("live ABORT rejected by previously occupied history input", rejectedExit);
+  await expect(page.locator("main")).toHaveAttribute("data-mode", "communications");
+  await expect(page.locator("main")).toHaveAttribute("data-phase", "field");
+  await expect(view.inner).toContainText("Aborting to Communications Mode.");
+  await expect(view.inner).not.toHaveAttribute("inert", "");
+  await expect(view.review).toHaveCount(0);
+  await view.arm();
+  await expect(page.locator(".mode-subreadout")).toHaveText("Rockvil");
+  await expect(view.review).toHaveCount(0);
 
   await view.open();
   const beforeEligibilityLoss = await view.arm();

@@ -99,11 +99,12 @@ R4 は desktop Actions 録画正例 `actions records a complete Brownline ride (
 同群の非録画負例を含む七つの自然経路に 540 秒を適用する。
 Actions 群の二件の個別上限の合計は 18 分で、Playwright の群上限は 25 分である。
 
-R4 の最終 Full に先立ち、修正後の head と current base で七つの自然経路の完走と十分な時間の余裕を確認する。
-使用率 80% 以下を設計目標とし、Guided desktop と Actions desktop 録画正例は複数の個別計測で 90% 未満の余裕を説明する。
-80% を超え 90% 未満の場合は、終了処理を含む実測と群の余裕を Sol が確認する。
-タイムアウト、90% 以上、または同環境の base も遅く CI との比較ができない場合は、区間時間と支配的な処理を添えて Full の前に Work へ戻す。
-これは R4 のレビュー条件であり、reporter の注意表示とテストの合否は既存の判定を使う。 [R4 の計測手順](plans/first-simulation-review.md#時間枠) [R4 の採取結果](first-review-acceptance.md)
+R4 の Full 前に旧制御ケースを含む対象回帰、必要な局所確認、最終 head の Fast、独立 Sol の差分レビューと current base の取り込みを確認する。
+同環境の base が 540 秒上限の 95.2% を使ったため、Work はローカル七件完走と 90% 未満の確認を Full の事前条件から外した。
+Sol が修正を承認した後は、最終 head / current base の `save_evidence=true` の Full 一回で、GitHub runner の時間と受入証拠を同時に取得する。
+全七自然経路の判定、各ケースと群の所要時間、終了処理、証拠の pack と upload を分けて記録する。
+使用率 80% 以下を設計目標とし、90% 以上は注意表示とする。Work は終了処理と群の残余時間を含む実測を最終受入時に判断する。
+Full が成功し、時間と復元証拠を受け入れられればその実行を最終証拠にする。失敗時は該当ケースと群の保存資料を調べる。 [R4 の計測手順](plans/first-simulation-review.md#時間枠) [R4 の採取結果](first-review-acceptance.md) [Work の判断](https://github.com/5gmt/mind-forever-voyaging/pull/144#pullrequestreview-6163820918)
 
 グループ実行のreporterは期待されるcase一覧、完了結果、時間、retry、添付pathを逐次記録し、skip / retry / 期待された失敗もFull成功とは扱わない。テスト時間は保存を要求しないFullでもjob summaryに残す。通常の `npm run test:e2e` は従来の設定のまま。
 

@@ -15,6 +15,24 @@ type Transcript = {
 type ControlledParent = Window & {
   controlledTranscripts: WeakMap<Window, Transcript | null>;
 };
+type CurrentObservation = {
+  statusText: string;
+  presentation?: BridgePresentation;
+  text?: string;
+  recentText?: string;
+  inputKind?: "line" | "char";
+  acceptsInput?: boolean;
+};
+type ControlledPlayer = Window & {
+  AMFVPresentationBridge?: { extract: (doc: Document, style: typeof getComputedStyle) => BridgePresentation };
+  controlledWindows?: {
+    buffer: Element;
+    grid: Element;
+    nativeBuffer: Node[];
+    nativeGrid: Node[];
+    lines: Map<string, HTMLElement>;
+  };
+};
 
 const promptId = (report: Transcript) => report.presentation.lines[report.presentation.terminalLine]?.id;
 
@@ -70,6 +88,107 @@ export async function controlBridgeTranscripts(page: Page) {
     });
   }, { payload, id: ++sequence });
 
+  const renderCurrent = async (observation: CurrentObservation, target = frame) => {
+    await target.locator("body").evaluate((_body, { statusText, presentation, text, recentText, inputKind, acceptsInput }) => {
+      const player = window as ControlledPlayer;
+      const buffer = [...document.querySelectorAll("#windowport .BufferWindowInner")].at(-1);
+      const grid = document.querySelector("#windowport .GridWindow");
+      if (!buffer || !grid) throw new Error("Controlled observation requires the player's Buffer and Grid");
+      if (player.controlledWindows?.buffer !== buffer || player.controlledWindows.grid !== grid) {
+        player.controlledWindows = { buffer, grid, nativeBuffer: Array.from(buffer.childNodes),
+          nativeGrid: Array.from(grid.childNodes), lines: new Map() };
+      }
+      const { lines: nodes } = player.controlledWindows;
+      if (presentation?.lines.some(({ id }) => id && /^line-\d+$/.test(id))) {
+        const nativeLines = [...document.querySelectorAll<HTMLElement>("#windowport .BufferLine")].slice(-80);
+        const current = player.AMFVPresentationBridge?.extract(document, getComputedStyle);
+        if (!current) throw new Error("Controlled replay requires the live presentation extractor");
+        current.lines.forEach(({ id }, index) => { if (id) nodes.set(id, nativeLines[index]); });
+      }
+      const kind = inputKind ?? presentation?.activeInput?.kind ?? "line";
+      const prompt = kind === "char" ? "[Hit any key to continue.]" : ">";
+      const plainLine = (value: string, active = false) => {
+        const line = document.createElement("div");
+        line.className = "BufferLine";
+        if (!value.trim()) line.classList.add("BlankPara");
+        const echo = /^>\s*(\S.*)$/.exec(value);
+        if (!active && echo) {
+          const marker = document.createElement("span");
+          marker.className = "Style_normal";
+          marker.textContent = ">";
+          const command = document.createElement("span");
+          command.className = "Style_input";
+          command.textContent = echo[1];
+          line.append(marker, command);
+        } else {
+          line.textContent = active ? prompt : value || "\u00a0";
+        }
+        if (active) {
+          const input = document.createElement("textarea");
+          input.className = kind === "line" ? "Input LineInput" : "Input";
+          input.maxLength = kind === "line" ? 160 : 1;
+          input.disabled = acceptsInput === false;
+          line.append(input);
+        }
+        return line;
+      };
+      let liveLines: HTMLElement[];
+      if (presentation) {
+        const currentText = recentText ?? presentation.lines.map((line) => line.text).join("\n");
+        const prefix = text?.endsWith(currentText) ? text.slice(0, -currentText.length).trimEnd() : "";
+        const olderLines = prefix ? prefix.split("\n").map((line) => plainLine(line)) : [];
+        liveLines = [...olderLines, ...presentation.lines.map((source, index) => {
+          // The alias selects an existing node. The real bridge alone assigns
+          // the ID used in the report.
+          const line = (source.id ? nodes.get(source.id) : undefined) ?? document.createElement("div");
+          if (source.id) nodes.set(source.id, line);
+          line.className = source.classes.join(" ");
+          line.replaceChildren(...source.runs.map((run) => {
+            const element = document.createElement(run.tag);
+            element.className = run.classes.join(" ");
+            if (element instanceof HTMLTextAreaElement) {
+              element.className = kind === "line" ? "Input LineInput" : "Input";
+              element.maxLength = kind === "line" ? 160 : 1;
+              element.disabled = acceptsInput === false || index !== presentation.activeInput?.line;
+            } else element.textContent = run.text;
+            return element;
+          }));
+          if (index === presentation.activeInput?.line && !line.querySelector("textarea")) {
+            const prepared = plainLine(source.text, true);
+            line.replaceChildren(...prepared.childNodes);
+          } else if (!source.runs.length) line.textContent = source.text || "\u00a0";
+          return line;
+        })];
+      } else {
+        const lines = (text ?? recentText ?? "").trimEnd().split("\n");
+        if (lines.at(-1)?.trim() === ">" || lines.at(-1)?.trim() === "[Hit any key to continue.]") lines.pop();
+        liveLines = [...lines.map((line) => plainLine(line)), plainLine(prompt, true)];
+      }
+      buffer.replaceChildren(...liveLines);
+      grid.replaceChildren(...(statusText ? statusText.split("\n") : []).map((text) => {
+        const line = document.createElement("div");
+        line.className = "GridLine";
+        line.style.textTransform = "none";
+        line.textContent = text || " ";
+        return line;
+      }));
+    }, observation);
+    return capture(target);
+  };
+  const observeCurrent = async (observation: CurrentObservation, target = frame) => {
+    const captured = await renderCurrent(observation, target);
+    await post(captured, target);
+    return captured;
+  };
+  const restoreNative = (target = frame) => target.locator("body").evaluate(() => {
+    const player = window as ControlledPlayer;
+    const state = player.controlledWindows;
+    if (!state) return;
+    if (state.buffer.isConnected) state.buffer.replaceChildren(...state.nativeBuffer);
+    if (state.grid.isConnected) state.grid.replaceChildren(...state.nativeGrid);
+    delete player.controlledWindows;
+  });
+
   const readLiveId = () => frame.locator("body").evaluate(() => {
     const { AMFVPresentationBridge } = window as Window & { AMFVPresentationBridge?: {
       extract: (root: Document, style: typeof getComputedStyle) => BridgePresentation;
@@ -108,6 +227,7 @@ export async function controlBridgeTranscripts(page: Page) {
     // Native RESTART still delivers the bridge's normal command notification.
     const nativeLine = frame.locator("textarea.LineInput:not([disabled])");
     const nativeChar = frame.locator("textarea.Input:not(.LineInput):not([disabled])");
+    await restoreNative();
     await showNative();
     await expect(nativeLine).toBeEnabled();
     const lastLineId = await readLiveId();
@@ -137,5 +257,5 @@ export async function controlBridgeTranscripts(page: Page) {
     return { opening, line };
   };
 
-  return { hold, capture, post, restart };
+  return { hold, capture, post, renderCurrent, observeCurrent, restoreNative, restart };
 }

@@ -1,10 +1,6 @@
 # 初回Simulationの正式評価とPart II冒頭への移行計画
 
-> 計画 PR と R1–R3 は merge 済み。R4 の PR #144 は Draft/Open、Issue #139 は open。Sol が `e904603` をレビューし、Work が限定的な引用識別、観測状態を確定する条件、Full 前の計測手順を採択した。修正と再検証を経て Sol が差分を確認する。Full と最終受入は保留中。 [計画 PR #140](https://github.com/5gmt/mind-forever-voyaging/pull/140) [Sol の R4 レビュー](https://github.com/5gmt/mind-forever-voyaging/pull/144#pullrequestreview-6159724100) [Work の R4 設計判断](https://github.com/5gmt/mind-forever-voyaging/pull/144#pullrequestreview-6160007883)
->
-> 実装担当: Codex Cloud。実装時は `superpowers:executing-plans` に沿って各タスクの検証とPRを分ける。通常PRは独立Chat Sol、R4の最終受入はAstra / ChatGPT Work。
->
-> Root: [#29](https://github.com/5gmt/mind-forever-voyaging/issues/29)
+> 計画 PR と R1–R3 は merge 済み。R4 の PR #144 は Draft/Open、Issue #139 は open。Sol は `120f2b8` の限定的な引用識別と狭幅の結果を受理した。旧制御テストと履歴拒否後の境界を直し、Sol の差分レビュー後に証拠付き Full で runner の時間と受入を確認する。 [計画 PR #140](https://github.com/5gmt/mind-forever-voyaging/pull/140) [Sol の再レビュー](https://github.com/5gmt/mind-forever-voyaging/pull/144#pullrequestreview-6163727038) [Work の再判断](https://github.com/5gmt/mind-forever-voyaging/pull/144#pullrequestreview-6163820918)
 
 **Goal:** 初回2041年の調査を終え、原作が録画を評価する場面を日本語で読み、Part II冒頭のCommunications Modeで通常入力へ戻る。補助9/9を原作の正式判定と照合する。
 
@@ -110,23 +106,19 @@ Church/Cinema/HomeのD1–D3委譲はPR #135の承認範囲のまま。同一hea
 
 ### 時間枠
 
-R4 では Actions desktop 録画正例の暫定 660 秒を 540 秒へ戻し、七つの自然経路に同じ個別上限を適用する。
-実装 `91e0d94` の計測では Guided desktop がタイムアウトし、Actions desktop 録画正例の余裕が 11.700 秒だった。
-Sol と Work がレビューした head は `e904603` であり、修正後の head と current base で計測し直す。 [採取結果](../first-review-acceptance.md) [Work の R4 設計判断](https://github.com/5gmt/mind-forever-voyaging/pull/144#pullrequestreview-6160007883)
+R4 では Actions desktop 録画正例の暫定 660 秒を 540 秒へ戻し、七つの自然経路に同じ上限を適用する。
+同環境の Guided desktop は、base で交通帰着まで 513.836 秒、修正 `120f2b8` で審査中にタイムアウトした。修正側の失敗 trace は終了処理中にディスクが埋まり、ZIP が未完成だった。
+Work は直前 R3 Full のソースの tree が current base と一致することと runner ログを照合し、ローカルでの七件完走と 90% 未満の確認を Full 前の条件から外した。 [採取結果](../first-review-acceptance.md) [Work の判断](https://github.com/5gmt/mind-forever-voyaging/pull/144#pullrequestreview-6163820918)
 
-1. 引用識別と観測確定の修正および短い回帰を先に終える。出力ディスクの使用量、空き容量、runner と server の終了を確認する。新しい出力先、Node 22、指定 Chromium、dev server、worker 1、retry 0、既存 trace 条件でそろえる。ディスク枯渇の試行は時間比較と受入の集計から除く。
-2. Guided desktop を同じ環境で current base と修正 head 各一回、同じ Transit 帰着点まで比較する。head の評価 tail は別に測る。起動、prefix の各区間、Transit、評価、添付と終了処理に分け、待機やポーリング、DOM/JSON 処理、描画、添付 I/O のうち時間を占める箇所を特定する。比較で説明できない遅延が残る場合は Actions desktop 録画正例も診断する。
-3. 時間の修正は実測で特定した箇所に限る。136/135 入力、録画窓、同じ live VM、既存 assertion、settled JSON/PNG/AX、D1–D3、六つの Home witness、case identity を保持する。安定した画面の取得と既存の監査分担を維持し、各セッションは途中から再開せず一回で通す。
-4. 修正後の同じ head と current base の組で七つの自然経路を完走し、全体、区間、終了処理の時間を記録する。懸案の二件には個別計測を追加して、複数の値から余裕を評価する。群の見積もりには完走した経路と既存四つの desktop 短期回帰を使い、Home と remaining の所要時間も記録する。
+1. 旧制御ケースと履歴拒否後の修正を対象回帰で検証し、最終 head の Fast と独立 Sol の差分レビューを完了する。
+2. 最新 head と current base、未取り込みのないこと、証拠保存容量と一日以内の監査手順を確認する。採択済みの `save_evidence=true` の Full を一回実行する。
+3. 同一実行で七つの自然経路を完走し、ケース、群、終了処理、証拠の pack と upload の時間を分けて記録する。
+4. Work が全十群の全 payload を同一 attempt から復元・監査し、時間余裕を判断する。失敗時は該当ケース・群の資料を使って原因を絞る。
 
-個別上限の使用率 80% 以下を設計目標とする。
-今回 Full に進む条件は、全件が 540 秒以内で成功し、Guided desktop と Actions desktop 録画正例が 90% 未満に収まる具体的な余裕を説明できることである。
-使用率が 80% を超え 90% 未満の場合は、終了処理を含む複数の実測と群の余裕を Sol が差分レビューで確認する。
-タイムアウトや 90% 以上が残る場合、または同じ環境で base も遅くローカルの絶対値を CI へ適用できない場合は、比較と時間を占める処理を示して Work の判断に戻す。
-この条件は今回のレビューに適用する。reporter は 90% 以上を注意表示し、テスト合否は既存の判定を使う。
-
-全 job 35 分、Playwright global 25 分、browser step 28 分、10 群、retry 0、現行 packer/restore、通常 Fast の保存なし、最終 Full の保存 1 日を維持する。
-個別上限と群全体の余裕をそれぞれ評価する。 [CI 運用](../ci-operation.md)
+使用率 80% 以下を設計目標とし、90% 以上は reporter の注意表示とする。
+個別 540 秒、全 job 35 分、Playwright global 25 分、browser step 28 分、10 群、各 worker 1、retry 0、証拠の保存一日を維持する。
+136 / 135 入力と同じ VM、録画窓、既存 assertion、settled JSON / PNG / accessibility、D1–D3 と六つの Home witness を保持する。
+タイムアウトや証拠の欠落は失敗として扱い、成功した不変の Full の証拠を最終受入に使う。 [CI 運用](../ci-operation.md)
 
 ## 受入証拠
 
@@ -217,10 +209,11 @@ R2 は [採択済みの同期送信と履歴の契約](../first-review-boundary.
 - [x] 初回 2041 年の安定入力から ABORT 応答を経て審査文脈を継承し、通知、live target、直前の受理済み入力を結ぶ。処理待ちと失効を分け、実測した suffix と入力から event を生成する。英語の fallback と観測時の履歴 scope を維持し、最初の Part II line を受理した時点で初回審査の支援を終了する。
 - [ ] 既存7自然caseのT3証拠を終えた後にlive contextを返し、評価tailを接続する。既存95のidentity・assertion・六つのHome witness・D1–D3保持集合を比較する。Actions録画正例の上限はこの変更で540秒へ戻し、同じheadの実測で確認する。
 - [x] 短い3ケース `first-review observation boundaries` / `first-review assisted controls` / `first-review phase and recovery fallback` を追加。処理待ちと実 busy 拒否、同じ ID の矛盾、欠落と既知の古い通知、8/9 の不足、char 中の line 送信抑止、Guided の下書きと Actions の一回送信、Classic、locale、QA、RESTORE 不明、再入場、別章を固定する。
-- [ ] Sol の指摘を受けて引用の限定識別と event のない候補の確定境界を修正し、対象の単体と通常アプリ経由の制御 Chromium で検証する。live と異なる未受理の `first-2041` と carry、履歴拒否、拒否後の正当な応答と ABORT、Simulation 内の初回資格喪失、続行不能後の未知ターンを確認する。R1 の自然 fixture と R2 の制御試験用 scope を保持する。
-- [ ] Guided desktop の同環境 base/head 比較の後、各自然 case で settled checkpoint と要求列を記録する。交通不足例は Part I で止める。七件の完走と時間枠を同じ head/current base で確かめ、追加の個別計測と群の見積もりを Sol の差分レビューに添える。
+- [x] Sol の指摘を受けて引用の限定識別と event のない候補の確定境界を修正し、対象の単体と通常アプリ経由の制御 Chromium で検証した。live と異なる未受理の `first-2041` と carry、履歴拒否、拒否後の正当な応答と ABORT、Simulation 内の初回資格喪失、続行不能後の未知ターンを確認した。R1 の自然 fixture と R2 の制御試験用 scope を保持した。
+- [x] Guided desktop を同じ環境の base/head で比較し、Work が最終 Full を runner 計測にも使う手順を採択した。
+- [x] 旧制御ケースの現在報告は実 bridge が現在 DOM から採った報告を使う。故意の古い報告や欠落は明示的に再送し、履歴が拒否した live の帰還後に初回資格が復活しないことを確かめた。
 - [ ] lint / tsc / npm test / checksum、短い回帰、影響する自然経路、CI制御と完全分配を確認し、ローカルFullを一律に重ねない。受入対応表・正確なcase/path・保持と委譲の一覧・失敗/未検証事項をまとめる。
-- [ ] Sol通常レビュー後、最終head/current baseで証拠付きFullを1回行う。Workが全体受入・全10群の全量復元と内容監査を行い、readiness / behind=0 / mergeableでmerge。merge後Fast、#29報告、R4 closeを行う。最終CI/merge SHAはPRレビュー記録を正本にし、自己参照commitでFullを無効にしない。
+- [ ] Sol の差分レビュー後、最終 head / current base で証拠付き Full を一回行い、七つの自然経路の settled checkpoint と要求列、ケース・群・終了処理時間を記録する。交通不足例は Part I で止める。Work が全十群を全量復元し、時間と内容を監査して readiness、behind=0、mergeable を確認して merge する。merge 後 Fast、#29 報告、R4 close を行う。最終 CI / merge SHA は PR の記録を正本とする。
 
 ## レビューで特に確認する条件
 

@@ -909,13 +909,19 @@ export default function PrismEdition({ readFirstReviewScope }: { readFirstReview
       const expectedId = activeReview.kind === "active" ? activeReview.current.input.id : previousPresentation.history.at(-1)?.id;
       const submittedId = reviewSubmittedRef.current?.session === session ? reviewSubmittedRef.current.id : undefined;
       const knownInput = nextPromptId ? priorObservation.accepted.get(nextPromptId) : undefined;
-      // Exact historical repeats can be discarded even after the review
-      // context expires. They must not update the room, transcript or controls.
+      // Exact historical repeats cannot update the room or controls. A QA
+      // round trip can leave the same native prompt live with an empty wrapper
+      // history. Rebuild ordinary display only from that verified prompt.
       if (!qaEnabled && !readFirstReviewScope && ready && !newGeneration && nextPresentation && knownInput
         && (expectedId !== nextPromptId || nextPromptId === submittedId)
         && (knownInput.stage !== "first-2041" || !firstReviewYear(status) || firstReviewYear(status) === "2041")
         && knownInput.input.kind === reportKind
-        && firstReviewFrameMatches({ presentation: nextPresentation, statusText: status }, knownInput, knownInput.stage)) return;
+        && firstReviewFrameMatches({ presentation: nextPresentation, statusText: status }, knownInput, knownInput.stage)) {
+        const recoveringDisplay = activeReview.kind === "invalidated" && activeReview.reason === "unknown-reconnect"
+          && previousPresentation.recovering && !previousPresentation.history.length && nextPromptId !== submittedId;
+        const current = recoveringDisplay ? readLiveFirstReview(playerDocument) : null;
+        if (!current || current.statusText !== status || !sameDocumentPresentation(nextPresentation, current.presentation)) return;
+      }
       const knownReport = readFirstReviewScope && previousPresentation.history.find((entry) => entry.id === nextPromptId)?.firstReview;
       const verifyDocument = documentChanged || pristineOpening;
       const readLive = !qaEnabled && (verifyDocument || knownReport || priorReview?.input.kind === "char");
@@ -1048,9 +1054,9 @@ export default function PrismEdition({ readFirstReviewScope }: { readFirstReview
             matchedReview = observed.event;
             reviewHistoryTarget = target?.input;
           }
-          reviewRequired = Boolean(matchedReview || invalidReview || (!freshCanonicalOpening && reportKind === "char" && priorReview?.input.kind === "char"));
-          if (previousReview.kind === "active" && previousReview.current.stage === "first-2041"
-            && nextMode === "Communications Mode") reviewPastSimulation = true;
+          reviewRequired = Boolean(matchedReview || (invalidReview && reviewPastSimulation)
+            || (!freshCanonicalOpening && reportKind === "char" && priorReview?.input.kind === "char"));
+          if (matchedReview?.kind === "aborted") reviewPastSimulation = true;
         }
       }
 
@@ -1261,12 +1267,13 @@ export default function PrismEdition({ readFirstReviewScope }: { readFirstReview
           }
         }
         acceptCurrentReport = !reviewHistoryTarget || representable;
-        if (acceptCurrentReport) {
-          canonicalModeRef.current = nextMode;
-          if (nextInitialSimulationState !== initialSimulationRef.current) {
-            initialSimulationRef.current = nextInitialSimulationState;
-            setInitialSimulationState(nextInitialSimulationState);
-          }
+        if (acceptCurrentReport) canonicalModeRef.current = nextMode;
+        // This report's live input was verified above. A history rejection
+        // can bar a new scope, but a verified exit still ends the old one.
+        const closesInitialScope = initialSimulationRef.current === "active" && nextInitialSimulationState === "complete";
+        if ((acceptCurrentReport || closesInitialScope) && nextInitialSimulationState !== initialSimulationRef.current) {
+          initialSimulationRef.current = nextInitialSimulationState;
+          setInitialSimulationState(nextInitialSimulationState);
         }
         const context = firstReviewRef.current.context;
         const commands = availableFirstReviewActions(firstReviewRef.current).filter((action) => action !== "Space");
@@ -1306,6 +1313,7 @@ export default function PrismEdition({ readFirstReviewScope }: { readFirstReview
       }
 
       setDiscovery((previous) => {
+        if (!acceptCurrentReport) return previous;
         const next = progressFromTranscript(freshCanonicalOpening ? EMPTY_DISCOVERY : previous, nextTranscript);
         if (!qaEnabled && !readFirstReviewScope && ready && matchedReview
           && (matchedReview.kind === "part-ii-line" || matchedReview.kind === "part-ii-quote")

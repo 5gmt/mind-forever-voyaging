@@ -1,4 +1,5 @@
 import { expect, test } from "@playwright/test";
+import { controlBridgeTranscripts } from "./controlled-bridge";
 
 test.beforeEach(async ({ page }) => {
   await page.addInitScript(() => {
@@ -112,6 +113,7 @@ test("Japanese opening, Communications, and PEOF copy restores exactly to Englis
 
 test("stateful controls preserve canonical transport and excluded English boundaries", async ({ page }) => {
   test.setTimeout(60_000);
+  const { hold, observeCurrent } = await controlBridgeTranscripts(page);
   await page.goto("/");
   await page.getByRole("dialog", { name: "A Mind Forever Voyaging" }).getByRole("button", { name: "始める · ガイド付き" }).click();
   const continueButton = page.getByRole("button", { name: /原作を始める/ });
@@ -120,31 +122,16 @@ test("stateful controls preserve canonical transport and excluded English bounda
   await expect(page.locator("#command-input")).toBeEnabled({ timeout: 30_000 });
 
   const frame = page.frameLocator('iframe[src="/player.html"]');
+  await hold();
   await frame.locator("body").evaluate(() => {
-    const state = window as typeof window & { AMFVObservedCommands?: string[]; AMFVParentPost?: typeof window.parent.postMessage };
+    const state = window as typeof window & { AMFVObservedCommands?: string[] };
     state.AMFVObservedCommands = [];
-    state.AMFVParentPost = window.parent.postMessage.bind(window.parent);
-    window.parent.postMessage = ((message: unknown, targetOrigin: string) => {
-      const bridgeMessage = message as { channel?: string; type?: string };
-      if (bridgeMessage?.channel === "amfv:bridge" && bridgeMessage?.type === "transcript") return;
-      state.AMFVParentPost?.(message, targetOrigin);
-    }) as typeof window.parent.postMessage;
     window.addEventListener("message", (event) => {
-      if (event.data?.channel === "amfv:bridge" && event.data?.type === "command") state.AMFVObservedCommands?.push(event.data.command);
+      if (event.source === window.parent && event.origin === location.origin
+        && event.data?.channel === "amfv:bridge" && event.data?.type === "command") state.AMFVObservedCommands?.push(event.data.command);
     });
   });
-  const report = async (text: string, statusText = "Mode: Communications Mode") => frame.locator("body").evaluate((_body, { text, statusText }) => {
-    const state = window as typeof window & { AMFVParentPost?: typeof window.parent.postMessage };
-    state.AMFVParentPost?.({
-      channel: "amfv:bridge",
-      type: "transcript",
-      text,
-      recentText: text,
-      statusText,
-      inputKind: "line",
-      acceptsInput: true,
-    }, window.location.origin);
-  }, { text, statusText });
+  const report = (text: string, statusText = "Mode: Communications Mode") => observeCurrent({ text, statusText });
   const observedCommands = () => frame.locator("body").evaluate(() => (window as typeof window & { AMFVObservedCommands?: string[] }).AMFVObservedCommands ?? []);
 
   await report("Do you want to quit? (y/n)");
@@ -183,4 +170,5 @@ test("stateful controls preserve canonical transport and excluded English bounda
   await report("Do you want to quit? (y/n)");
   await page.getByRole("group", { name: "質問に答える" }).getByRole("button", { name: "はい" }).click();
   await expect.poll(observedCommands).toContain("y");
+  expect(await observedCommands()).toEqual(["n", "enter library mode", "enter interface mode", "y"]);
 });

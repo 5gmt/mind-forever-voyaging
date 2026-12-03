@@ -531,7 +531,7 @@ export async function probeUnrecordedLivingRoom(page: Page, testInfo: TestInfo) 
 }
 
 export async function probeHomeBoundary(page: Page, testInfo: TestInfo, scenario: "history" | "guards" | "recording") {
-  const { hold, post, restart } = await controlBridgeTranscripts(page);
+  const { hold, post, capture, renderCurrent, observeCurrent, restart } = await controlBridgeTranscripts(page);
   const frame = await beginHomeProbe(page);
   await hold();
   const fixture = await homeFixture(), copy = await readHomeCopy();
@@ -553,13 +553,20 @@ export async function probeHomeBoundary(page: Page, testInfo: TestInfo, scenario
   const report = async (p: BridgePresentation, options: ReportOptions = {}) => {
     const current = options.reuse ? p : unique(p);
     const raw = current.lines.map(line => line.text).join("\n");
-    const payload = { type: "transcript", text: (options.prefix ?? "") + raw, recentText: raw,
-      statusText: options.status ?? `Mode: Simulation Mode${options.recording ? " (recording)" : ""} Location: ${options.place ?? "Living Room"} Date: 6/2/${options.year ?? 2041}`,
-      presentation: options.noPresentation ? undefined : current, inputKind: options.kind ?? "line", acceptsInput: options.ready ?? true };
+    const text = (options.prefix ?? "") + raw;
+    const statusText = options.status ?? `Mode: Simulation Mode${options.recording ? " (recording)" : ""} Location: ${options.place ?? "Living Room"} Date: 6/2/${options.year ?? 2041}`;
+    const inputKind = options.kind === "char" ? "char" : "line";
     await post({ type: "command", command: current.lines[0].text.slice(1) });
+    const captured = options.reuse
+      ? { type: "transcript", text, recentText: raw, statusText, inputKind, acceptsInput: true, presentation: current }
+      : options.noPresentation
+        ? await capture()
+        : await renderCurrent({ text, recentText: raw, statusText, presentation: current, inputKind });
+    const payload = { ...captured, presentation: options.noPresentation ? undefined : captured.presentation,
+      inputKind: options.kind ?? captured.inputKind, acceptsInput: options.ready ?? captured.acceptsInput };
     await post(payload);
     reports.push(payload);
-    return current;
+    return captured.presentation;
   };
   const fresh = async () => {
     const { opening } = await restart();
@@ -622,10 +629,7 @@ export async function probeHomeBoundary(page: Page, testInfo: TestInfo, scenario
     await expect(qualifiedProse()).toHaveCount(1);
     liveAnnouncements.push(await readLivePlace(page, "Living Room", "en", 2051));
     const surface = host.locator(".story-presentation-scroll");
-    const tail = unique(park);
-    tail.lines.splice(1, 0, ...Array.from({ length: 90 }, (_, i) => ({ ...tail.lines[1], id: `rolling-${i}`, text: "Time passes..." })));
-    tail.terminalLine = tail.activeInput!.line = tail.lines.length - 1;
-    await report(tail, { place: "Kennedy Park" });
+    await report(park, { place: "Kennedy Park", prefix: "Time passes...\n".repeat(90) });
     await expect(qualifiedProse()).toHaveCount(1);
     await surface.evaluate(el => { el.scrollTop = 0; el.dispatchEvent(new Event("scroll")); });
     await report(park, { place: "Kennedy Park" });
@@ -665,7 +669,7 @@ export async function probeHomeBoundary(page: Page, testInfo: TestInfo, scenario
     await hold(qa);
     const qaPresentation = unique(entrance);
     const raw = qaPresentation.lines.map(line => line.text).join("\n");
-    await post({ type: "transcript", text: "This simulation is based 10 years hence.\n" + raw,
+    await observeCurrent({ text: "This simulation is based 10 years hence.\n" + raw,
       recentText: raw, statusText: "Mode: Simulation Mode Location: Parkview Apartments Date: 6/2/2041", inputKind: "line", acceptsInput: true, presentation: qaPresentation }, qa);
     await expect(page.locator(".scene-home")).toHaveCount(0);
     await expect(qa.locator("#amfv-localized-presentation-host")).toBeHidden();
@@ -690,7 +694,7 @@ export async function probeHomeBoundary(page: Page, testInfo: TestInfo, scenario
     await fresh(); await report(look); await progress(0);
     await expect(input).toBeEnabled();
   }
-  await attachEvidence(testInfo, `home-controlled-${scenario}`, JSON.stringify({ provenance: "controlled bridge replay with native restart checkpoints, separate from natural route evidence", scenario, reports, ...(liveAnnouncements.length ? { liveAnnouncements } : {}) }));
+  await attachEvidence(testInfo, `home-controlled-${scenario}`, JSON.stringify({ provenance: "controlled DOM and native bridge capture with native restart checkpoints, separate from natural route evidence", scenario, reports, ...(liveAnnouncements.length ? { liveAnnouncements } : {}) }));
   await attachEvidence(testInfo, `home-controlled-${scenario}-accessibility`, await page.locator("body").ariaSnapshot(), "text/plain");
   await attachEvidence(testInfo, `home-controlled-${scenario}`, await page.screenshot(), "image/png");
 }

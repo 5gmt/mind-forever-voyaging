@@ -451,6 +451,7 @@ for (const checkpoint of ["opening", "Part II"] as const) {
     await page.getByRole("button", { name: "Leave QA and return to canonical story" }).click();
     await expect(page.locator("main")).toHaveAttribute("data-qa", "false");
     await expect(page.locator(".mode-subreadout")).toHaveText("ロックヴィル");
+    await expect(page.locator(".first-review-controls")).toHaveCount(0);
     await expect(page.locator(".mode-subreadout")).toHaveAttribute("lang", "ja");
     await expect(page.locator(".mode-readout")).toHaveText("Simulation");
     await expect(page.locator(".mode-readout")).toHaveAttribute("lang", "en");
@@ -474,15 +475,14 @@ for (const checkpoint of ["opening", "Part II"] as const) {
 
 test("keeps rolling first-entry state, re-entry, unknown places, and later phases in English", async ({ page }, testInfo) => {
   test.setTimeout(90_000);
-  const { hold, post, restart } = await controlBridgeTranscripts(page);
+  const { hold, post, observeCurrent, restart } = await controlBridgeTranscripts(page);
   const { presentation } = await startJapaneseStory(page, "actions");
   await hold();
-  const report = (text: string, statusText: string) => post({
-    type: "transcript", text, recentText: text, statusText, inputKind: "line", acceptsInput: true,
-  });
+  const report = (text: string, statusText: string) => observeCurrent({ text, statusText });
 
-  await report("This simulation is based 10 years hence.\n>", "Mode: Simulation Mode Location: Unobserved Room Date: 3/10/2041");
-  const longFirstEntryWindow = `${"Routine observation.\n".repeat(1200)}>`;
+  const firstEntry = ">ENTER SIMULATION MODE\nThis simulation is based 10 years hence.\n>";
+  await report(firstEntry, "Mode: Simulation Mode Location: Unobserved Room Date: 3/10/2041");
+  const longFirstEntryWindow = `${"Routine observation.\n".repeat(1200)}>LOOK\nUnobserved Room\n>`;
   await report(longFirstEntryWindow.slice(-20_000), "Mode: Simulation Mode Location: Unobserved Room Date: 3/10/2041");
   await expect(page.locator(".mode-subreadout")).toHaveText("ロックヴィル");
   await expect(page.locator(".mode-subreadout")).toHaveAttribute("lang", "ja");
@@ -525,7 +525,7 @@ test("keeps rolling first-entry state, re-entry, unknown places, and later phase
   await restart(async () => {
     await expect(presentation.locator("cite")).toHaveText("-- William Marsden");
   });
-  await report("This simulation is based 10 years hence.\n>", "Mode: Simulation Mode Location: Unobserved Room Date: 3/10/2041");
+  await report(firstEntry, "Mode: Simulation Mode Location: Unobserved Room Date: 3/10/2041");
   await expect(page.locator(".mode-subreadout")).toHaveText("ロックヴィル");
   await expect(page.locator(".mode-subreadout")).toHaveAttribute("lang", "ja");
 
