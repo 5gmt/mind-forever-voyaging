@@ -58,7 +58,7 @@ export function availableFirstReviewActions(state: FirstReviewObservationState):
 
 function isFirst2041(status: FirstReviewSignature["status"], frame: Stable) {
   const year = firstReviewYear(frame.statusText);
-  return /^simulation mode(?: \(recording\))?$/i.test(status.mode ?? "") && (year === "2041" || (!year && frame.eligibleFirst2041))
+  return frame.eligibleFirst2041 && /^simulation mode(?: \(recording\))?$/i.test(status.mode ?? "") && (!year || year === "2041")
     && status.chapter !== "II";
 }
 
@@ -81,8 +81,7 @@ function signature(frame: Stable, status: FirstReviewSignature["status"], start:
 }
 
 function validSignature(frame: Stable, accepted: FirstReviewAccepted) {
-  // Frame matching only uses the input identity and signed suffix.
-  return firstReviewFrameMatches(frame, { input: accepted.input, signature: accepted.signature });
+  return firstReviewFrameMatches(frame, accepted, accepted.stage);
 }
 
 function withLines(scope: FirstReviewHistoryScope, presentation: BridgePresentation): FirstReviewEvent {

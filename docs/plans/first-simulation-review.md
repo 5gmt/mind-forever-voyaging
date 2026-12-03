@@ -1,6 +1,6 @@
 # 初回Simulationの正式評価とPart II冒頭への移行計画
 
-> 状態: [計画 PR #140](https://github.com/5gmt/mind-forever-voyaging/pull/140) は独立 Sol の採択後に merge 済み。R1 の実測と採取実装を Sol が受け入れ、Work が文字入力と審査状態の設計を採択した。契約の反映差分は Sol の確認待ち。 [Sol の通常レビュー](https://github.com/5gmt/mind-forever-voyaging/pull/141#pullrequestreview-6140727736) [Work の設計判断](https://github.com/5gmt/mind-forever-voyaging/pull/141#pullrequestreview-6142856614)
+> 計画 PR と R1–R3 は merge 済み。R4 の PR #144 は Draft/Open、Issue #139 は open。Sol が `e904603` をレビューし、Work が限定的な引用識別、観測状態を確定する条件、Full 前の計測手順を採択した。修正と再検証を経て Sol が差分を確認する。Full と最終受入は保留中。 [計画 PR #140](https://github.com/5gmt/mind-forever-voyaging/pull/140) [Sol の R4 レビュー](https://github.com/5gmt/mind-forever-voyaging/pull/144#pullrequestreview-6159724100) [Work の R4 設計判断](https://github.com/5gmt/mind-forever-voyaging/pull/144#pullrequestreview-6160007883)
 >
 > 実装担当: Codex Cloud。実装時は `superpowers:executing-plans` に沿って各タスクの検証とPRを分ける。通常PRは独立Chat Sol、R4の最終受入はAstra / ChatGPT Work。
 >
@@ -40,7 +40,7 @@
 | 正式評価からPart II冒頭の最初の通常入力まで | 最初の調査ループを完結し、補助推定を原作と照合できる | **採択案**。二つのchar画面を含め、最初の通常入力で止める |
 | Part IIの新たなSimulationや他Communications outletへ進む | 遊べる範囲が広がる | 新年・新経路・割込み・課題を同時に増やすため後続へ |
 
-採択案は今回の設計判断であり、正式成功を実測済みという意味ではない。R1で原作が不足を報告した場合は失敗証拠を保存し、経路や先行録画窓を勝手に修正せずWorkへ戻す。
+計画採択後、R1 で正式成功と交通のみ非録画の不足を実測した。 [R1 の実測](../first-review-runtime-evidence.md)
 
 ## 範囲と保持する保証
 
@@ -61,8 +61,20 @@ R1 は raw turn、status、active input と受理済みのセッション文脈�
 通常の処理待ちでは送信を止め、直前に受理した段階と入力を保持する。
 実際の busy 拒否、安定報告の欠落や矛盾、RESTORE や未知の再接続では該当する支援と新規翻訳 scope を失効させる。
 一致する古い入力の再報告は無視する。
-同じ世代で受理した ABORT を起点に審査文脈を引き継ぎ、引用時に Grid から mode/year が消えても段階を維持する。
+Simulation 内の新規 2041 年 line の受理には親が認定する初回資格を使い、狭い画面で Date が欠ける場合は同じ世代の資格を引き継ぐ。
+同じ世代で受理した ABORT を起点に審査文脈を引き継ぎ、帰還後の判定には Simulation 内の初回資格を適用しない。
 最初の Part II line の scope を保存したら、審査の支援を終了する。
+
+審査の前の入力、受理済みの入力記録、操作できる送信先を変える候補は、同じ Document と世代で live target、suffix、status を照合し、履歴が受理してから確定する。
+この手順は event がない `first-2041`、carry、ready 復帰にも適用する。
+live と異なる遅延報告は候補を破棄し、受理済みの前の入力を保ったまま再照合まで支援を止める。
+現在の live 報告の矛盾や履歴で表現できない報告は失効させる。
+続行操作が `unavailable` を返した場合を含め、退避や再接続を経ても `reviewPastSimulation` を保持し、正規の opening restart まで未知の後続入力を英語で表示する。
+
+Part II の引用は、同じ Document と世代で live と履歴が受理した直前の正式成功、異なる新規 live char ID、署名付きの Poe 四行、帰属、空行と prompt がそろう場合に限って認識する。
+そのときの Grid は、正規化した `* PART II *`、厳密な先頭断片、空白のみを許容する。
+観測した Grid 原文を保持し、観測、projection、重複判定、送信直前で同じ引用専用の照合を使う。
+同じ入力の許容形の変化は履歴や送信予約を増やさない。 [R4 の設計判断](https://github.com/5gmt/mind-forever-voyaging/pull/144#pullrequestreview-6160007883) [境界契約](../first-review-boundary.md#part-ii-の引用を識別する条件)
 
 R2は冒頭のWilliam Marsden引用を持つ既存openingだけをrestart判定に使い、新しいchar projectionの成功をopeningの証拠にしない。受理済みの履歴とその時点のscopeを保持する。char1→char2→lineで古いcommand echoを重複表示せず、継続の入力を偽の英語commandとして履歴へ追加しない。識別不能時はcanonicalへ退避し、正しい既存履歴を別時点の本文で書き換えない。
 
@@ -71,6 +83,7 @@ R2 は二つの対象 char に限り、確定した Document、世代、terminal
 予約から対象の native input へ Space を一回送るまでを一つの同期処理に閉じる。
 同じ世代で消費した ID は再送せず、宛先が変わった場合は原作の表示と操作へ戻す。
 panel、locale、再描画や同一入力の再報告は入力を送らない。
+Classic の文字入力では原作の Buffer と native input が表示と操作を所有する。
 
 R1 は観測型、二つの char の識別と重複排除、履歴と recovery、同期送信のインターフェースを R2/R4 に渡す。
 `sourceLines` は受理した各 presentation で行 ID から計算する。
@@ -97,17 +110,30 @@ Church/Cinema/HomeのD1–D3委譲はPR #135の承認範囲のまま。同一hea
 
 ### 時間枠
 
-計画・R1〜R3の既存Transitテストは現行の660秒例外を変更しない。**R4で評価tailを接続する際はActions録画正例も540秒へ戻す案**とし、新しい尾部を従来の660秒例外に黙って含めない。これは未実測の設計目標であり、CIの成功予告ではない。
+R4 では Actions desktop 録画正例の暫定 660 秒を 540 秒へ戻し、七つの自然経路に同じ個別上限を適用する。
+実装 `91e0d94` の計測では Guided desktop がタイムアウトし、Actions desktop 録画正例の余裕が 11.700 秒だった。
+Sol と Work がレビューした head は `e904603` であり、修正後の head と current base で計測し直す。 [採取結果](../first-review-acceptance.md) [Work の R4 設計判断](https://github.com/5gmt/mind-forever-voyaging/pull/144#pullrequestreview-6160007883)
 
-R1はnative captureのprefix/tail/待機数を分けて測り、R4はCIと同じNode22・指定Chromium・dev server・1 worker・retry0・trace設定でGuided desktop、Actions desktop、代表narrowを測る。新経路全体が540秒で通ることと終了処理余裕を確認する。80%以下は設計目標、90%以上は既存の注意表示であり、テスト合否を変更しない。収まらない場合は失敗資料と区間時間を持ってWorkへ戻し、上限延長・assertion削減・さらに広い監査委譲・save再開で救済しない。
+1. 引用識別と観測確定の修正および短い回帰を先に終える。出力ディスクの使用量、空き容量、runner と server の終了を確認する。新しい出力先、Node 22、指定 Chromium、dev server、worker 1、retry 0、既存 trace 条件でそろえる。ディスク枯渇の試行は時間比較と受入の集計から除く。
+2. Guided desktop を同じ環境で current base と修正 head 各一回、同じ Transit 帰着点まで比較する。head の評価 tail は別に測る。起動、prefix の各区間、Transit、評価、添付と終了処理に分け、待機やポーリング、DOM/JSON 処理、描画、添付 I/O のうち時間を占める箇所を特定する。比較で説明できない遅延が残る場合は Actions desktop 録画正例も診断する。
+3. 時間の修正は実測で特定した箇所に限る。136/135 入力、録画窓、同じ live VM、既存 assertion、settled JSON/PNG/AX、D1–D3、六つの Home witness、case identity を保持する。安定した画面の取得と既存の監査分担を維持し、各セッションは途中から再開せず一回で通す。
+4. 修正後の同じ head と current base の組で七つの自然経路を完走し、全体、区間、終了処理の時間を記録する。懸案の二件には個別計測を追加して、複数の値から余裕を評価する。群の見積もりには完走した経路と既存四つの desktop 短期回帰を使い、Home と remaining の所要時間も記録する。
 
-全job35分 / Playwright global25分 / browser step28分、10群、retry0、現行packer/restore、通常Fastの保存なし、最終Fullの保存1日を維持する。Home/remainingの現行所要時間を含め、追加後の群時間もR4で報告する。成功済みの不変Fullを再実行して計測し直す必要はない。
+個別上限の使用率 80% 以下を設計目標とする。
+今回 Full に進む条件は、全件が 540 秒以内で成功し、Guided desktop と Actions desktop 録画正例が 90% 未満に収まる具体的な余裕を説明できることである。
+使用率が 80% を超え 90% 未満の場合は、終了処理を含む複数の実測と群の余裕を Sol が差分レビューで確認する。
+タイムアウトや 90% 以上が残る場合、または同じ環境で base も遅くローカルの絶対値を CI へ適用できない場合は、比較と時間を占める処理を示して Work の判断に戻す。
+この条件は今回のレビューに適用する。reporter は 90% 以上を注意表示し、テスト合否は既存の判定を使う。
+
+全 job 35 分、Playwright global 25 分、browser step 28 分、10 群、retry 0、現行 packer/restore、通常 Fast の保存なし、最終 Full の保存 1 日を維持する。
+個別上限と群全体の余裕をそれぞれ評価する。 [CI 運用](../ci-operation.md)
 
 ## 受入証拠
 
 - 6自然正例は各fresh sessionの開始space・decoder実値・先行111入力・交通帰着・評価tailを連続した要求列とinput IDで保存する。自然負例1件も同様。charはline submissionsとは別に数え、buffer消去・時計・part遷移は原作の出力として記録する。390pxで出力されない時計を補完しない。
 - 各正例で、ABORT後のCommunications（日本語1回）、正式成功char、Part II引用char、最初の通常line（後3地点はJA→EN→JA）のsettled JSON/PNG/accessibilityを対にする。通知の内容・順序・langはrawとDOMで検証し、未実行のlocale反復を捏造しない。
 - 成功charではS/L/M、manual scroll→panel→末尾、prompt・focus・owner/inertを確認。引用charは行・帰属・promptとlocale往復、最終lineは通常入力・history・source不変と支援のscope終了を確認する。char画面にline inputの可視性を要求しない。native Grid見出しは原文のまま残す。
+- narrow の三件は 390×844 の既定 M で最初の Part II line まで通す。短い実ブラウザー回帰では引用中の S/M/L と幅変更、locale 往復、所有者と focus、二つの char ID に各一回の明示 Space を照合する。新規セッションへの引用単独投入、成功未受理、閉じ星のない別章、未知 status、本文・帰属・prompt の欠落や改変、stale ID、RESTORE と Document 交換を拒否することを確かめる。
 - 自然不足負例では原作の不足項目、Part Iのままであること、通常line、成功文・二つの成功char・Part II支援が出ないことを確認する。不足のJA→EN→JAも保存する。YES/NOや再入場による修復は行わない。
 - Controlledの5ケースは自然証拠とは明示区分する。すべての新添付と旧添付・委譲先を、case identity / checkpoint / source raw / input / expected outcome / 実pathで結ぶ索引をR4が作る。
 - 最終Fullは修正・Solレビュー確定後のhead/current baseで `save_evidence=true`。全10群のindexと索引が列挙する**全payload**を期限内に取得し、ZIP size/digest/CRC、期待identity、厳密な全量復元、全元path、各caseとHome witnessの意味内容をWorkが独立監査する。ZIP数を20に固定せず、部分復元・診断run・別attemptを代用しない。
@@ -191,7 +217,8 @@ R2 は [採択済みの同期送信と履歴の契約](../first-review-boundary.
 - [x] 初回 2041 年の安定入力から ABORT 応答を経て審査文脈を継承し、通知、live target、直前の受理済み入力を結ぶ。処理待ちと失効を分け、実測した suffix と入力から event を生成する。英語の fallback と観測時の履歴 scope を維持し、最初の Part II line を受理した時点で初回審査の支援を終了する。
 - [ ] 既存7自然caseのT3証拠を終えた後にlive contextを返し、評価tailを接続する。既存95のidentity・assertion・六つのHome witness・D1–D3保持集合を比較する。Actions録画正例の上限はこの変更で540秒へ戻し、同じheadの実測で確認する。
 - [x] 短い3ケース `first-review observation boundaries` / `first-review assisted controls` / `first-review phase and recovery fallback` を追加。処理待ちと実 busy 拒否、同じ ID の矛盾、欠落と既知の古い通知、8/9 の不足、char 中の line 送信抑止、Guided の下書きと Actions の一回送信、Classic、locale、QA、RESTORE 不明、再入場、別章を固定する。
-- [ ] 各自然caseで本書のsettled checkpointと要求列を記録する。negativeを成功へ直さずPart Iで止める。Guided/Actions/narrowの区間時間、個別上限使用率、群時間の見込みを確認し、余裕不足はFull前にWorkへ戻す。
+- [ ] Sol の指摘を受けて引用の限定識別と event のない候補の確定境界を修正し、対象の単体と通常アプリ経由の制御 Chromium で検証する。live と異なる未受理の `first-2041` と carry、履歴拒否、拒否後の正当な応答と ABORT、Simulation 内の初回資格喪失、続行不能後の未知ターンを確認する。R1 の自然 fixture と R2 の制御試験用 scope を保持する。
+- [ ] Guided desktop の同環境 base/head 比較の後、各自然 case で settled checkpoint と要求列を記録する。交通不足例は Part I で止める。七件の完走と時間枠を同じ head/current base で確かめ、追加の個別計測と群の見積もりを Sol の差分レビューに添える。
 - [ ] lint / tsc / npm test / checksum、短い回帰、影響する自然経路、CI制御と完全分配を確認し、ローカルFullを一律に重ねない。受入対応表・正確なcase/path・保持と委譲の一覧・失敗/未検証事項をまとめる。
 - [ ] Sol通常レビュー後、最終head/current baseで証拠付きFullを1回行う。Workが全体受入・全10群の全量復元と内容監査を行い、readiness / behind=0 / mergeableでmerge。merge後Fast、#29報告、R4 closeを行う。最終CI/merge SHAはPRレビュー記録を正本にし、自己参照commitでFullを無効にしない。
 
@@ -205,4 +232,7 @@ R2 は [採択済みの同期送信と履歴の契約](../first-review-boundary.
 | locale/panel操作でnative入力を送る、char中にline commandを送る | R2 input回帰、R4 controls回帰 |
 | 初回終了後も初回Simulationの地名・操作・9/9説明を別phaseへ持ち越す | R4 phase/fallback回帰、Part II最初のline観測 |
 
-計画PRは説明文書のみのDocs/Fast。R1 fixture、R2の構造、R3 packet、R4統合はFull。通常Solレビューと、R1の新境界に対するWork設計採択・R4のWork最終受入を分ける。#44のprovenance方針、配備、追加CI最適化は別作業として保持する。
+計画 PR は説明文書のみの Docs/Fast。
+R1 fixture、R2 の構造、R3 packet、R4 統合は Full の対象とする。
+R4 は Work が採択した修正と時間条件を満たした差分を Sol が確認し、その後に最終 Full と Work の最終受入へ進む。
+#44 の provenance 方針、配備、追加 CI 最適化は別作業として扱う。

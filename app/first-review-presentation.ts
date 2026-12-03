@@ -8,7 +8,7 @@ export type FirstReviewInput = { session: number; id: string; kind: "line" | "ch
 export type FirstReviewSignature = {
   inputClasses: readonly string[];
   lines: readonly Pick<BridgePresentation["lines"][number], "id" | "text" | "classes" | "runs">[];
-  status: { mode: string | null; location: string | null; chapter: "I" | "II" | null };
+  status: { mode: string | null; location: string | null; chapter: "I" | "II" | null; rawText?: string };
 };
 export type FirstReviewHistoryScope = {
   kind: FirstReviewKind;
@@ -62,8 +62,22 @@ export const sameFirstReviewInput = (a: FirstReviewInput, b: FirstReviewInput) =
 export const sameFirstReviewCharTarget = (a: FirstReviewCharTarget | undefined, b: FirstReviewCharTarget) =>
   a !== undefined && a.document === b.document && a.stage === b.stage && sameFirstReviewInput(a.input, b.input);
 
-const sameStatus = (a: FirstReviewSignature["status"], b: FirstReviewSignature["status"]) =>
-  a.chapter === b.chapter && fold(a.mode) === fold(b.mode) && fold(a.location) === fold(b.location);
+function isQuoteStatus(status: FirstReviewSignature["status"]) {
+  if (status.mode !== null || status.location !== null) return false;
+  // The controlled R2 scope has only parsed status and still requires the full heading.
+  if (status.rawText === undefined) return status.chapter === "II";
+  const grid = clean(status.rawText).toUpperCase();
+  const heading = "* PART II *";
+  return heading.startsWith(grid) && status.chapter === (grid === heading ? "II" : null);
+}
+
+function sameStatus(a: FirstReviewSignature["status"], b: FirstReviewSignature["status"], stage?: FirstReviewKind | "first-2041") {
+  if (stage === "part-ii-quote") {
+    return isQuoteStatus(a) && isQuoteStatus(b)
+      && ((a.rawText !== undefined && b.rawText !== undefined) || a.chapter === b.chapter);
+  }
+  return a.chapter === b.chapter && fold(a.mode) === fold(b.mode) && fold(a.location) === fold(b.location);
+}
 
 const lineSignature = ({ id, text, classes, runs }: FirstReviewSignature["lines"][number]) =>
   [id, text, classes, runs.map((run) => [run.tag, run.text, run.classes])];
@@ -80,7 +94,7 @@ export function sameDocumentPresentation(report: BridgePresentation | null, live
 
 export const sameFirstReviewScope = (a: FirstReviewHistoryScope, b: FirstReviewHistoryScope) =>
   a.kind === b.kind && sameFirstReviewInput(a.input, b.input) && sameFirstReviewInput(a.previousInput, b.previousInput)
-  && sameStatus(a.signature.status, b.signature.status) && bodySignature(a.signature) === bodySignature(b.signature);
+  && sameStatus(a.signature.status, b.signature.status, a.kind) && bodySignature(a.signature) === bodySignature(b.signature);
 
 export function readFirstReviewStatus(statusText: string): FirstReviewSignature["status"] | null {
   const modes = [...statusText.matchAll(/\bMode:\s*([^\n]*?)(?=\s+Time:|\s+Location:|\n|$)/gi)];
@@ -89,12 +103,7 @@ export function readFirstReviewStatus(statusText: string): FirstReviewSignature[
   const chapter = headings[0]?.[1].toUpperCase() ?? null;
   const dates = [...statusText.matchAll(/\bDate:/gi)];
   if (modes.length > 1 || locations.length > 1 || headings.length > 1 || dates.length > 1 || (chapter !== null && chapter !== "I" && chapter !== "II")) return null;
-  return { mode: modes[0] ? clean(modes[0][1]) : null, location: locations[0] ? clean(locations[0][1]) : null, chapter };
-}
-
-export function firstReviewStatusMatches(statusText: string, status: FirstReviewSignature["status"]) {
-  const observed = readFirstReviewStatus(statusText);
-  return Boolean(observed && sameStatus(observed, status));
+  return { mode: modes[0] ? clean(modes[0][1]) : null, location: locations[0] ? clean(locations[0][1]) : null, chapter, rawText: statusText };
 }
 
 export function firstReviewYear(statusText: string) {
@@ -160,8 +169,7 @@ export function projectFirstReview(
   } else {
     const firstVerse = lines.findIndex((line) => !blank(line));
     const attribution = firstVerse + quote.length - 1;
-    if (!validPredecessor(scope, "char") || signature.status.chapter !== "II"
-      || signature.status.mode !== null || signature.status.location !== null || firstVerse < 1
+    if (!validPredecessor(scope, "char") || !isQuoteStatus(signature.status) || firstVerse < 1
       || quote.some((text, index) => clean(lines[firstVerse + index]?.text ?? "") !== text)
       || attribution >= end - 1 || !lines.slice(attribution + 1, end).every(blank)) return null;
     const rawVerse = lines.slice(firstVerse, attribution).map(({ text }) => text);
@@ -181,8 +189,13 @@ export function projectFirstReview(
     ? block : { ...block, text: localizeFirstReviewLeaf(locale, kind, block.text) }) };
 }
 
-export function firstReviewFrameMatches(frame: LiveReviewFrame, scope: Pick<FirstReviewHistoryScope, "input" | "signature">) {
-  return firstReviewStatusMatches(frame.statusText, scope.signature.status)
+export function firstReviewFrameMatches(
+  frame: LiveReviewFrame,
+  scope: Pick<FirstReviewHistoryScope, "input" | "signature"> & { kind?: FirstReviewKind },
+  stage: FirstReviewKind | "first-2041" | undefined = scope.kind,
+) {
+  const status = readFirstReviewStatus(frame.statusText);
+  return status !== null && sameStatus(status, scope.signature.status, stage)
     && Boolean(signedSuffix(frame.presentation, scope.input, scope.signature));
 }
 
@@ -255,14 +268,13 @@ export function sendFirstReviewSpace(
   target: FirstReviewCharTarget,
   isCurrent: () => boolean,
 ): "sent" | "already-consumed" | "unavailable" {
-  const expectedChapter = target.stage === "part-ii-quote" ? "II" : null;
   if (iframe.contentDocument !== target.document || !iframe.isConnected
-    || target.signature.status.chapter !== expectedChapter) return "unavailable";
+    || (target.stage === "part-ii-quote" ? !isQuoteStatus(target.signature.status)
+      : target.signature.status.chapter !== null)) return "unavailable";
   if (firstReviewSpaceConsumed(target)) return "already-consumed";
-  const sent = bridgeFor(target.document)?.sendSpace(target.document, target.input.id, ({ presentation, statusText }, reserve) => {
+  const sent = bridgeFor(target.document)?.sendSpace(target.document, target.input.id, (frame, reserve) => {
     if (!isCurrent() || iframe.contentDocument !== target.document || !iframe.isConnected || firstReviewSpaceConsumed(target)
-      || !firstReviewStatusMatches(statusText, target.signature.status)
-      || !signedSuffix(presentation, target.input, target.signature)) return false;
+      || !firstReviewFrameMatches(frame, target, target.stage)) return false;
     if (!reserve) return true;
     const reservations = consumed.get(target.document) ?? new Set<string>();
     reservations.add(consumptionKey(target.input));

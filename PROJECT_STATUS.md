@@ -118,14 +118,15 @@ R1 は採択済み 136 入力の新規セッション二件で原作の成功評
 4. R3 の実測に基づく英日文案は Sol の承認、最終 Full、readiness を経て merge 済み。 [英日文案](./docs/first-review-copy-packet.md) [R3 PR #142](https://github.com/5gmt/mind-forever-voyaging/pull/142)
 5. [R4 / #139](https://github.com/5gmt/mind-forever-voyaging/issues/139) の統合差分は、初回 2041 年の帰還から原作の評価を観測し、成功時は Part II 最初の通常入力、交通不足時は Part I の通常入力までを扱う。
    承認済みの英日本文と Main / companion の操作を既存の Transit 自然経路七件に接続し、短い制御ブラウザー三件を加えた。
-   デスクトップでは正式成功と交通不足を確認した。Guided desktop のタイムアウト、Actions desktop の時間余裕、390 px で原作の章見出しが欠ける表示条件は、Full 前に Work が判断する。
-   独立 Sol の通常レビュー、最新 head/base の証拠付き Full、Work の全量復元と最終受入を経て、この範囲を受入済みとする。 [R4 の受入記録](./docs/first-review-acceptance.md)
+   `91e0d94` の自然経路の計測では Guided desktop のタイムアウト、Actions desktop 録画正例の時間余裕、390 px の既定 M での引用識別が残件となった。
+   Sol が `e904603` の差分をレビューし、Work が引用の限定識別、live と履歴の受理による観測状態の確定、540 秒のまま再計測する手順を採択した。
+   修正後の七経路と時間の余裕を確認し、Sol の差分レビューを経てから最新 head/base の証拠付き Full と Work の全量復元、最終受入へ進む。
+   PR #144 は Draft/Open、Issue #139 は open、Full は未実行。 [Sol の R4 レビュー](https://github.com/5gmt/mind-forever-voyaging/pull/144#pullrequestreview-6159724100) [Work の R4 設計判断](https://github.com/5gmt/mind-forever-voyaging/pull/144#pullrequestreview-6160007883) [R4 の受入記録](./docs/first-review-acceptance.md)
 
-R4 の検証対象は67 unit、100 browser、35 CI制御である。
-既存97件の ID と10群を保持し、追加三件を remaining に配分する。
+レビュー対象 `e904603` の検証構成は 67 unit、100 browser、35 CI 制御で、既存 97 件の ID と 10 群を保持し、追加三件を remaining に配分した。
 七つの自然経路は既存の帰着証拠を保持し、先行 D1–D3 と六つの Home witness の分担を引き継ぐ。
-Actions 録画正例の暫定660秒は540秒へ戻す。
-時間計測、CI および最終受入の状況は R4 の受入記録と PR レビューに記録する。
+Actions 録画正例を含む七件の個別上限は 540 秒。
+Full 前の時間条件は計画、実測と CI および最終受入の状況は R4 の受入記録と PR レビューに記録する。 [計画の時間枠](./docs/plans/first-simulation-review.md#時間枠)
 
 正式評価とPart II冒頭は今回の新規対象、Part IIの調査・心理検査、他路線、再入場後の修復完走、後続年、他Communications outletは後続候補。Unknown output、RESTORE不明の英語fallbackを保持し、実saved-game RESTORE、実screen reader音声、本番配備、390pxで原作が出力しない時計を検証済みと扱わない。[#44](https://github.com/5gmt/mind-forever-voyaging/issues/44)は独立して扱う。
 

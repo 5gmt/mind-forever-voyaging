@@ -6,7 +6,7 @@ import { attachEvidence } from "./evidence-attachments";
 type Controls = "classic" | "guided" | "actions";
 type Context = Awaited<ReturnType<typeof acceptTransitMilestone>>;
 type LineCommand = "ABORT" | "WAIT FOR 5 MINUTES" | "PEOF";
-type NativeInputAudit = { lines: string[]; characters: { value: string; trusted: boolean }[] };
+type NativeInputAudit = { lines: string[]; characters: { value: string; trusted: boolean; inputId: string | undefined }[] };
 type Snapshot = { presentation: BridgePresentation; statusText: string };
 const labels = {
   ABORT: "シミュレーションを終了",
@@ -39,19 +39,27 @@ export async function acceptFirstReviewTail(page: Page, controls: Controls, info
   const deck = page.locator(".command-deck");
   const continueButton = deck.locator("#first-review-continue");
   const review = deck.getByRole("region", { name: "録画の審査" });
+  const readerSize = () => frame.locator("html").evaluate((node) => getComputedStyle(node).getPropertyValue("--glkote-buffer-size").trim());
+  const narrow = page.viewportSize()?.width === 390;
+  const initialReaderSize = narrow ? await readerSize() : undefined;
+  let quoteReaderSize: string | undefined;
   const prefix = await rawTrace();
   await frame.locator("body").evaluate(() => {
     const nativeAudit: NativeInputAudit = { lines: [], characters: [] };
     (window as unknown as { firstReviewNativeAudit: NativeInputAudit }).firstReviewNativeAudit = nativeAudit;
+    const recordSpace = (value: string, trusted: boolean) => {
+      const { presentation } = (window as unknown as { AMFVFirstReviewBridge: { read: () => Snapshot } }).AMFVFirstReviewBridge.read();
+      nativeAudit.characters.push({ value, trusted, inputId: presentation.lines[presentation.terminalLine]?.id });
+    };
     window.addEventListener("input", (event) => {
       const node = event.target;
       if (!(node instanceof HTMLTextAreaElement)) return;
       if (node.classList.contains("LineInput")) nativeAudit.lines.push(node.value);
-      else if (!event.isTrusted && node.maxLength === 1) nativeAudit.characters.push({ value: node.value, trusted: false });
+      else if (!event.isTrusted && node.maxLength === 1) recordSpace(node.value, false);
     }, true);
     window.addEventListener("keydown", (event) => {
       if (event.isTrusted && event.key === " " && event.target instanceof HTMLTextAreaElement && event.target.maxLength === 1) {
-        nativeAudit.characters.push({ value: event.key, trusted: true });
+        recordSpace(event.key, true);
       }
     }, true);
   });
@@ -146,8 +154,7 @@ export async function acceptFirstReviewTail(page: Page, controls: Controls, info
     await settings.click();
     for (const size of ["S", "L", "M"]) {
       await page.locator(".access-panel").getByRole("button", { name: size, exact: true }).click();
-      await expect.poll(() => frame.locator("html").evaluate((el) => getComputedStyle(el).getPropertyValue("--glkote-buffer-size").trim()))
-        .toBe(({ S: "15px", L: "20px", M: "17px" })[size]);
+      await expect.poll(readerSize).toBe(({ S: "15px", L: "20px", M: "17px" })[size]);
     }
     await settings.click();
     const scroll = host.locator(".story-presentation-scroll");
@@ -239,17 +246,21 @@ export async function acceptFirstReviewTail(page: Page, controls: Controls, info
       if (controls === "classic") await chooseControls("classic");
       raw = await continueFrom(raw);
       expect(raw.presentation.activeInput?.kind).toBe("char");
-      if (!/\* PART II \*/.test(raw.statusText)) {
-        await expect(continueButton).toHaveCount(0);
-        await expect(canonical).not.toHaveAttribute("inert", "");
-        await expect(canonical).toContainText("Edgar Allan Poe");
-        await expect(frame.locator("textarea.Input:not(.LineInput):not([disabled])")).toBeEnabled();
-        await checkpoint("first-review-quote-native-fallback");
+      if (narrow) {
+        expect(page.viewportSize()).toEqual({ width: 390, height: 844 });
+        expect(initialReaderSize).toBe("17px");
+        quoteReaderSize = await readerSize();
+        expect(quoteReaderSize).toBe("17px");
+        const heading = raw.statusText.replace(/\s+/g, " ").trim().toUpperCase();
+        expect("* PART II *".startsWith(heading), `Canonical quote Grid ${JSON.stringify(raw.statusText)}`).toBe(true);
+      } else {
+        expect(raw.statusText).toMatch(/\* PART II \*/);
       }
-      expect(raw.statusText).toMatch(/\* PART II \*/);
       expect(raw.statusText).not.toMatch(/Mode:|Location:|Time:|Date:/i);
       if (controls === "classic") await chooseControls("guided");
       const quote = host.locator("blockquote").last();
+      await expect(continueButton).toBeEnabled();
+      await expect(host).toBeVisible();
       await expect(quote.locator("cite")).toHaveText("エドガー・アラン・ポー");
       expect((await quote.locator("p").textContent())!.split("\n")).toHaveLength(4);
       await roundtrip("quote", /その闇の奥を見つめ/, /Deep into that darkness peering/);
@@ -275,15 +286,18 @@ export async function acceptFirstReviewTail(page: Page, controls: Controls, info
     await expect(waitEcho).toHaveCount(prefixWaitEchoes + requestedWaits);
     const final = await rawTrace();
     const commands = steps.filter(({ request }) => request !== " ").map(({ request }) => request);
+    const charIds = steps.filter(({ request }) => request === " ").map(({ preceding }) => preceding);
+    expect(charIds).toHaveLength(recorded ? 2 : 0);
+    expect(new Set(charIds).size).toBe(charIds.length);
     expect(final.requests).toEqual(controls === "classic" ? [...prefix.requests, ...commands] : prefix.requests);
     expect(await nativeAudit()).toEqual({ lines: commands,
-      characters: recorded ? Array.from({ length: 2 }, () => ({ value: " ", trusted: controls === "classic" })) : [] });
+      characters: charIds.map((inputId) => ({ value: " ", trusted: controls === "classic", inputId })) });
     expect(final.inputs.at(-1)?.inputId).toBe(inputId(raw));
   } finally {
     const trace = await rawTrace().catch(() => null);
     await attachEvidence(info, "first-review-runtime-observations", JSON.stringify({
       provenance: "Fresh Release 79 and the same live session as the completed Transit case",
-      controls, viewport: page.viewportSize(), startedAt, result, returnId, checkpoints, panels, steps, requestedWaits,
+      controls, viewport: page.viewportSize(), initialReaderSize, quoteReaderSize, startedAt, result, returnId, checkpoints, panels, steps, requestedWaits,
       observedMinutes: clock(beginning) === null ? null : observedMinutes,
       elapsedMs: Math.round(performance.now() - started), timeoutMs: info.timeout,
       prefixLineSubmissions: prefix.requests.length - 1, actualBridgeRequests: trace?.requests,

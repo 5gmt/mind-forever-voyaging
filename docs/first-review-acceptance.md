@@ -36,7 +36,7 @@ Classic の文字入力では原作の Buffer と native input を表示し、�
 | 通知と入室 | `first-review-runtime-observations.json` の時系列と `nativeSubmissions`。照合対象は通知二件、英語 `PEOF` の echo、オフィスの見出しと状態欄。待機回数と、原作が時計を出した通常入力間の時刻差を記録する。 |
 | 成功、引用、通常入力への復帰 | `first-review-{success,quote,part-ii-line}-{ja,en,ja-return}.json`、`.png`、`-accessibility.txt`。各言語で同じ停止点を測る。要求列は二つの連続する異なる char ID とそれぞれの Space を保持する。Classic の翻訳確認時には Guided に切り替え、Classic に戻して native Space で進む。 |
 | 成功時の読書と所有者 | `first-review-runtime-observations.json` の `panels` と、成功時の各言語の画像・アクセシビリティ。S/L/M、手動スクロールから companion の開閉と末尾復帰、同じ入力 ID、表示の所有者と inert、フォーカスを照合する。 |
-| 390 px で章見出しが欠けた場合 | `first-review-runtime-observations.json` の二つ目の char の Grid と本文。再実行時は `first-review-quote-native-fallback.{json,png}` と `-accessibility.txt` に原文と native input の所有を記録してから、完全な見出しを要求する assertion で失敗を報告する。 |
+| 390×844、既定の文字サイズ M | `first-review-runtime-observations.json` の `initialReaderSize` と `quoteReaderSize`、二つ目の char の原作 Grid と引用本文、二つの異なる ID に各一回の Space。引用専用の条件で、完全な見出し、その先頭断片、空白のいずれかと直前の受理済み成功を照合する。最初の Part II 通常入力まで採取する。 |
 | 交通不足 | `first-review-missing-transit-{ja,en,ja-return}.json`、`.png`、`-accessibility.txt`。先行交通の補助 8/9 と、原作本文の交通一件の不足をそれぞれ確認する。このケースの最終要求は評価を受け取った WAIT である。 |
 
 原作が時刻を出力しない幅では、ログに経過分数を補わない。
@@ -46,9 +46,9 @@ Classic の文字入力では原作の Buffer と native input を表示し、�
 
 | ケース | 固定する境界 | 添付接頭辞 |
 | --- | --- | --- |
-| `first-review observation boundaries` | 通常の処理待ち、実 bridge の busy、同一 ID の重複と矛盾、古い呼出し、入力の種別と表示の所有者 | `first-review-observation-boundaries` |
+| `first-review observation boundaries` | 通常の処理待ち、実 bridge の busy、同一 ID の重複と矛盾、古い呼出し、未受理の 2041 / WAIT 報告と真の応答、履歴拒否、初回資格の失効、続行不可の後の英語表示 | `first-review-observation-boundaries` |
 | `first-review assisted controls` | Main と companion、Guided の編集可能な下書き、Actions の一回送信、Classic、古い下書き、フォーカス中に切り替わった送信先の拒否 | `first-review-assisted-controls` |
-| `first-review phase and recovery fallback` | 交通不足、言語往復、RESTORE、再入場、欠落、失効後の古い報告、別章、QA 往復、引用をスクロールした後の Part II 通常本文の可視性 | `first-review-phase-and-recovery-fallback`、`first-review-line-viewport` |
+| `first-review phase and recovery fallback` | 交通不足、言語往復、RESTORE、再入場、欠落、失効後の古い報告、別章、QA 往復、Part II 通常本文の可視性、引用時の S/M/L と幅変更、raw Grid・所有・フォーカス、二つの ID に一回ずつの Space、照合不能な引用の退避 | `first-review-phase-and-recovery-fallback`、`first-review-line-viewport` |
 
 上の三件は `first-review-boundaries.spec.ts` の `remaining` 群に含む。
 各ケースは JSON、PNG と `-accessibility.txt` を保存する。
@@ -58,6 +58,7 @@ Classic の文字入力では原作の Buffer と native input を表示し、�
 
 単体テストは `tests/rendered-html.test.mjs` の `first review observes canonical results independently of the auxiliary checklist`、`first review scope expires on ambiguous recovery and later phases`、`first review copy respects event and input kind`。
 実測 fixture の受理結果、prefix の伸長と古い報告、失効、適用する葉と入力の種別を照合する。
+レビュー後に、受理済みの成功に続く引用の Grid 許容形と、Simulation 内の新しい通常入力に対する初回資格の単体回帰を追加した。
 
 ## 先行検証と監査の分担
 
@@ -78,6 +79,7 @@ Release 79 の `.z4`、historical ZIL、QA story、既存 fixture、bridge の m
 ## ローカル検証
 
 比較 base は、R3 を統合した `a67e11aa17f41f9bf2c6fc656119377ef729085c`。
+以下の初回実装の検証と時間は旧 head の記録であり、レビュー修正後の計測とは区別する。
 単体三件の失敗を実装前に確認した。
 Node 22 と Chromium 151.0.7922.34 で `npm run lint`、`npx tsc --noEmit`、`npm test`（67件）、短いブラウザー五件、CI 制御35件を実行した。
 workflow lint と Playwright reporter の制御も通過した。
@@ -90,6 +92,14 @@ Main の操作を既存のショートカット列に移し、交通支援と区
 短い制御試験は受理済みの char の重複、フォーカス前と途中の送信先の変更、メッセージを伴わない処理待ちと実際の busy を再現する。
 
 ## 個別時間と Full 前の判断
+
+Work は、同じ世代の成功と固有の引用を照合する条件を採択した。
+390 px の自然経路は既定 M のまま検証し、Grid の幅や表示設定は変更しない。
+540秒の上限と 80% 以下の設計目標を維持する。
+Guided と Actions 録画正例は 90% 未満の余裕を複数の実測で確認し、七つの自然経路と既存四件を含む群の見積もりを揃えてから Full を判断する。
+この条件は Playwright の合否や CI reporter の動作を変更しない。 [Work の判断](https://github.com/5gmt/mind-forever-voyaging/pull/144#pullrequestreview-6160007883) [採択済みの判定条件](first-review-boundary.md)
+
+### レビュー前の実測
 
 Node 22、指定 Chromium、開発サーバー、1 worker、retry 0、trace `retain-on-failure` で計測した。
 全体は Playwright reporter の終了処理込みの秒数。
@@ -123,13 +133,12 @@ Full の起動判断は、Guided のタイムアウトと Actions 録画正例�
 読みやすさの監査は S、L、M の順に実施し、既定の M に戻してから引用へ進んだ。
 引用と帰属が原作に現れた時点で、Grid の41列目までに出力された見出しは `* PART` までだった。
 Playwright の DOM 記録でも GridLine のテキストに章番号がなかった。
-現行の境界契約では完全な `* PART II *` が必要なため、この表示条件では原文と native input に戻る。
+当時の境界契約は完全な `* PART II *` を要求し、この表示条件では原文と native input に戻った。
 別の実機診断で、成功評価の文字入力までデスクトップで進み、390 px に切り替えて文字サイズを S にした場合は、47列の Grid に `* PART II *` が出た。
 承認済みの日本語の引用と、最初の Communications Mode の通常入力まで確認した。
 同じ手順で M にした診断では、公開された原文の引用に対して native Space を送ると、原作の Communications Mode の通常入力に進んだ。
 これらの診断は表示条件と原作入力の切り分けであり、自然経路の受入には含めない。
-この三件の最初の Part II 通常入力と、引用以降の日本語表示は受入未達である。
-Work の判断対象は、狭い幅で原作が完全な見出しを出せる表示条件と、欠けた見出しを使う場合の観測契約である。 [採択済みの判定条件](first-review-boundary.md)
+この旧試行では最初の Part II 通常入力と引用以降の日本語表示は受入未達だった。
 
 三つの narrow 試行は引用で止まったため、三件の計1103.987秒は途中までの合計である。
 群上限に対する見積もりは、追加の引用監査と通常入力の採取を含む完走データが得られた時点で更新する。
@@ -139,6 +148,12 @@ remaining に追加した三件のローカル経過は約34秒であり、異�
 表示位置を修正する前の Actions 正例では、最初の通常入力に達しても画像が直前の引用を表示していた。
 短い制御試験で通信本文の可視率0を再現し、最初の通常入力を受理した際に表示位置を新しい本文へ進めるよう修正した。
 通過したデスクトップ正例は修正後に、通信本文の末尾が画面内にあることを各言語で確認した。
+
+### レビュー修正後の実測
+
+Guided desktop は同じローカル環境の base と修正 head で、開発サーバーとブラウザーを立ち上げ直して比較する。
+同一の Transit 帰着までの区間を揃え、修正 head の審査 tail、添付と終了処理を分けて記録する。
+実測の head と base、七件の結果、Full 前に残る条件は [PR #144](https://github.com/5gmt/mind-forever-voyaging/pull/144) のレビュー記録に残す。
 
 ## レビュー後の受入
 

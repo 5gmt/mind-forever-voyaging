@@ -96,9 +96,14 @@ R4 では、従来の97件と追加三件を含む100件の Playwright ID を10�
 Matrixの `fail-fast` は無効。各自然経路は途中分割や保存状態からの再開をしない。個別ケースの上限への接近は群分配だけでは解決しない。PR #135の先行監査分担後、最終FullのGuided desktopは315.313秒 / 540秒だった。次の自然経路拡張でも余裕を測り直す。
 
 R4 は desktop Actions 録画正例 `actions records a complete Brownline ride (desktop)` の暫定上限を660秒から540秒に戻す。
-同群の非録画負例も540秒であり、個別上限の合計18分に対して25分の群上限まで7分を残す。
-処理と終了時の所要時間は [R4 の実測](first-review-acceptance.md) を参照する。
-余裕不足は Full の前に区間時間を添えて Work に戻す。
+同群の非録画負例を含む七つの自然経路に 540 秒を適用する。
+Actions 群の二件の個別上限の合計は 18 分で、Playwright の群上限は 25 分である。
+
+R4 の最終 Full に先立ち、修正後の head と current base で七つの自然経路の完走と十分な時間の余裕を確認する。
+使用率 80% 以下を設計目標とし、Guided desktop と Actions desktop 録画正例は複数の個別計測で 90% 未満の余裕を説明する。
+80% を超え 90% 未満の場合は、終了処理を含む実測と群の余裕を Sol が確認する。
+タイムアウト、90% 以上、または同環境の base も遅く CI との比較ができない場合は、区間時間と支配的な処理を添えて Full の前に Work へ戻す。
+これは R4 のレビュー条件であり、reporter の注意表示とテストの合否は既存の判定を使う。 [R4 の計測手順](plans/first-simulation-review.md#時間枠) [R4 の採取結果](first-review-acceptance.md)
 
 グループ実行のreporterは期待されるcase一覧、完了結果、時間、retry、添付pathを逐次記録し、skip / retry / 期待された失敗もFull成功とは扱わない。テスト時間は保存を要求しないFullでもjob summaryに残す。通常の `npm run test:e2e` は従来の設定のまま。
 

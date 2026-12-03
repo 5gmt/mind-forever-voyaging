@@ -815,6 +815,7 @@ export default function PrismEdition({ readFirstReviewScope }: { readFirstReview
           reviewReadyRef.current = false;
           setAcceptsInput(false);
           setPresentationState({ history: previous.history, recovering: true,
+            reviewPastSimulation: previous.reviewPastSimulation,
             reviewNativeOnly: Boolean(previous.reviewTarget || previous.reviewNativeOnly) });
         }
         setLocalizedHost(currentLocalizedHost(activeFrame));
@@ -849,7 +850,7 @@ export default function PrismEdition({ readFirstReviewScope }: { readFirstReview
         // invalidate the disposable display cache on this bridge path too.
         if (!qaEnabled && /^restore$/i.test(entered)) {
           invalidateFirstReview("restore");
-          setPresentationState({ history: [], recovering: true });
+          setPresentationState({ history: [], recovering: true, reviewPastSimulation: presentationStateRef.current.reviewPastSimulation });
           initialSimulationRef.current = "unknown";
           setInitialSimulationState("unknown");
           cityHallOfficialRef.current = "unknown";
@@ -887,7 +888,6 @@ export default function PrismEdition({ readFirstReviewScope }: { readFirstReview
       const nextPromptId = nextPresentation?.lines[nextPresentation.activeInput?.line ?? -1]?.id;
       if (submittedTransitPromptRef.current && nextPromptId === submittedTransitPromptRef.current
         && event.data.acceptsInput === true) return;
-      if (nextPromptId && event.data.acceptsInput === true) submittedTransitPromptRef.current = undefined;
       const nextTranscript = typeof event.data.text === "string" ? event.data.text : "";
       const nextRecent = typeof event.data.recentText === "string" ? event.data.recentText : nextTranscript.slice(-5000);
       const status = typeof event.data.statusText === "string" ? event.data.statusText : "";
@@ -908,14 +908,14 @@ export default function PrismEdition({ readFirstReviewScope }: { readFirstReview
       const activeReview = priorObservation.context;
       const expectedId = activeReview.kind === "active" ? activeReview.current.input.id : previousPresentation.history.at(-1)?.id;
       const submittedId = reviewSubmittedRef.current?.session === session ? reviewSubmittedRef.current.id : undefined;
-      if (!qaEnabled && !readFirstReviewScope && ready && !documentChanged && !openingRestart && nextPromptId
-        && priorObservation.accepted.has(nextPromptId) && (expectedId !== nextPromptId || nextPromptId === submittedId)) {
-        // Classify a matching historical report before it can update room,
-        // transcript, package cues or any current control outside the observer.
-        const stale = observeFirstReview(priorObservation, { type: "stable", session, inputKind: reportKind, statusText: status,
-          presentation: nextPresentation, eligibleFirst2041: !firstReviewYear(status) || firstReviewYear(status) === "2041" });
-        if (stale.state.context.kind !== "invalidated") return;
-      }
+      const knownInput = nextPromptId ? priorObservation.accepted.get(nextPromptId) : undefined;
+      // Exact historical repeats can be discarded even after the review
+      // context expires. They must not update the room, transcript or controls.
+      if (!qaEnabled && !readFirstReviewScope && ready && !newGeneration && nextPresentation && knownInput
+        && (expectedId !== nextPromptId || nextPromptId === submittedId)
+        && (knownInput.stage !== "first-2041" || !firstReviewYear(status) || firstReviewYear(status) === "2041")
+        && knownInput.input.kind === reportKind
+        && firstReviewFrameMatches({ presentation: nextPresentation, statusText: status }, knownInput, knownInput.stage)) return;
       const knownReport = readFirstReviewScope && previousPresentation.history.find((entry) => entry.id === nextPromptId)?.firstReview;
       const verifyDocument = documentChanged || pristineOpening;
       const readLive = !qaEnabled && (verifyDocument || knownReport || priorReview?.input.kind === "char");
@@ -933,7 +933,7 @@ export default function PrismEdition({ readFirstReviewScope }: { readFirstReview
         && nextPromptId === previousPresentation.reviewTarget.input.id && firstReviewSpaceConsumed(previousPresentation.reviewTarget)) return;
       const suppliedScope = ready && playerDocument
         ? readFirstReviewScope?.({ document: playerDocument, session, presentation: nextPresentation, statusText: status }) : null;
-      let reviewScope = suppliedScope && ["success", "part-ii-quote", "part-ii-line"].includes(suppliedScope.kind) ? suppliedScope : null;
+      const reviewScope = suppliedScope && ["success", "part-ii-quote", "part-ii-line"].includes(suppliedScope.kind) ? suppliedScope : null;
       let live = readLive ? observedLive : reviewScope ? readLiveFirstReview(playerDocument) : null;
       const liveId = live?.presentation.lines[live.presentation.activeInput?.line ?? -1]?.id;
       const freshCanonicalOpening = !qaEnabled && pristineOpening && (documentChanged || openingRestart || Boolean(priorDocument?.awaitingOpening));
@@ -987,8 +987,74 @@ export default function PrismEdition({ readFirstReviewScope }: { readFirstReview
         ? displayLocationName(nextStatusLocation)
         : null;
 
-      modeRef.current = nextMode;
-      yearRef.current = nextYear;
+      let nextInitialSimulationState = initialSimulationRef.current;
+      if (!qaEnabled) {
+        const priorCanonicalMode = canonicalModeRef.current;
+        const observedSimulationEntry = /this simulation is based \d+ years hence/i.test(nextTranscript);
+        if (/\* part ii \*|simulations are available/i.test(nextTranscript)) {
+          nextInitialSimulationState = "complete";
+        } else if (priorCanonicalMode === "Simulation Mode" && nextMode !== "Simulation Mode" && nextInitialSimulationState === "active") {
+          nextInitialSimulationState = "complete";
+        } else if (nextMode === "Simulation Mode" && nextInitialSimulationState === "eligible" && observedSimulationEntry) {
+          nextInitialSimulationState = nextYear === 2041 ? "active" : "complete";
+        } else if (nextMode === "Simulation Mode" && priorCanonicalMode !== "Simulation Mode" && nextInitialSimulationState !== "eligible") {
+          nextInitialSimulationState = "complete";
+        }
+      }
+      const initial2041Scope = !qaEnabled && nextMode === "Simulation Mode" && nextYear === 2041
+        && nextInitialSimulationState === "active";
+      // A report is only a candidate. In particular, first-2041, WAIT carry
+      // and resuming the same prompt can change the target without an event.
+      let reviewCandidate = firstReviewRef.current;
+      let reviewHistoryTarget: FirstReviewInput | undefined;
+      const previousReview = reviewCandidate.context;
+      let reviewPastSimulation = !freshCanonicalOpening && Boolean(previousPresentation.reviewPastSimulation
+        || previousReview.kind === "finished" || (previousReview.kind === "active" && previousReview.current.stage !== "first-2041"));
+      if (!qaEnabled && !readFirstReviewScope && !awaitingOpening) {
+        if (!ready) {
+          markFirstReviewPending();
+        } else {
+          const observed = observeFirstReview(reviewCandidate, { type: "stable", session, eligibleFirst2041: initial2041Scope,
+            inputKind: reportKind, statusText: status, presentation: nextPresentation });
+          const candidate = observed.state.context;
+          const invalidReview = candidate.kind === "invalidated" && candidate !== previousReview;
+          if (observed.state !== reviewCandidate || observed.event) {
+            const target = candidate.kind === "active" ? candidate.current : observed.event;
+            live = readLive ? observedLive : readLiveFirstReview(playerDocument);
+            const document = canonicalDocumentRef.current;
+            const stage = candidate.kind === "active" ? candidate.current.stage : observed.event?.kind;
+            const matchesLive = live && (target
+              ? !revoked?.has(target.input.id) && firstReviewFrameMatches(live, target, stage)
+                && (stage !== "first-2041" || firstReviewYear(live.statusText) === firstReviewYear(status))
+              : live.statusText === status && (nextPresentation?.activeInput
+                ? sameDocumentPresentation(nextPresentation, live.presentation)
+                : !live.presentation.activeInput || (!nextPresentation && previousReview.kind === "active"
+                  && firstReviewFrameMatches(live, previousReview.current, previousReview.current.stage))));
+            const sameTarget = matchesLive && document?.document === playerDocument && document?.session === session;
+            if (!sameTarget) {
+              // Keep the accepted predecessor available to the next real
+              // response, but suspend assistance while its target is unknown.
+              markFirstReviewPending();
+              clearReviewDraft();
+              reviewReadyRef.current = false;
+              const kind = live?.presentation.activeInput?.kind ?? reportKind;
+              setPresentationState({ history: previousPresentation.history, recovering: true, reviewPastSimulation,
+                reviewNativeOnly: kind === "char" });
+              setInputKind(kind);
+              setAcceptsInput(false);
+              return;
+            }
+            reviewCandidate = observed.state;
+            matchedReview = observed.event;
+            reviewHistoryTarget = target?.input;
+          }
+          reviewRequired = Boolean(matchedReview || invalidReview || (!freshCanonicalOpening && reportKind === "char" && priorReview?.input.kind === "char"));
+          if (previousReview.kind === "active" && previousReview.current.stage === "first-2041"
+            && nextMode === "Communications Mode") reviewPastSimulation = true;
+        }
+      }
+
+      if (nextPromptId && ready) submittedTransitPromptRef.current = undefined;
       if (freshCanonicalOpening) {
         lastPackageCueRef.current = -1;
         visitedYearsRef.current = [];
@@ -1040,63 +1106,6 @@ export default function PrismEdition({ readFirstReviewScope }: { readFirstReview
       const recentCommands = [...nextRecent.matchAll(/>[ \t]*([^\r\n]+)(?:\r?\n|$)/g)];
       const recentCommand = recentCommands.at(-1);
       const responseAfterCommand = recentCommand?.index === undefined ? nextRecent : nextRecent.slice(recentCommand.index + recentCommand[0].length);
-      if (!qaEnabled) {
-        const priorCanonicalMode = canonicalModeRef.current;
-        canonicalModeRef.current = nextMode;
-        const observedSimulationEntry = /this simulation is based \d+ years hence/i.test(nextTranscript);
-        let nextInitialSimulationState = initialSimulationRef.current;
-        if (/\* part ii \*|simulations are available/i.test(nextTranscript)) {
-          nextInitialSimulationState = "complete";
-        } else if (priorCanonicalMode === "Simulation Mode" && nextMode !== "Simulation Mode" && nextInitialSimulationState === "active") {
-          nextInitialSimulationState = "complete";
-        } else if (nextMode === "Simulation Mode" && nextInitialSimulationState === "eligible" && observedSimulationEntry) {
-          nextInitialSimulationState = nextYear === 2041 ? "active" : "complete";
-        } else if (nextMode === "Simulation Mode" && priorCanonicalMode !== "Simulation Mode" && nextInitialSimulationState !== "eligible") {
-          nextInitialSimulationState = "complete";
-        }
-        if (nextInitialSimulationState !== initialSimulationRef.current) {
-          initialSimulationRef.current = nextInitialSimulationState;
-          setInitialSimulationState(nextInitialSimulationState);
-        }
-      }
-      const initial2041Scope = !qaEnabled && nextMode === "Simulation Mode" && nextYear === 2041
-        && initialSimulationRef.current === "active";
-      // Only commit the observer's candidate once the matching live target and
-      // history entry have both been accepted by the presentation owner.
-      let reviewCandidate = firstReviewRef.current;
-      const previousReview = reviewCandidate.context;
-      let reviewPastSimulation = !freshCanonicalOpening && Boolean(previousPresentation.reviewPastSimulation
-        || previousReview.kind === "finished" || (previousReview.kind === "active" && previousReview.current.stage !== "first-2041"));
-      if (!qaEnabled && !readFirstReviewScope && !awaitingOpening) {
-        if (!ready) {
-          markFirstReviewPending();
-        } else {
-          const previousInput = previousReview.kind === "active" ? previousReview.current.input
-            : previousReview.kind === "finished" ? previousReview.final.input : null;
-          const observed = observeFirstReview(reviewCandidate, { type: "stable", session, eligibleFirst2041: initial2041Scope,
-            inputKind: reportKind, statusText: status, presentation: nextPresentation });
-
-          reviewCandidate = observed.state;
-          reviewScope = observed.event;
-          if (reviewScope && playerDocument && !revoked?.has(reviewScope.input.id)) {
-            live = readLiveFirstReview(playerDocument);
-            matchedReview = live && firstReviewFrameMatches(live, reviewScope) ? reviewScope : null;
-          }
-          const candidate = reviewCandidate.context;
-          reviewPastSimulation ||= Boolean(reviewScope);
-          const invalidReview = candidate.kind === "invalidated" && previousReview.kind === "active" && reviewPastSimulation;
-          reviewRequired = Boolean(reviewScope || invalidReview || (priorReview?.input.kind === "char" && !freshCanonicalOpening));
-          if ((reviewScope && !matchedReview) || invalidReview) {
-            reviewCandidate = observeFirstReview(reviewCandidate, { type: "invalidate", session,
-              reason: candidate.kind === "invalidated" ? candidate.reason : "target-changed" }).state;
-          }
-          if (nextPromptId && previousInput?.id !== nextPromptId) {
-            clearReviewDraft();
-            reviewSubmittedRef.current = null;
-          }
-          reviewReadyRef.current = Boolean(matchedReview);
-        }
-      }
       const liveKind = live?.presentation.activeInput?.kind;
       const transitLine = event.data.inputKind === "line";
       const transitHasStatus = Boolean(nextStatusLocation) && /Mode:\s*Simulation Mode\b/i.test(status);
@@ -1213,6 +1222,7 @@ export default function PrismEdition({ readFirstReviewScope }: { readFirstReview
       setHomeControlsRoom(homeLine ? homeRoom : undefined);
       // Keep the accepted history through processing and fall back to native
       // ownership when a stable review frame cannot be represented safely.
+      let acceptCurrentReport = true;
       if (!qaEnabled && ready) {
         setLiveCanonicalPresentation(nextPresentation);
         const reconciliation = awaitingOpening || (!freshCanonicalOpening && reviewRequired && !matchedReview)
@@ -1228,24 +1238,50 @@ export default function PrismEdition({ readFirstReviewScope }: { readFirstReview
             originalStory: reviewPastSimulation && !matchedReview,
             openingRestart: freshCanonicalOpening,
           });
-        const reviewTarget: FirstReviewCharTarget | undefined = reconciliation.representable && playerDocument
+        const lastEntry = reconciliation.history.at(-1);
+        const representable = reconciliation.representable && (!reviewHistoryTarget
+          || (lastEntry?.id === reviewHistoryTarget.id && lastEntry.presentation.activeInput?.kind === reviewHistoryTarget.kind));
+        const reviewTarget: FirstReviewCharTarget | undefined = representable && playerDocument
           && matchedReview?.input.kind === "char" && (matchedReview.kind === "success" || matchedReview.kind === "part-ii-quote")
           ? { document: playerDocument, input: { ...matchedReview.input, kind: "char" }, stage: matchedReview.kind, signature: matchedReview.signature }
           : undefined;
         if (!readFirstReviewScope) {
-          firstReviewRef.current = !reconciliation.representable && matchedReview
-            ? observeFirstReview(reviewCandidate, { type: "invalidate", session, reason: "conflicting" }).state
-            : reviewCandidate;
+          if (reviewHistoryTarget && !representable) {
+            invalidateFirstReview("conflicting");
+          } else if (reviewCandidate.context.kind === "invalidated" && reviewCandidate.context !== previousReview) {
+            invalidateFirstReview(reviewCandidate.context.reason);
+          } else {
+            const previousInput = previousReview.kind === "active" ? previousReview.current.input : undefined;
+            if (reviewHistoryTarget && (!previousInput || !sameFirstReviewInput(previousInput, reviewHistoryTarget))) {
+              clearReviewDraft();
+              reviewSubmittedRef.current = null;
+            }
+            firstReviewRef.current = reviewCandidate;
+            reviewReadyRef.current = representable && Boolean(matchedReview);
+          }
+        }
+        acceptCurrentReport = !reviewHistoryTarget || representable;
+        if (acceptCurrentReport) {
+          canonicalModeRef.current = nextMode;
+          if (nextInitialSimulationState !== initialSimulationRef.current) {
+            initialSimulationRef.current = nextInitialSimulationState;
+            setInitialSimulationState(nextInitialSimulationState);
+          }
         }
         const context = firstReviewRef.current.context;
         const commands = availableFirstReviewActions(firstReviewRef.current).filter((action) => action !== "Space");
-        const reviewLineTarget = reconciliation.representable && playerDocument && context.kind === "active" && context.current.input.kind === "line" && commands.length
+        const reviewLineTarget = representable && playerDocument && context.kind === "active" && reviewHistoryTarget
+          && sameFirstReviewInput(reviewHistoryTarget, context.current.input) && context.current.input.kind === "line" && commands.length
           ? { document: playerDocument, input: context.current.input, signature: context.current.signature, commands,
             observedYear: firstReviewYear(status) } : undefined;
-        setPresentationState({ history: reconciliation.history, recovering: !reconciliation.representable, reviewTarget,
+        setPresentationState({ history: representable ? reconciliation.history : previousPresentation.history, recovering: !representable, reviewTarget,
           reviewLineTarget, reviewPastSimulation,
-          reviewLine: reconciliation.representable && matchedReview?.kind === "part-ii-line",
+          reviewLine: representable && matchedReview?.kind === "part-ii-line",
           reviewNativeOnly: !freshCanonicalOpening && (awaitingOpening || reviewRequired) && !reviewTarget && (liveKind ?? reportKind) === "char" });
+      }
+      if (acceptCurrentReport && (ready || firstReviewRef.current.context.kind !== "active")) {
+        modeRef.current = nextMode;
+        yearRef.current = nextYear;
       }
       setTranscriptRevision((revision) => revision + 1);
       setMode(nextMode);
@@ -1352,7 +1388,7 @@ export default function PrismEdition({ readFirstReviewScope }: { readFirstReview
     // submission, before Parchment opens its canonical file interaction.
     if (!qaEnabled && /^restore$/i.test(normalized.trim())) {
       invalidateFirstReview("restore");
-      setPresentationState({ history: [], recovering: true });
+      setPresentationState({ history: [], recovering: true, reviewPastSimulation: presentationStateRef.current.reviewPastSimulation });
       initialSimulationRef.current = "unknown";
       setInitialSimulationState("unknown");
       cityHallOfficialRef.current = "unknown";
@@ -1627,7 +1663,7 @@ export default function PrismEdition({ readFirstReviewScope }: { readFirstReview
     resetTransit();
     setSceneText("");
     setGridText("");
-    setPresentationState({ history: [], recovering: true });
+    setPresentationState({ history: [], recovering: true, reviewPastSimulation: presentationStateRef.current.reviewPastSimulation });
     setKnownModes([]);
     setDiscovery(EMPTY_DISCOVERY);
     setCommand("");
@@ -1786,7 +1822,8 @@ export default function PrismEdition({ readFirstReviewScope }: { readFirstReview
       if (result === "unavailable") {
         invalidateFirstReview("target-changed");
         canonicalDocumentRef.current?.revokedReviewInputs.add(target.input.id);
-        setPresentationState({ history: presentationStateRef.current.history, recovering: true, reviewNativeOnly: true });
+        const previous = presentationStateRef.current;
+        setPresentationState({ history: previous.history, recovering: true, reviewPastSimulation: previous.reviewPastSimulation, reviewNativeOnly: true });
       } else {
         markFirstReviewPending(" ");
         setAcceptsInput(false);

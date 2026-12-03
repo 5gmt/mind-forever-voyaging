@@ -223,7 +223,7 @@ test("localizes only presentation while preserving raw English mechanics", async
   assert.match(shell, /progressFromTranscript\(freshCanonicalOpening \? EMPTY_DISCOVERY : previous, nextTranscript\)/);
   assert.match(shell, /projectPresentationHistory\(presentationState\.history, locale, (?:[^)]+)\)/);
   assert.match(shell, /reconcilePresentationHistory\(previousPresentation\.history, nextPresentation/);
-  assert.match(shell, /event\.data\.type === "command"[\s\S]*\^restore\$[\s\S]*setPresentationState\(\{ history: \[\], recovering: true \}\)/i);
+  assert.match(shell, /event\.data\.type === "command"[\s\S]*?\^restore\$[\s\S]*?setPresentationState\(\{ history: \[\], recovering: true\b/i);
   assert.match(shell, /const ready = event\.data\.acceptsInput === true/);
   assert.match(shell, /if \(!qaEnabled && ready\)/);
   assert.match(shell, /createPortal\(/);
@@ -3701,6 +3701,104 @@ const firstReviewFrame = (observation, eligibleFirst2041 = false, session = 1) =
   presentation: observation.presentation,
 });
 
+test("the accepted success recognizes one signed quote across allowed Grid changes", async () => {
+  const { firstReviewFrameMatches, projectFirstReview } = await import("../app/first-review-presentation.ts");
+  const { initializeFirstReview, observeFirstReview, availableFirstReviewActions } = await import("../app/first-review-observation.ts");
+  const { sessions } = await readFirstReviewFixture();
+  const { observations, review: { steps } } = sessions[0];
+  const observe = (state, observation, eligible = false) => observeFirstReview(state, firstReviewFrame(observation, eligible));
+  const simulation = observe(initializeFirstReview(1), observations.at(-1), true).state;
+  const success = steps.slice(0, 25).reduce((state, step) => observe(state, step.observation).state, simulation);
+  const quote = steps[25].observation;
+  const withGrid = (bridgeStatusText) => ({ ...quote, bridgeStatusText });
+  const clipped = withGrid("                                   * PART ");
+  const result = observe(success, clipped);
+  assert.equal(result.event?.kind, "part-ii-quote");
+  assert.equal(result.event.previousInput.id, steps[24].observation.inputId);
+  assert.equal(result.event.input.id, quote.inputId);
+  assert.equal(result.event.signature.status.chapter, null);
+  assert.equal(result.event.signature.status.rawText, clipped.bridgeStatusText);
+  assert.equal(projectFirstReview(quote.presentation, result.event, "ja")?.blocks.find(({ kind }) => kind === "quote")?.attribution, "エドガー・アラン・ポー");
+
+  const quotedHistory = reconcilePresentationHistory([], steps[23].observation.presentation).history;
+  const evaluation = firstReviewTurn(steps[24], "success");
+  const evaluationHistory = reconcilePresentationHistory(quotedHistory, evaluation.presentation, { firstReview: evaluation.scope }).history;
+  const acceptedHistory = reconcilePresentationHistory(evaluationHistory, quote.presentation, { firstReview: result.event }).history;
+  assert.equal(acceptedHistory.length, evaluationHistory.length + 1);
+
+  for (const grid of ["", " \n\u00a0", "*", "* part i", "  *  PART II", quote.bridgeStatusText]) {
+    const frame = firstReviewFrame(withGrid(grid));
+    assert.equal(firstReviewFrameMatches(frame, result.event), true, JSON.stringify(grid));
+    const repeated = observeFirstReview(result.state, frame);
+    assert.equal(repeated.event?.kind, "part-ii-quote", JSON.stringify(grid));
+    assert.equal(repeated.state.accepted, result.state.accepted);
+    assert.deepEqual(availableFirstReviewActions(repeated.state), ["Space"]);
+    const newlyObserved = observeFirstReview(success, frame);
+    assert.equal(newlyObserved.event?.kind, "part-ii-quote", JSON.stringify(grid));
+    assert.deepEqual(reconcilePresentationHistory(acceptedHistory, quote.presentation, { firstReview: newlyObserved.event }),
+      { history: acceptedHistory, representable: true });
+  }
+
+  for (const grid of ["* PART I *", "* PART III *", "* PART IV", "* PORT", "unknown", "* PART II *\nunknown",
+    "* PART\nDate: 1/1/2041", "Time: 5:30AM", "Mode: Communications Mode", "Location: Dr. Perelman's Office"]) {
+    const frame = firstReviewFrame(withGrid(grid));
+    assert.equal(firstReviewFrameMatches(frame, result.event), false, grid);
+    assert.equal(observeFirstReview(success, frame).event, null, grid);
+    assert.equal(observeFirstReview(result.state, frame).state.context.kind, "invalidated", grid);
+  }
+  const legacyQuote = firstReviewTurn(steps[25], "part-ii-quote");
+  assert.equal(firstReviewFrameMatches(firstReviewFrame(clipped), legacyQuote.scope), false);
+  assert.equal(firstReviewFrameMatches(firstReviewFrame(quote), legacyQuote.scope), true);
+  assert.equal(observe(initializeFirstReview(1), clipped).event, null);
+  assert.equal(observe(simulation, clipped).event, null);
+
+  const submitted = observeFirstReview(result.state, { type: "pending", session: 1,
+    submission: { target: result.event.input, action: "Space" } }).state;
+  assert.deepEqual(observe(submitted, withGrid("")), { state: submitted, event: null });
+  const completed = observe(submitted, steps[26].observation);
+  assert.equal(completed.event?.kind, "part-ii-line");
+  assert.deepEqual(availableFirstReviewActions(completed.state), []);
+
+  for (const mutate of [
+    ({ lines }) => { lines.find(({ text }) => text.includes("Doubting, dreaming")).text = "Different poem"; },
+    ({ lines }) => { lines.find(({ text }) => text.includes("Edgar Allan Poe")).text = "Missing attribution"; },
+    ({ lines }) => { lines.findLast(({ classes }) => classes.includes("BlankPara")).classes = ["BufferLine"]; },
+    ({ lines, terminalLine }) => { lines[terminalLine].text = "Different prompt"; },
+    ({ lines, terminalLine }) => { lines[terminalLine].id = steps[24].observation.inputId; },
+  ]) {
+    const altered = structuredClone(clipped);
+    mutate(altered.presentation);
+    assert.equal(observe(success, altered).event, null);
+  }
+  assert.equal(observeFirstReview(success, firstReviewFrame(clipped, false, 2)).event, null);
+  const restored = observeFirstReview(success, { type: "invalidate", session: 1, reason: "restore" }).state;
+  assert.equal(observe(restored, clipped).event, null);
+});
+
+test("a new 2041 line requires current first-Simulation eligibility", async () => {
+  const { initializeFirstReview, observeFirstReview, availableFirstReviewActions } = await import("../app/first-review-observation.ts");
+  const { sessions } = await readFirstReviewFixture();
+  const { observations, review: { steps } } = sessions[0];
+  const [before, after] = observations.slice(-2);
+  const afterId = after.presentation.lines.at(-1).id;
+  const initial = observeFirstReview(initializeFirstReview(1), firstReviewFrame(before, true)).state;
+  assert.deepEqual(availableFirstReviewActions(initial), ["ABORT"]);
+  assert.match(after.bridgeStatusText, /Date:.*2041/i);
+  assert.notEqual(before.presentation.lines.at(-1).id, afterId);
+  const ineligible = observeFirstReview(initial, firstReviewFrame(after));
+  assert.equal(ineligible.event, null);
+  assert.equal(ineligible.state.accepted.has(afterId), false);
+  assert.deepEqual(availableFirstReviewActions(ineligible.state), []);
+
+  const noDate = { ...after, bridgeStatusText: after.bridgeStatusText.replace(/\bDate:.*$/im, "") };
+  const eligible = observeFirstReview(initial, firstReviewFrame(noDate, true));
+  assert.deepEqual(availableFirstReviewActions(eligible.state), ["ABORT"]);
+  assert.equal(eligible.state.context.current.input.id, afterId);
+  const aborted = observeFirstReview(eligible.state, firstReviewFrame(steps[0].observation));
+  assert.equal(aborted.event?.kind, "aborted");
+  assert.equal(observeFirstReview(aborted.state, firstReviewFrame(steps[1].observation)).event?.kind, "review-started");
+});
+
 test("first review observes canonical results independently of the auxiliary checklist", async () => {
   const { initializeFirstReview, observeFirstReview, availableFirstReviewActions } =
     await import("../app/first-review-observation.ts");
@@ -3780,12 +3878,11 @@ test("first review scope expires on ambiguous recovery and later phases", async 
   const noAttribution = structuredClone(steps[25].observation);
   noAttribution.presentation.lines[7].text = "";
   const wrongChapter = { ...steps[25].observation, bridgeStatusText: "* PART III *" };
-  const clippedChapter = { ...steps[25].observation, bridgeStatusText: "                                  * PART " };
   const missing = { ...invitation.observation, presentation: null };
   const refused = structuredClone(steps[0].observation);
   refused.presentation.lines[1].text = "ERROR: Not currently simulating.";
   for (const result of [
-    observe(invited, conflict), observe(invited, missing), observe(beforeQuote, noAttribution), observe(beforeQuote, wrongChapter), observe(beforeQuote, clippedChapter),
+    observe(invited, conflict), observe(invited, missing), observe(beforeQuote, noAttribution), observe(beforeQuote, wrongChapter),
     observe(initial, refused),
     observe(office, { ...observations.at(-2), presentation: structuredClone(observations.at(-2).presentation) }),
     ...["busy-rejected", "restore", "unknown-reconnect", "target-changed"].map((reason) =>

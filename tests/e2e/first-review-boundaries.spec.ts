@@ -122,7 +122,22 @@ test("first-review observation boundaries", async ({ page }, info) => {
   await view.preferences("日本語", "Guided");
   const simulation = await view.arm();
   await expect(inspectReview(view, "シミュレーションを終了")).toBeEnabled();
+  const withUnseenTerminal = (frame: typeof simulation) => {
+    const late = structuredClone(frame);
+    late.presentation.lines[late.presentation.terminalLine].id += "-delayed";
+    return late;
+  };
+  await view.report("novel first-2041 report while native input differs", withUnseenTerminal(simulation));
+  await expect(view.review).toHaveCount(0);
   await view.step(0);
+  await expect(view.host).toContainText("シミュレーション終了");
+
+  const waitTurn = view.fixtureReview[2];
+  const carry = await view.render(waitTurn.observation, [waitTurn.echo!, ...waitTurn.response], true);
+  await view.report("novel eventless WAIT while native input differs", withUnseenTerminal(carry));
+  await expect(view.review).toHaveCount(0);
+  await view.report("genuine eventless WAIT", carry);
+  await expect(inspectReview(view, "5分待つ")).toBeEnabled();
   const startReview = await view.step(1);
   const invite = await view.step(21);
   const office = inspectReview(view, "ペレルマン博士のオフィスに接続");
@@ -171,6 +186,52 @@ test("first-review observation boundaries", async ({ page }, info) => {
   await expect(view.inner).not.toHaveAttribute("inert", "");
   await view.report("stable report after actual busy", aborted);
   await expect(view.review).toHaveCount(0);
+  expect(view.requestLog).toEqual([]);
+
+  await view.open();
+  const beforeMissingHistory = await view.arm();
+  const barePrompt = beforeMissingHistory.presentation.lines[beforeMissingHistory.presentation.terminalLine];
+  const noHistory = await view.render({ bridgeStatusText: beforeMissingHistory.statusText }, [barePrompt], false);
+  await view.report("live first-2041 input rejected by history", noHistory);
+  await expect(view.review).toHaveCount(0);
+  await view.arm();
+  await expect(view.review).toHaveCount(0);
+  await view.step(0);
+  await expect(view.host.getByText(/シミュレーション終了/)).toHaveCount(0);
+
+  await view.open();
+  const beforeEligibilityLoss = await view.arm();
+  const firstLines = beforeEligibilityLoss.presentation.lines;
+  const ordinaryResponse = structuredClone(firstLines[beforeEligibilityLoss.presentation.terminalLine - 1]);
+  ordinaryResponse.text = "The following simulations are available.";
+  ordinaryResponse.runs = [];
+  const outOfScope = await view.render({ bridgeStatusText: beforeEligibilityLoss.statusText },
+    [...firstLines.slice(0, -1), ordinaryResponse, firstLines.at(-1)!], false);
+  await view.report("new 2041 input after the parent loses initial eligibility", outOfScope);
+  await expect(view.review).toHaveCount(0);
+  await view.arm();
+  await expect(view.review).toHaveCount(0);
+
+  await view.open();
+  await view.arm();
+  for (const index of [0, 1, 21, 22, 23, 24]) await view.step(index);
+  await expect(view.continued).toBeEnabled();
+  await view.inner.locator("textarea.Input").evaluate((native) => {
+    native.closest(".BufferLine")!.prepend("Changed after the report. ");
+  });
+  await view.continued.click();
+  await expect(view.continued).toHaveCount(0);
+  await expect(view.inner).not.toHaveAttribute("inert", "");
+  const lookEcho = structuredClone(view.fixtureReview[22].echo!);
+  lookEcho.text = ">LOOK";
+  for (const run of lookEcho.runs) if (run.classes.includes("Style_input")) run.text = "LOOK";
+  const finalTurn = view.fixtureReview[26];
+  await view.report("unknown LOOK after unavailable Space",
+    await view.render(finalTurn.observation, [lookEcho, ...finalTurn.response], false));
+  const look = view.host.locator(".story-presentation-command").filter({ hasText: /^> LOOK$/ }).last();
+  const latestResponse = look.locator("xpath=following-sibling::*[1]");
+  await expect(latestResponse).toContainText("To activate a specific outlet, submit the associated code.");
+  await expect(latestResponse).toHaveAttribute("lang", "en");
   expect(view.requestLog).toEqual([]);
   await view.record("first-review-observation-boundaries", info);
 });
@@ -310,4 +371,222 @@ test("first-review phase and recovery fallback", async ({ page }, info) => {
   await expect(page.locator("main")).toHaveAttribute("data-qa", "false");
   await expect(view.review).toHaveCount(0);
   await view.record("first-review-phase-and-recovery-fallback", info);
+
+  await page.setViewportSize({ width: 390, height: 844 });
+  const grid = view.frame.locator("#windowport .GridWindow");
+  const settings = page.getByTitle(/Reading and play settings|読書とプレイの設定/);
+  const nativeChar = view.inner.locator("textarea.Input:not(.LineInput):not([disabled])");
+  const poe = view.host.locator("blockquote").filter({ hasText: /エドガー・アラン・ポー|Edgar Allan Poe/ });
+  const evaluationStep = view.fixtureReview[24];
+  const quoteStep = view.fixtureReview[25];
+  type Report = Awaited<ReturnType<typeof view.bridge.capture>>;
+  type QuoteWrite = { inputId: string | undefined; value: string; trusted: boolean };
+  const terminalId = (report: Report) => report.presentation.lines[report.presentation.terminalLine].id;
+  const captureSpaces = () => view.frame.locator("body").evaluate(() => {
+    const player = window as unknown as {
+      quoteWrites: QuoteWrite[];
+      AMFVFirstReviewBridge: { read: () => { presentation: BridgePresentation } };
+    };
+    const writes: QuoteWrite[] = [];
+    player.quoteWrites = writes;
+    window.addEventListener("input", (event) => {
+      const target = event.target;
+      if (!(target instanceof HTMLTextAreaElement) || target.maxLength !== 1 || target.classList.contains("LineInput")) return;
+      const { presentation } = player.AMFVFirstReviewBridge.read();
+      writes.push({ inputId: presentation.lines[presentation.terminalLine].id, value: target.value, trusted: event.isTrusted });
+    }, true);
+  });
+  const spaces = () => view.frame.locator("body").evaluate(() => (window as unknown as { quoteWrites: QuoteWrite[] }).quoteWrites);
+  const openQuoteSession = async () => {
+    await view.open();
+    await captureSpaces();
+  };
+  const prepareEvaluation = async () => {
+    await openQuoteSession();
+    await view.arm();
+    for (const index of [0, 1, 21, 22, 23]) await view.step(index);
+  };
+  const acceptEvaluation = async () => {
+    await prepareEvaluation();
+    const evaluation = await view.step(24);
+    await expect(view.continued).toBeEnabled();
+    return evaluation;
+  };
+  const renderQuote = (bridgeStatusText: string, response = quoteStep.response) => view.render({ bridgeStatusText }, response, false);
+  const setGrid = (text: string) => grid.evaluate((node, text) => {
+    const line = document.createElement("div");
+    line.className = "GridLine";
+    line.textContent = text;
+    node.replaceChildren(line);
+  }, text);
+  const assertUnassistedQuote = async () => {
+    await expect(view.continued).toHaveCount(0);
+    await expect(poe).toHaveCount(0);
+    expect(await spaces()).toEqual([]);
+    expect(view.requestLog).toEqual([]);
+  };
+  const assertNativeQuote = async () => {
+    await assertUnassistedQuote();
+    await expect(view.inner).not.toHaveAttribute("inert", "");
+    await expect(nativeChar).toBeEnabled();
+  };
+
+  const acceptedQuote = await test.step("retain both character inputs across reading settings and Grid shapes", async () => {
+    const evaluation = await acceptEvaluation();
+    const evaluationId = terminalId(evaluation);
+    const bufferSize = () => view.frame.locator("html").evaluate((node) => getComputedStyle(node).getPropertyValue("--glkote-buffer-size").trim());
+    await expect.poll(bufferSize).toBe("17px");
+    const write = (inputId: string | undefined) => ({ inputId, value: " ", trusted: false });
+    await view.continued.press("Space");
+    await expect.poll(spaces).toEqual([write(evaluationId)]);
+    await expect(view.continued).toBeDisabled();
+
+    const quote = await renderQuote("                                  * PART ");
+    const quoteId = terminalId(quote);
+    expect(evaluationId).toBeTruthy();
+    expect(quoteId).toBeTruthy();
+    expect(quoteId).not.toBe(evaluationId);
+    const reports: { viewport: ReturnType<Page["viewportSize"]>; fontSize: string; inputId: string | undefined; statusText: string; lang: string | null; focus: string | null }[] = [];
+    const assertQuote = async (language: "ja" | "en", name: string, report: Report) => {
+      expect(terminalId(report)).toBe(quoteId);
+      expect(report.presentation.activeInput?.kind).toBe("char");
+      await view.report(name, report);
+      await expect(view.continued).toBeEnabled();
+      await expect(view.continued).toBeFocused();
+      await expect(nativeChar).not.toBeFocused();
+      await expect(view.host).toBeVisible();
+      await expect(view.host).toHaveAttribute("lang", language);
+      await expect(view.inner).toHaveAttribute("inert", "");
+      await expect(view.inner).toHaveAttribute("aria-hidden", "true");
+      await expect(grid).not.toHaveAttribute("aria-hidden", "true");
+      expect(await grid.innerText()).toBe(report.statusText);
+      await expect(poe).toHaveCount(1);
+      await expect(poe.locator("cite")).toHaveText(language === "ja" ? "エドガー・アラン・ポー" : "-- Edgar Allan Poe");
+      expect((await poe.locator("p").textContent())!.split("\n")).toHaveLength(4);
+      expect(await spaces()).toEqual([write(evaluationId)]);
+      expect(view.requestLog).toEqual([]);
+      reports.push({ viewport: page.viewportSize(), fontSize: await bufferSize(), inputId: terminalId(report), statusText: report.statusText,
+        lang: await view.host.getAttribute("lang"), focus: await page.evaluate(() => document.activeElement?.id ?? null) });
+    };
+    const changeGrid = async (text: string) => {
+      await setGrid(text);
+      const report = await view.bridge.capture();
+      expect(report.statusText.trim()).toBe(text.trim());
+      return report;
+    };
+    const changeSize = async (size: "S" | "M" | "L") => {
+      await settings.click();
+      await page.locator(".access-panel").getByRole("button", { name: size, exact: true }).click();
+      await settings.click();
+      await expect(settings).toBeFocused();
+      await expect.poll(bufferSize).toBe({ S: "15px", M: "17px", L: "20px" }[size]);
+      await view.continued.focus();
+    };
+    await view.report("narrow M quote", quote);
+    await expect(view.continued).toBeEnabled();
+    await view.continued.focus();
+    await view.report("old evaluation while the clipped quote is active", evaluation);
+    await expect(view.continued).toBeEnabled();
+    await expect(view.continued).toBeFocused();
+    await assertQuote("ja", "repeat narrow M quote", quote);
+    await changeSize("S");
+    await assertQuote("ja", "S quote with full Grid heading", await changeGrid("  * PART II *  "));
+    await changeSize("L");
+    await assertQuote("ja", "L quote with blank Grid", await changeGrid("      "));
+    await page.setViewportSize({ width: 620, height: 844 });
+    await assertQuote("ja", "wider L quote with partial Grid heading", await changeGrid(" * PART I "));
+    await view.preferences("English");
+    await expect(settings).toBeFocused();
+    await view.continued.focus();
+    await assertQuote("en", "English on the same character input", await view.bridge.capture());
+    await expect(poe.locator("p")).toContainText("Doubting, dreaming dreams no mortal");
+    await view.preferences("日本語");
+    await expect(settings).toBeFocused();
+    await changeSize("M");
+    await page.setViewportSize({ width: 390, height: 844 });
+    await assertQuote("ja", "Japanese after returning to narrow M", await changeGrid(" * PART "));
+    await view.record("controlled-first-review-accepted-quote", info);
+    // The click uses the current Grid, which can change before its report reaches the parent.
+    await changeGrid(" * PART II * ");
+    await view.continued.click();
+    await expect.poll(spaces).toEqual([write(evaluationId), write(quoteId)]);
+    await expect(view.continued).toBeDisabled();
+    await view.step(26);
+    await expect(view.continued).toHaveCount(0);
+    await expect(view.input).toBeEnabled();
+    await expect(poe).toHaveCount(1);
+    await expect(view.host.getByText("特定のアウトレットを起動するには、対応するコードを入力してください。").last()).toBeInViewport({ ratio: 1 });
+    await attachEvidence(info, "controlled-first-review-quote-settings", JSON.stringify({ reports, spaces: await spaces() }));
+    return quote;
+  });
+
+  await test.step("reject unidentified or contradictory Grid at acceptance and delivery", async () => {
+    for (const status of ["* PART I *", "* PART IV *", "* PART IV", "Unknown status", "* PART\nMode: Communications Mode\nLocation: Dr. Perelman's Office", "* PART\nTime: 3:15PM\nDate: 6/2/2041"]) {
+      await acceptEvaluation();
+      await view.report(`reject quote status ${JSON.stringify(status)}`, await renderQuote(status));
+      await assertNativeQuote();
+    }
+    await acceptEvaluation();
+    await view.report("initially verified clipped quote", await renderQuote("* PART"));
+    await expect(view.continued).toBeEnabled();
+    await setGrid("* PART IV");
+    await view.continued.click();
+    await assertNativeQuote();
+  });
+
+  await test.step("reject quotes with missing, changed or duplicated canonical lines", async () => {
+    const verse = quoteStep.response.findIndex(({ text }) => text.includes("wondering, fearing"));
+    const attribution = quoteStep.response.findIndex(({ text }) => text.includes("Edgar Allan Poe"));
+    const replaceLeaf = (line: number, from: string | RegExp, to: string) => quoteStep.response.map((leaf, index) => index === line
+      ? { ...leaf, runs: leaf.runs.map((run) => ({ ...run, text: run.text.replace(from, to) })) } : leaf);
+    for (const [name, lines] of [
+      ["missing verse", quoteStep.response.filter((_, index) => index !== verse)],
+      ["repeated verse", quoteStep.response.toSpliced(verse, 0, quoteStep.response[verse])],
+      ["changed verse", replaceLeaf(verse, "wondering", "wandering")],
+      ["missing attribution", quoteStep.response.filter((_, index) => index !== attribution)],
+      ["changed attribution", replaceLeaf(attribution, "Edgar Allan Poe", "Another Author")],
+      ["missing prompt text", replaceLeaf(quoteStep.response.length - 1, /./g, "")],
+      ["changed prompt", replaceLeaf(quoteStep.response.length - 1, "any", "every")],
+    ] as const) {
+      await acceptEvaluation();
+      await view.report(`reject quote with ${name}`, await renderQuote("* PART", lines));
+      await assertNativeQuote();
+    }
+  });
+
+  await test.step("require a new live ID and accepted signed success in the same session", async () => {
+    const evaluation = await acceptEvaluation();
+    const staleTerminal = await view.inner.locator(".BufferLine").last().elementHandle();
+    await renderQuote("* PART");
+    await view.inner.locator(".BufferLine").last().evaluate((current, stale) => {
+      stale.setAttribute("class", current.getAttribute("class") ?? "");
+      stale.replaceChildren(...current.childNodes);
+      current.replaceWith(stale);
+    }, staleTerminal);
+    await staleTerminal.dispose();
+    const sameId = await view.bridge.capture();
+    expect(terminalId(sameId)).toBe(terminalId(evaluation));
+    await view.report("reject quote at the earlier success ID", sameId);
+    await assertNativeQuote();
+
+    await prepareEvaluation();
+    const unsigned = structuredClone(evaluationStep.echo!);
+    unsigned.runs.find((run) => run.classes.includes("Style_input"))!.classes = ["Style_normal"];
+    await view.report("success prose with unsigned WAIT echo", await view.render(evaluationStep.observation, [unsigned, ...evaluationStep.response], true));
+    await expect(view.continued).toHaveCount(0);
+    await view.report("quote after rejected success", await renderQuote("* PART"));
+    await assertUnassistedQuote();
+
+    await acceptEvaluation();
+    await view.report("RESTORE after accepted success", { type: "command", command: "RESTORE" });
+    await view.report("quote after RESTORE", await renderQuote("* PART"));
+    await assertUnassistedQuote();
+
+    await openQuoteSession();
+    await view.report("old quote report after Document replacement", acceptedQuote);
+    await assertUnassistedQuote();
+    await view.report("live quote with no accepted success in the new session", await renderQuote("* PART"));
+    await assertUnassistedQuote();
+  });
+  await view.record("controlled-first-review-rejected-quotes", info);
 });
