@@ -4858,13 +4858,15 @@ summary:focus-visible {
   margin: 6px 0;
 }
 
-.transit-controls {
+.transit-controls,
+.first-review-controls {
   margin-top: 0.4rem;
   padding: 0.5rem 0.65rem;
   border: 1px solid var(--line);
 }
 
 .transit-controls p,
+.first-review-controls p,
 .transit-guidance,
 .transit-complete-notice {
   color: var(--paper);
@@ -4872,7 +4874,8 @@ summary:focus-visible {
   line-height: 1.5;
 }
 
-.transit-controls p {
+.transit-controls p,
+.first-review-controls p {
   margin: 0 0 0.35rem;
 }
 
@@ -4890,6 +4893,31 @@ summary:focus-visible {
   color: var(--paper);
   cursor: pointer;
   font: inherit;
+}
+
+/* Keep the Main review actions on the existing shortcut row so opening
+   review help does not take space away from the story or command form. */
+.quick-actions .first-review-controls {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 0.45rem;
+  margin: 0;
+  padding: 0 0.4rem 0 0;
+  border: 0;
+}
+
+.quick-actions .first-review-controls p {
+  margin: 0;
+  font-size: 0.72rem;
+}
+
+.quick-actions .first-review-controls button {
+  min-height: 0;
+  padding: 6px 9px;
+  font-size: 0.75rem;
+  text-transform: none;
+  white-space: nowrap;
 }
 
 .transit-guidance summary {

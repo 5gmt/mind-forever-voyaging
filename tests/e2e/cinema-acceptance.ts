@@ -246,7 +246,7 @@ export async function acceptCinemaMilestone(page: Page, controls: "classic" | "g
 
 // Controlled wrapper reports; these never stand in for a natural VM session.
 export async function probeCinemaBoundary(page: Page, testInfo: TestInfo, scenario: "history" | "input-scope" | "recording") {
-  const { hold, post, restart } = await controlBridgeTranscripts(page);
+  const { hold, post, capture, renderCurrent, observeCurrent, restart } = await controlBridgeTranscripts(page);
   await page.goto("/");
   await page.getByRole("dialog", { name: /A Mind Forever Voyaging/i }).getByRole("button", { name: /^Begin/ }).click();
   await page.getByRole("button", { name: /Begin the original story/i }).click(); await expect(page.locator("#command-input")).toBeEnabled();
@@ -285,10 +285,20 @@ export async function probeCinemaBoundary(page: Page, testInfo: TestInfo, scenar
   const report = async (p: BridgePresentation = arrival, options: Options = {}) => {
     const current = options.reuseIds ? structuredClone(p) : unique(p), raw = current.lines.map(line => line.text).join("\n");
     await post({ type: "command", command: current.lines[0].text.replace(/^>/, "") });
-    const payload: Record<string, unknown> = { type: "transcript", text: `${options.prefix ?? ""}${options.history ?? ""}${raw}`, recentText: raw,
-      statusText: options.statusText ?? `Mode: Simulation Mode${options.recording ? " (recording)" : ""} Time: 1:00pm Location: ${options.location ?? "Cinema"} Date: 3/6/${options.year ?? 2041}`,
-      inputKind: options.inputKind ?? "line", acceptsInput: options.acceptsInput ?? true, presentation: current };
-    for (const key of options.omit ?? []) delete payload[key]; await post(payload); reports.push(payload); return current;
+    const statusText = options.statusText ?? `Mode: Simulation Mode${options.recording ? " (recording)" : ""} Time: 1:00pm Location: ${options.location ?? "Cinema"} Date: 3/6/${options.year ?? 2041}`;
+    const inputKind = options.inputKind === "char" ? "char" : "line";
+    const text = `${options.prefix ?? ""}${options.history ?? ""}${raw}`;
+    const captured = options.reuseIds
+      ? { type: "transcript", text, recentText: raw, statusText, inputKind, acceptsInput: true, presentation: current }
+      : options.omit?.includes("presentation")
+        ? await capture()
+        : await renderCurrent({ text, recentText: raw, statusText: options.omit?.includes("statusText") ? "" : statusText,
+          presentation: current, inputKind, acceptsInput: options.acceptsInput });
+    const payload: Record<string, unknown> = { ...captured, ...(options.inputKind ? { inputKind: options.inputKind } : {}) };
+    for (const key of options.omit ?? []) delete payload[key];
+    await post(payload);
+    reports.push(payload);
+    return captured.presentation;
   };
   const fresh = async (enter = true) => {
     await restart();
@@ -305,8 +315,9 @@ export async function probeCinemaBoundary(page: Page, testInfo: TestInfo, scenar
     await report(movie); await expect(prose(movieJapanese)).toHaveCount(1);
     await report(movie, { location: "Kennedy Park" }); await expect(prose(movieJapanese)).toHaveCount(1); await expect(prose(movieEnglish)).toHaveAttribute("lang", "en");
     await report(movie, { year: 2051 }); await expect(prose(movieJapanese)).toHaveCount(1);
-    const tail = make("WAIT", Array.from({ length: 400 }, () => `Time passes...${" ".repeat(60)}`));
-    await report(tail, { location: "Kennedy Park" }); await expect(prose(movieJapanese)).toHaveCount(1); await both(false);
+    const rollingHistory = `Time passes...${" ".repeat(60)}\n`.repeat(400);
+    await report(make("WAIT", ["Time passes..."]), { location: "Kennedy Park", history: rollingHistory });
+    await expect(prose(movieJapanese)).toHaveCount(1); await both(false);
     for (const name of ["English", "日本語", "English", "日本語"] as const) await settings(name);
     await expect(prose(movieJapanese)).toHaveCount(1);
     await post({ type: "command", command: "RESTORE" }); await report(movie); await both(false);
@@ -325,7 +336,7 @@ export async function probeCinemaBoundary(page: Page, testInfo: TestInfo, scenar
     await report(fixture.sessions[0].observations[86].presentation, { recording: true }); await report(oldMovie, { recording: true, reuseIds: true }); await progress(0);
     await fresh(); await report(fixture.sessions[0].observations[86].presentation, { recording: true }); await report(movie, { recording: false }); await progress(0);
     await fresh(); await report(fixture.sessions[0].observations[86].presentation, { recording: true }); await report(movie, { recording: true }); await progress(1);
-    await report(make("WAIT", Array.from({ length: 400 }, () => "Time passes...")), { location: "Kennedy Park" }); await progress(1);
+    await report(make("WAIT", ["Time passes..."]), { location: "Kennedy Park", history: "Time passes...\n".repeat(400) }); await progress(1);
     await post({ type: "command", command: "RESTORE" }); await report(arrival); await progress(0, false);
     observed.push("no ticket, purchase only, lobby/heading LOOK, unrecorded movie, late RECORD/replayed old input and stopped recording add no movie; complete recorded IN counts once and survives rolling text; RESTORE clears inference");
   } else {
@@ -355,7 +366,7 @@ export async function probeCinemaBoundary(page: Page, testInfo: TestInfo, scenar
     await hold(qa);
     const qaPresentation = unique(movie);
     const raw = qaPresentation.lines.map(line => line.text).join("\n");
-    await post({ type: "transcript", text: "This simulation is based 10 years hence.\n" + raw, recentText: raw,
+    await observeCurrent({ text: "This simulation is based 10 years hence.\n" + raw, recentText: raw,
       statusText: "Mode: Simulation Mode Location: Cinema Date: 3/6/2041", inputKind: "line", acceptsInput: true, presentation: qaPresentation }, qa);
     await expect(page.locator(".scene-cinema")).toHaveCount(0); expect(await qa.locator("body").ariaSnapshot()).not.toContain(movieJapanese);
     observed.push("isolated noncanonical QA never adopts cinema copy or operations");

@@ -235,8 +235,9 @@ async function checkGuidance(region: Locator, sentences: [string, string][], lan
 
 export async function acceptTransitMilestone(page: Page, controls: Controls, testInfo: TestInfo, recordTransit = true) {
   const scope = beginTransitPrefixAudit(page, controls, testInfo, recordTransit);
+  let context: Awaited<ReturnType<typeof acceptHomeMilestone>>;
   try {
-    const context = await acceptHomeMilestone(page, controls, testInfo, true, scope);
+    context = await acceptHomeMilestone(page, controls, testInfo, true, scope);
     verifyPrefixStages(scope);
     await acceptTransitTail(page, controls, testInfo, recordTransit, context);
     switchPrefixPhase(scope, "transit");
@@ -246,6 +247,7 @@ export async function acceptTransitMilestone(page: Page, controls: Controls, tes
     throw error;
   }
   await attachPrefixInventory(scope, true);
+  return context;
 }
 
 async function acceptTransitTail(page: Page, controls: Controls, testInfo: TestInfo, recordTransit: boolean,
@@ -739,7 +741,7 @@ type ReportOptions = {
 
 export async function probeTransitBoundary(page: Page, testInfo: TestInfo, scenario: Scenario) {
   const fixture = await readFixture(), copy = await approvedCopy();
-  const { hold, post, restart } = await controlBridgeTranscripts(page);
+  const { hold, post, capture, renderCurrent, observeCurrent, restart } = await controlBridgeTranscripts(page);
   const { frame, input, requests } = await beginProbe(page, true);
   await hold();
   const turn = (index: number) => fixture.sessions[0].observations[index].presentation;
@@ -762,9 +764,12 @@ export async function probeTransitBoundary(page: Page, testInfo: TestInfo, scena
     const raw = p.lines.map(line => line.text).join("\n");
     const place = options.place ?? "brown";
     const statusText = options.status ?? `Mode: Simulation Mode${options.recording ? " (recording)" : ""} Location: ${place === "unknown" ? "Elsewhere" : names[place][0]} Date: 6/2/${options.year ?? 2041}`;
-    const payload = { type: "transcript", text: (options.prefix ?? "") + raw, recentText: raw, statusText,
-      inputKind: options.kind ?? "line", acceptsInput: options.ready ?? true, presentation: options.omitPresentation ? undefined : p };
+    const inputKind = options.kind === "char" ? "char" : "line";
     if (options.commandEvent !== false) await post({ type: "command", command: original.lines[0].text.slice(1) });
+    const captured = options.omitPresentation ? await capture() : await renderCurrent({
+      text: (options.prefix ?? "") + raw, recentText: raw, statusText, presentation: p, inputKind, acceptsInput: options.ready,
+    });
+    const payload = { ...captured, inputKind: options.kind ?? captured.inputKind, presentation: options.omitPresentation ? undefined : captured.presentation };
     await post(payload);
     reports.push(payload);
     return payload;
@@ -878,8 +883,10 @@ export async function probeTransitBoundary(page: Page, testInfo: TestInfo, scena
       const otherName = "          (Red Tubeline Terminus)";
       const conflicting = appendReportLines(replaceLine(accepted.presentation!, 5, otherName), train, 3, 4);
       conflicting.lines.at(-2)!.id = "transit-conflicting-extra-line";
-      const duplicate = { ...accepted, presentation: conflicting, recentText: conflicting.lines.map(line => line.text).join("\n") };
-      duplicate.text = duplicate.recentText;
+      // The live node keeps its ID while the native suffix contradicts its
+      // accepted body. The old capture by itself would be a delayed report.
+      const duplicate = await renderCurrent({ statusText: accepted.statusText, presentation: conflicting });
+      expect(inputId(duplicate.presentation)).toBe(inputId(accepted.presentation!));
       await post(duplicate);
       reports.push(duplicate);
       await fallbackPlace("Tube Station");
@@ -934,7 +941,7 @@ export async function probeTransitBoundary(page: Page, testInfo: TestInfo, scena
       await commands([]);
       await unavailableTransitRoute();
       await fresh();
-      await post({ type: "transcript", text: ">ABORT\nCommunications Mode\n>", recentText: ">ABORT\nCommunications Mode\n>",
+      await observeCurrent({ text: ">ABORT\nCommunications Mode\n>", recentText: ">ABORT\nCommunications Mode\n>",
         statusText: "Mode: Communications Mode", inputKind: "line", acceptsInput: true });
       await expect(page.locator(".mode-readout")).toHaveText(/通信|Communications/);
       await report(ground, { place: "entrance", prefix: "This simulation is based 10 years hence.\n" });
@@ -956,7 +963,7 @@ export async function probeTransitBoundary(page: Page, testInfo: TestInfo, scena
       await expect(qa.locator(".BufferWindowInner")).toContainText("Tomorrow never yet", { timeout: 60_000 });
       await hold(qa);
       const raw = university.lines.map(line => line.text).join("\n");
-      await post({ type: "transcript", text: "This simulation is based 10 years hence.\n" + raw, recentText: raw,
+      await observeCurrent({ text: "This simulation is based 10 years hence.\n" + raw, recentText: raw,
         statusText: "Mode: Simulation Mode Location: Tube Station Date: 6/2/2041", inputKind: "line", acceptsInput: true, presentation: university }, qa);
       await expect(page.locator(".transit-control")).toHaveCount(0);
       await expect(qa.locator("#amfv-localized-presentation-host")).toBeHidden();
@@ -1012,10 +1019,15 @@ export async function probeTransitBoundary(page: Page, testInfo: TestInfo, scena
       await post(newer);
       reports.push(newer);
       await commands([], false);
-      await report(boarded, { commandEvent: false });
+      const currentBoarded = await report(boarded, { commandEvent: false });
       await commands([wait], false);
       await post(delayedPlatform);
       reports.push(delayedPlatform);
+      await commands([wait], false);
+      // A historical report cannot replace a ready native input or bring
+      // back any assistance while the current input is pending.
+      await post({ ...currentBoarded, acceptsInput: false });
+      await post(delayedPlatform);
       await commands([], false);
 
       for (const bad of [{ ready: false }, { kind: "char" }, { kind: "unknown" }, { omitPresentation: true }, { status: "Mode: Simulation Mode Date: 6/2/2041" }]) {

@@ -4,7 +4,7 @@ import { randomBytes } from "node:crypto";
 import { mkdtemp, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { indexLimit, packEvidence, recordUploads, restoreEvidence, saveIndex } from "../../scripts/ci-evidence.mjs";
+import { digestFile, indexLimit, packEvidence, recordUploads, restoreEvidence, saveIndex } from "../../scripts/ci-evidence.mjs";
 import Reporter, { completeReport } from "../../scripts/ci-e2e-reporter.mjs";
 
 const identity = { repository: "5gmt/mind-forever-voyaging", commit: "a".repeat(40), base: "b".repeat(40), runId: "123", runAttempt: "2", group: "transit-desktop" };
@@ -80,6 +80,41 @@ test("failed or interrupted runs retain diagnostics but never satisfy acceptance
   const result = await restoreEvidence(index, f.dest, join(f.dir, "diagnostics"), identity, { diagnostic: true });
   assert.equal(result.files, 1);
   assert.deepEqual(await readFile(join(f.dir, "diagnostics/case/trace.zip")), await readFile(join(f.source, "case/trace.zip")));
+});
+
+test("failed checkpoint geometry and PNG survive acceptance packing overflow", async t => {
+  const report = passing(); report.status = "failed"; report.results[0].status = "failed";
+  const failure = "test-failed-first-review-success-ja-return";
+  const attachments = [`case/attachments/${failure}-01.json`, `case/attachments/${failure}-02.png`];
+  report.results[0].attachments.push(...attachments.map(path => ({ path })));
+  const f = await fixture(t, report);
+  await rm(join(f.source, "case/trace.zip"));
+  const geometry = Buffer.from('{"inputId":"line-678","clip":{"top":48,"bottom":722},"visible":false}\n');
+  const png = randomBytes(128);
+  const files = { [`case/${failure}.json`]: geometry, [`case/${failure}.png`]: png,
+    [attachments[0]]: geometry, [attachments[1]]: png };
+  const paths = Object.keys(files);
+  for (const [path, bytes] of Object.entries(files)) await writeFile(join(f.source, path), bytes);
+
+  const manifest = await packEvidence(f.source, f.dest, identity, { limit: 2048, partCount: 1 });
+  assert.equal(manifest.packComplete, false);
+  assert.match(manifest.errors.join("\n"), /exceeds 1 payload/);
+  assert.deepEqual(manifest.parts.map(({ kind }) => kind), ["diagnostic"]);
+  await assert.rejects(recordUploads(f.dest, manifest, receipts(manifest)), /Evidence incomplete/);
+  const index = join(f.dest, "manifest.json"), output = join(f.dir, "selected");
+  const result = await restoreEvidence(index, f.dest, output, identity, { diagnostic: true, paths });
+  assert.deepEqual(result.selectedPaths, paths);
+  assert.equal(result.partial, true);
+  assert.equal(result.fullInventoryVerified, false);
+  for (const path of paths) {
+    assert.equal(manifest.entries.find(entry => entry.path === path).kind, "diagnostic");
+    assert.deepEqual(await readFile(join(output, path)), await readFile(join(f.source, path)));
+    assert.deepEqual(await digestFile(join(output, path)), await digestFile(join(f.source, path)));
+  }
+  for (const path of ["case/observations.json", "case/checkpoint.png"]) {
+    assert.equal(manifest.entries.find(entry => entry.path === path).kind, "acceptance");
+  }
+  await assert.rejects(restoreEvidence(index, f.dest, join(f.dir, "full"), identity), /Not complete acceptance/);
 });
 
 test("missing report and attachment are explicit errors while diagnostics remain packable", async t => {
