@@ -167,7 +167,7 @@ Browser case durationsには実行時の個別timeoutと使用率を表示する
 
 元の `test-results/` を丸ごと1個のZIPにする方式を、索引と容量を制限したpayloadへ変更した。同じ群・資料種別内のbyte-identical fileはSHA-256で一度だけ保存し、元のすべてのpathへ復元する。各objectはgzipで圧縮し、192 MiB以下のpayloadに連続格納する。単一traceも複数payloadにまたがれる。外側の固定版upload-artifactはcompression-level 0で1ファイルだけをZIP化するため、256 MiBの輸送予算に十分な余裕を持つ。最終Fullでは実ZIPのsizeも確認する。
 
-失敗trace / error-context / failure PNG / videoはdiagnosticのpayloadへ先に保存し、通常添付とは混載しない。保存枠は1jobにつきpayload9個＋index1個まで。一覧取得APIがページ分割される場合は全ページを取得する。Indexは16 MiB上限で、超過時は一覧を省略したことを明記する小さな失敗indexを残す。超過やupload失敗はindexに明記してjobを失敗させ、残った資料を完全な受入とは扱わない。特に1群約1.7 GiBの圧縮データに近づけば、証拠生成の測定・群の再設計が必要になる。無料枠内であることをこの上限が保証するわけではない。
+失敗trace、error-context、failure PNG、`test-failed-*.json` 形式の失敗時の画面計測、videoはdiagnosticのpayloadへ先に保存し、通常添付とは混載しない。保存枠は1jobにつきpayload9個＋index1個まで。一覧取得APIがページ分割される場合は全ページを取得する。Indexは16 MiB上限で、超過時は一覧を省略したことを明記する小さな失敗indexを残す。超過やupload失敗はindexに明記してjobを失敗させ、残った資料を完全な受入とは扱わない。特に1群約1.7 GiBの圧縮データに近づけば、証拠生成の測定・群の再設計が必要になる。無料枠内であることをこの上限が保証するわけではない。
 
 保存期間は1日。失敗runでも生成済み資料とindexを可能な範囲で残すが、hard cancel、runner喪失、disk full時の保存は保証しない。診断復元は必要なdiagnostic partsだけでも行えるが、成功受入には同一run / attemptの全10群・全payload・全caseが必要。群を別attemptから寄せ集めない。必要なら全jobを再実行してattemptをそろえる。
 

@@ -50,7 +50,9 @@ export async function saveIndex(dir, manifest) {
   await rename(join(dir, "manifest.json.tmp"), join(dir, "manifest.json"));
 }
 function kindOf(path) {
-  return /(?:^|\/)(?:trace\.zip|error-context\.md|test-failed-.*\.png|video\.webm)$/.test(path) || /\.webm$/.test(path) ? "diagnostic" : "acceptance";
+  const diagnostic = /(?:^|\/)(?:trace\.zip|error-context\.md|test-failed-.*\.png|test-failed-[^/]+\.json|video\.webm)$/.test(path)
+    || /\.webm$/.test(path);
+  return diagnostic ? "diagnostic" : "acceptance";
 }
 async function inventory(root, sub = "") {
   const files = [];
