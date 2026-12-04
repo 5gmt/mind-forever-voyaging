@@ -17,8 +17,9 @@
   - `scripts/ci-diagnostic-spike/evidence.mjs`（階層化 packer / ZIP EOCD 検査 / 選択復元）
   - `scripts/ci-diagnostic-spike/trace-tiers.mjs`（Tier-1 構造化状態採取・phase tracer）
   - `scripts/ci-diagnostic-spike/runner.mjs`（統合 CLI ランナー）
+  - `scripts/ci-diagnostic-spike/check-playwright-protocol.mjs`（`npm ci` 後の実 Playwright CLI / reporter 契約検査、既存 `scripts/check-ci-reporter.mjs` と同型）
   - `scripts/ci-diagnostic-spike/benchmark.mjs`（再現計測スクリプト）
-  - `tests/ci/diagnostic-spike.test.mjs`（正例・負例・非昇格ユニット/プロトコル試験）
+  - `tests/ci/diagnostic-spike.test.mjs`（`ci-fast.yml` の `changes` job が `npm ci` 前に実行するため Node 標準ライブラリのみで動作する純単体・非昇格・階層 pack/restore 試験）
   - `docs/plans/samples/ci-diagnostic-candidate.yml`（`.github/workflows/` 外に置いた未有効化サンプル）
 - 新規 Actions 手動起動、Full 再実行、artifact 削除/移動は未実施（Owner 別途承認待ち）。
 
@@ -196,9 +197,10 @@ node scripts/ci-diagnostic-spike/evidence.mjs restore \
   /tmp/diag-pack/manifest.json /tmp/diag-pack /tmp/diag-restored \
   /tmp/diag-out/ci-diagnostic-provenance.json --tier tier1-triage --allow-local-unuploaded
 
-# 5) 再現ベンチマーク（N=3）および スパイク専用テスト実行
+# 5) 再現ベンチマーク（N=3）、zero-dep 単体試験、実 Playwright CLI プロトコル試験
 node scripts/ci-diagnostic-spike/benchmark.mjs 3
 node --test tests/ci/diagnostic-spike.test.mjs
+node scripts/ci-diagnostic-spike/check-playwright-protocol.mjs
 ```
 
 ---

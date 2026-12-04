@@ -1,18 +1,16 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { randomBytes } from "node:crypto";
-import { spawnSync } from "node:child_process";
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { groups } from "../../scripts/ci-e2e.mjs";
 import { restoreEvidence } from "../../scripts/ci-evidence.mjs";
 import { evaluateRun, fullRunTitle } from "../../scripts/ci-readiness.mjs";
 import {
   buildPlaywrightFilterArgs,
-  listInventory,
+  parseSelectorCliArgs,
   resolveSelection,
   summarizeInventoryByGroup,
   verifyExactExecutionPlan,
@@ -26,6 +24,12 @@ import {
   restoreDiagnosticEvidence,
   shouldCompressPath,
 } from "../../scripts/ci-diagnostic-spike/evidence.mjs";
+import {
+  buildDiagnosticIdentity,
+  defaultPackPolicyForTier,
+  parseRunnerArgs,
+  playwrightTraceConfigForTier,
+} from "../../scripts/ci-diagnostic-spike/runner.mjs";
 
 const head = "a".repeat(40);
 const base = "b".repeat(40);
@@ -39,6 +43,65 @@ const diagIdentity = {
   mode: "diagnostic-only",
   acceptanceEligible: false,
 };
+
+function makeSyntheticInventory() {
+  const rootDir = resolve("tests/e2e");
+  const tests = [
+    {
+      id: "spec-church-1:chromium",
+      specId: "spec-church-1",
+      file: "church-fieldwork.spec.ts",
+      title: "guided records the complete church fieldwork (desktop)",
+      titleParts: ["guided records the complete church fieldwork (desktop)"],
+      tags: [],
+      project: "chromium",
+      group: "church",
+      exactKey: "church-fieldwork.spec.ts::guided records the complete church fieldwork (desktop)::chromium",
+      grepTarget: "chromium church-fieldwork.spec.ts guided records the complete church fieldwork (desktop)",
+      grepPattern: "chromium church-fieldwork\\.spec\\.ts guided records the complete church fieldwork \\(desktop\\)",
+    },
+    {
+      id: "spec-transit-classic:chromium",
+      specId: "spec-transit-classic",
+      file: "transit-fieldwork.spec.ts",
+      title: "classic records a complete Brownline ride (desktop)",
+      titleParts: ["classic records a complete Brownline ride (desktop)"],
+      tags: [],
+      project: "chromium",
+      group: "transit-desktop",
+      exactKey: "transit-fieldwork.spec.ts::classic records a complete Brownline ride (desktop)::chromium",
+      grepTarget: "chromium transit-fieldwork.spec.ts classic records a complete Brownline ride (desktop)",
+      grepPattern: "chromium transit-fieldwork\\.spec\\.ts classic records a complete Brownline ride \\(desktop\\)",
+    },
+    {
+      id: "spec-transit-guided:chromium",
+      specId: "spec-transit-guided",
+      file: "transit-fieldwork.spec.ts",
+      title: "guided records a complete Brownline ride (desktop)",
+      titleParts: ["guided records a complete Brownline ride (desktop)"],
+      tags: [],
+      project: "chromium",
+      group: "transit-desktop",
+      exactKey: "transit-fieldwork.spec.ts::guided records a complete Brownline ride (desktop)::chromium",
+      grepTarget: "chromium transit-fieldwork.spec.ts guided records a complete Brownline ride (desktop)",
+      grepPattern: "chromium transit-fieldwork\\.spec\\.ts guided records a complete Brownline ride \\(desktop\\)",
+    },
+    {
+      id: "spec-tagged:mobile",
+      specId: "spec-tagged",
+      file: "nested/tagged.spec.ts",
+      title: "suite > alpha",
+      titleParts: ["suite", "alpha"],
+      tags: ["@outer", "@inner"],
+      project: "mobile",
+      group: "remaining",
+      exactKey: "nested/tagged.spec.ts::suite > alpha::mobile",
+      grepTarget: "mobile nested/tagged.spec.ts suite alpha @outer @inner",
+      grepPattern: "(?=.* @outer(?: |$))(?=.* @inner(?: |$))mobile nested/tagged\\.spec\\.ts(?: (?:@outer|@inner))* suite(?: (?:@outer|@inner))* alpha(?: (?:@outer|@inner))*",
+    },
+  ];
+  return { rootDir, tests };
+}
 
 function makeStoredZip(bytesLen) {
   const name = Buffer.from("test.trace");
@@ -153,52 +216,41 @@ async function createMultiTierFixture(t) {
   return { dir, source, dest };
 }
 
-test("selector resolves dynamically from live repo inventory, isolates loop-generated cases, and rejects invalid inputs", async t => {
-  const inventory = listInventory();
+test("selector resolves unique group/case targets, constructs exact anchored filters, and rejects invalid inputs", () => {
+  const inventory = makeSyntheticInventory();
   const summary = summarizeInventoryByGroup(inventory);
-  assert.ok(summary.total > 0);
-  assert.equal(Object.values(summary.groups).reduce((a, b) => a + b, 0), summary.total);
-  for (const g of groups) assert.ok(summary.groups[g] > 0, `Group ${g} should be non-empty`);
+  assert.equal(summary.total, 4);
+  assert.equal(summary.groups["transit-desktop"], 2);
 
-  // Disambiguate classic vs guided sharing the exact same line in transit-fieldwork.spec.ts.
-  const guided = inventory.tests.find(item =>
-    item.file === "transit-fieldwork.spec.ts" && item.title === "guided records a complete Brownline ride (desktop)");
-  assert.ok(guided, "Expected guided transit case in live inventory");
+  const guided = inventory.tests[2];
   const selByKey = resolveSelection(inventory, { cases: [guided.exactKey] });
   assert.deepEqual(selByKey.selectedIds, [guided.id]);
   const filterArgs = buildPlaywrightFilterArgs(selByKey.selectedTests, inventory.rootDir);
-  const filtered = listInventory({ filters: filterArgs });
-  assert.equal(filtered.tests.length, 1);
-  assert.equal(filtered.tests[0].id, guided.id);
-  assert.doesNotThrow(() => verifyExactExecutionPlan(selByKey.selectedTests, filtered));
+  assert.ok(filterArgs.includes("--project"));
+  assert.ok(filterArgs.includes("--grep"));
 
-  // Also test nested describe + suite tags + multi-project in temp dir.
-  const temp = await mkdtemp(join(tmpdir(), "amfv-sel-tags-"));
-  t.after(() => rm(temp, { recursive: true, force: true }));
-  const lib = pathToFileURL(resolve("node_modules/@playwright/test/index.mjs")).href;
-  await writeFile(join(temp, "playwright.config.mjs"), `export default ${JSON.stringify({
-    testDir: temp, projects: [{ name: "desktop" }, { name: "mobile" }],
-  })};`);
-  await writeFile(join(temp, "tagged.spec.mjs"), `import { test } from ${JSON.stringify(lib)};
-test.describe("suite", { tag: "@outer" }, () => {
-  test("alpha", { tag: "@inner" }, async () => {});
-  test("alpha extra", async () => {});
-});
-`);
-  const tagInv = listInventory({ configPath: join(temp, "playwright.config.mjs") });
-  assert.equal(tagInv.tests.length, 4);
-  const alphaDesktop = tagInv.tests.find(item => item.title === "suite > alpha" && item.project === "desktop");
-  const alphaSel = resolveSelection(tagInv, { cases: [alphaDesktop.id] });
-  const alphaFiltered = listInventory({
-    configPath: join(temp, "playwright.config.mjs"),
-    filters: buildPlaywrightFilterArgs(alphaSel.selectedTests, tagInv.rootDir),
-  });
-  assert.deepEqual(alphaFiltered.tests.map(x => x.id), [alphaDesktop.id]);
-  assert.doesNotThrow(() => verifyExactExecutionPlan(alphaSel.selectedTests, alphaFiltered));
+  // Anchored regex matches guided target and excludes classic sibling in the same file.
+  const grepIdx = filterArgs.indexOf("--grep");
+  const rx = new RegExp(filterArgs[grepIdx + 1]);
+  assert.equal(rx.test(guided.grepTarget), true);
+  assert.equal(rx.test(inventory.tests[1].grepTarget), false);
 
-  // Rejection cases: empty, unknown, substring/glob, duplicate, overlapping, control chars, leak/omission.
+  // Tagged describe/test regex matches tagged target with suite tag interleaved.
+  const tagged = inventory.tests[3];
+  const tagArgs = buildPlaywrightFilterArgs([tagged], inventory.rootDir);
+  const tagRx = new RegExp(tagArgs[tagArgs.indexOf("--grep") + 1]);
+  assert.equal(tagRx.test("mobile nested/tagged.spec.ts suite @outer alpha @inner"), true);
+  assert.equal(tagRx.test("mobile nested/tagged.spec.ts suite alpha"), false);
+
+  assert.doesNotThrow(() => verifyExactExecutionPlan(selByKey.selectedTests, { tests: [guided] }));
+  assert.throws(() => verifyExactExecutionPlan(selByKey.selectedTests, { tests: [] }), /mismatch/);
+  assert.throws(() => verifyExactExecutionPlan(selByKey.selectedTests, { tests: [guided, inventory.tests[1]] }), /leaked=/);
+  assert.throws(() => verifyExactExecutionPlan(selByKey.selectedTests, { tests: [guided, guided] }), /duplicate/);
+
+  // Rejection cases: empty, unknown, substring/glob, duplicate, overlapping, control chars, CLI flags.
   assert.throws(() => resolveSelection(inventory, {}), /Empty selector/);
   assert.throws(() => resolveSelection(inventory, { groups: ["nonexistent-group"] }), /Unknown E2E group/);
+  assert.throws(() => resolveSelection(inventory, { groups: ["power"] }), /Empty E2E group in inventory/);
   assert.throws(() => resolveSelection(inventory, { groups: ["church", "church"] }), /Duplicate group/);
   assert.throws(() => resolveSelection(inventory, { cases: ["guided"] }), /Unknown case selector/);
   assert.throws(() => resolveSelection(inventory, { cases: ["transit-fieldwork.spec.ts::*"] }), /Unknown case selector/);
@@ -206,10 +258,9 @@ test.describe("suite", { tag: "@outer" }, () => {
   assert.throws(() => resolveSelection(inventory, { cases: [guided.id, guided.id] }), /Duplicate case/);
   assert.throws(() => resolveSelection(inventory, { cases: [guided.id, guided.exactKey] }), /Duplicate or overlapping/);
   assert.throws(() => resolveSelection(inventory, { groups: ["transit-desktop"], cases: [guided.id] }), /Duplicate or overlapping/);
-  assert.throws(() => resolveSelection({ tests: [guided, { ...guided, exactKey: guided.exactKey }] }, { cases: [guided.id] }), /Ambiguous/);
-
-  assert.throws(() => verifyExactExecutionPlan(selByKey.selectedTests, { tests: [] }), /mismatch/);
-  assert.throws(() => verifyExactExecutionPlan(selByKey.selectedTests, { tests: [guided, inventory.tests[0]] }), /leaked=/);
+  assert.throws(() => resolveSelection({ tests: [guided, { ...guided }] }, { cases: [guided.id] }), /Ambiguous/);
+  assert.throws(() => parseSelectorCliArgs(["--unknown"]), /Unknown selector option/);
+  assert.throws(() => parseSelectorCliArgs(["--case"]), /Missing value/);
 });
 
 test("negative non-promotion: diagnostic runs and manifests NEVER satisfy formal Full readiness or acceptance restore", async t => {
@@ -229,12 +280,9 @@ test("negative non-promotion: diagnostic runs and manifests NEVER satisfy formal
   ];
   const fullOpts = { head, base, scope: "full", full: true, prNumber: 145 };
 
-  // 1) Separate diagnostic workflow path is rejected.
   assert.equal(evaluateRun(baseRun, diagJobs, fullOpts).ready, false);
-  // 2) Even if workflow path is ci.yml, diagnostic title or job set is rejected.
   assert.equal(evaluateRun({ ...baseRun, path: ".github/workflows/ci.yml" }, diagJobs, fullOpts).ready, false);
   assert.equal(evaluateRun({ ...baseRun, path: ".github/workflows/ci.yml", display_title: fullRunTitle(head, base) }, diagJobs, fullOpts).ready, false);
-  // 3) Subset of browser-e2e jobs (e.g., 1 group diagnostic) is rejected.
   assert.equal(evaluateRun(
     { ...baseRun, path: ".github/workflows/ci.yml", display_title: fullRunTitle(head, base) },
     [
@@ -245,7 +293,6 @@ test("negative non-promotion: diagnostic runs and manifests NEVER satisfy formal
     ],
     fullOpts,
   ).ready, false);
-  // 4) Merged attempts across attempt 1 and attempt 2 are rejected.
   assert.equal(evaluateRun(
     { ...baseRun, path: ".github/workflows/ci.yml", display_title: fullRunTitle(head, base), run_attempt: 2 },
     [
@@ -257,7 +304,6 @@ test("negative non-promotion: diagnostic runs and manifests NEVER satisfy formal
     fullOpts,
   ).ready, false);
 
-  // 5) Production restoreEvidence rejects tiered diagnostic bundles.
   const f = await createMultiTierFixture(t);
   const manifest = await packDiagnosticEvidence(f.source, f.dest, diagIdentity, { policy: "all" });
   await recordDiagnosticUploads(f.dest, manifest, fakeReceipts(manifest));
@@ -274,75 +320,75 @@ test("negative non-promotion: diagnostic runs and manifests NEVER satisfy formal
   );
 });
 
-test("diagnostic reporter protocol tracks hook durations and rejects skip/xfail/timeout/missing/leaked runs", async t => {
-  const dir = await mkdtemp(join(tmpdir(), "amfv-diag-reporter-"));
+test("diagnostic reporter tracks hook durations, enforces acceptanceEligible=false, and rejects partial/non-pass runs", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "amfv-diag-rep-unit-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
-  const lib = pathToFileURL(resolve("node_modules/@playwright/test/index.mjs")).href;
-  const reporterFile = resolve("scripts/ci-diagnostic-spike/reporter.mjs");
-  const config = join(dir, "playwright.config.mjs");
-  await writeFile(config, `export default ${JSON.stringify({
-    testDir: dir,
-    workers: 1,
-    retries: 0,
-    reporter: [[reporterFile]],
-    outputDir: join(dir, "results"),
-  })};`);
 
-  const scenarios = {
-    passed: "await new Promise(r => setTimeout(r, 20));",
-    failed: "throw new Error('intentional diag failure');",
-    skipped: "test.skip();",
-    expectedFailure: "test.fail(); throw new Error('expected failure cannot pass');",
-    testTimeout: "test.setTimeout(150); await new Promise(r => setTimeout(r, 5000));",
-    globalTimeout: "await new Promise(r => setTimeout(r, 5000));",
+  const prevReportEnv = process.env.CI_DIAGNOSTIC_REPORT;
+  const prevIdEnv = process.env.CI_DIAGNOSTIC_IDENTITY_JSON;
+  process.env.CI_DIAGNOSTIC_REPORT = join(dir, "diag-report.json");
+  process.env.CI_DIAGNOSTIC_IDENTITY_JSON = JSON.stringify({ ...diagIdentity, selectedIds: ["spec-1:chromium"] });
+  t.after(() => {
+    if (prevReportEnv === undefined) delete process.env.CI_DIAGNOSTIC_REPORT;
+    else process.env.CI_DIAGNOSTIC_REPORT = prevReportEnv;
+    if (prevIdEnv === undefined) delete process.env.CI_DIAGNOSTIC_IDENTITY_JSON;
+    else process.env.CI_DIAGNOSTIC_IDENTITY_JSON = prevIdEnv;
+  });
+
+  const reporter = new DiagnosticReporter();
+  const fakeTest = {
+    id: "spec-1",
+    timeout: 60000,
+    titlePath: () => ["", "chromium", "probe case"],
+    location: { file: join(dir, "transit-fieldwork.spec.ts") },
+    parent: { project: () => ({ name: "chromium" }) },
   };
+  reporter.onBegin({ rootDir: dir }, { allTests: () => [fakeTest] });
+  reporter.onTestEnd(fakeTest, {
+    status: "passed",
+    retry: 0,
+    duration: 5000,
+    errors: [],
+    attachments: [],
+    steps: [
+      { category: "hook", title: "Before Hooks", duration: 250 },
+      { category: "hook", title: "After Hooks", duration: 150 },
+      { category: "hook", title: "Worker Cleanup", duration: 10 },
+    ],
+  });
+  assert.equal(reporter.onEnd({ status: "passed", duration: 5100 }), undefined);
+  const saved = JSON.parse(await readFile(process.env.CI_DIAGNOSTIC_REPORT, "utf8"));
+  assert.equal(saved.acceptanceEligible, false);
+  assert.equal(saved.verdict, "diagnostic-passed");
+  assert.equal(saved.results[0].id, "spec-1:chromium");
+  assert.equal(saved.results[0].beforeHooksMs, 250);
+  assert.equal(saved.results[0].afterHooksMs, 150);
+  assert.equal(saved.results[0].testBodyMs, 4600);
 
-  for (const [name, body] of Object.entries(scenarios)) {
-    const specFile = join(dir, "probe.spec.mjs");
-    await writeFile(specFile, `import { test } from ${JSON.stringify(lib)};\ntest('probe case', async () => { ${body} });\n`);
-    const reportPath = join(dir, `report-${name}.json`);
-    const summaryPath = join(dir, `summary-${name}.md`);
-    const args = [resolve("node_modules/@playwright/test/cli.js"), "test", "--config", config];
-    if (name === "globalTimeout") args.push("--global-timeout=800");
-    const run = spawnSync(process.execPath, args, {
-      encoding: "utf8",
-      timeout: 30000,
-      env: { ...process.env, CI_DIAGNOSTIC_REPORT: reportPath, GITHUB_STEP_SUMMARY: summaryPath },
-    });
-    assert.equal(run.status, name === "passed" ? 0 : 1, `${name}: ${run.stdout}\n${run.stderr}`);
-    const report = JSON.parse(await readFile(reportPath, "utf8"));
-    assert.equal(report.acceptanceEligible, false);
-    assert.equal(report.mode, "diagnostic-only");
-    const evalRes = evaluateDiagnosticReport(report);
+  for (const [mut, expectedVerdict] of [
+    [rep => { rep.results[0].status = "skipped"; }, "diagnostic-failed"],
+    [rep => { rep.results[0].retry = 1; }, "diagnostic-failed"],
+    [rep => { rep.results[0].status = "timedOut"; }, "diagnostic-timedout"],
+    [rep => { rep.status = "timedout"; }, "diagnostic-timedout"],
+    [rep => { rep.results = []; }, "diagnostic-incomplete"],
+    [rep => { rep.identity.selectedIds.push("missing:chromium"); }, "diagnostic-incomplete"],
+    [rep => { rep.acceptanceEligible = true; }, "diagnostic-failed"],
+  ]) {
+    const clone = structuredClone(saved);
+    mut(clone);
+    const evalRes = evaluateDiagnosticReport(clone);
     assert.equal(evalRes.acceptanceEligible, false);
-    if (name === "passed") {
-      assert.equal(evalRes.verdict, "diagnostic-passed");
-      assert.equal(typeof report.results[0].beforeHooksMs, "number");
-      assert.equal(typeof report.results[0].afterHooksMs, "number");
-      assert.equal(typeof report.results[0].testBodyMs, "number");
-    } else if (name === "testTimeout" || name === "globalTimeout") {
-      assert.equal(evalRes.verdict, "diagnostic-timedout");
-    } else {
-      assert.equal(evalRes.verdict, "diagnostic-failed");
-    }
+    assert.equal(evalRes.verdict, expectedVerdict);
   }
 
-  // Missing / unexpected selected IDs in unit check.
-  const r = new DiagnosticReporter();
-  r.file = join(dir, "unit-report.json");
-  r.report.identity = { selectedIds: ["a:p", "b:p"] };
-  r.report.expected = [{ id: "a:p", title: "a" }];
-  r.report.results = [{ id: "a:p", status: "passed", retry: 0, durationMs: 10 }];
-  r.report.status = "passed";
-  const incomplete = evaluateDiagnosticReport(r.report);
-  assert.equal(incomplete.verdict, "diagnostic-incomplete");
-  assert.equal(incomplete.completeExecution, false);
+  // Non-pass forces failed return in onEnd.
+  reporter.report.results[0].status = "failed";
+  assert.deepEqual(reporter.onEnd({ status: "failed", duration: 5100 }), { status: "failed" });
 });
 
 test("tiered packer isolates Tier-1 triage, skips re-gzipping zip/png, records explicit omissions, and verifies ZIP EOCD", async t => {
   const f = await createMultiTierFixture(t);
 
-  // 1) policy=all: Tier 1 gets its own part, separate from bounded and full trace parts.
   const mAll = await packDiagnosticEvidence(f.source, f.dest, diagIdentity, { policy: "all", limit: 8192 });
   assert.equal(mAll.packComplete, true, mAll.errors.join("\n"));
   assert.equal(mAll.acceptanceEligible, false);
@@ -357,7 +403,6 @@ test("tiered packer isolates Tier-1 triage, skips re-gzipping zip/png, records e
   assert.ok(mdObj);
   await recordDiagnosticUploads(f.dest, mAll, fakeReceipts(mAll));
 
-  // Delete ALL tier2/tier3/other-attachments .bin files and prove Tier-1 triage still restores cleanly!
   for (const part of mAll.parts.filter(p => p.tier !== "tier1-triage")) {
     await rm(join(f.dest, part.file));
   }
@@ -374,7 +419,6 @@ test("tiered packer isolates Tier-1 triage, skips re-gzipping zip/png, records e
     await readFile(join(f.source, "case-2-fail/error-context.md")),
   );
 
-  // 2) policy=tier1-only: omitted traces are explicitly listed and rejected on restore.
   const destT1 = join(f.dir, "bundle-tier1");
   const mT1 = await packDiagnosticEvidence(f.source, destT1, diagIdentity, { policy: "tier1-only" });
   assert.equal(mT1.packComplete, true);
@@ -388,7 +432,6 @@ test("tiered packer isolates Tier-1 triage, skips re-gzipping zip/png, records e
     /omitted or truncated \(omitted-by-policy\)/,
   );
 
-  // 3) Truncated packing overflow: partCount=1 packs Tier 1 completely and marks Tier 2/3 truncated, still allowing Tier-1 restore!
   const destTrunc = join(f.dir, "bundle-trunc");
   const mTrunc = await packDiagnosticEvidence(f.source, destTrunc, diagIdentity, { policy: "all", partCount: 1 });
   assert.equal(mTrunc.packComplete, false);
@@ -410,7 +453,6 @@ test("tiered packer isolates Tier-1 triage, skips re-gzipping zip/png, records e
     /truncated-part-limit/,
   );
 
-  // 4) ZIP EOCD integrity check detects valid vs truncated ZIP.
   const validZip = join(f.dir, "valid.zip");
   const brokenZip = join(f.dir, "broken.zip");
   const zipBytes = makeStoredZip(1024);
@@ -439,7 +481,6 @@ test("diagnostic restore fails closed on corruption, identity mismatch, duplicat
     /Missing selected diagnostic path/,
   );
 
-  // Duplicate manifest entries rejected.
   const dupManifest = structuredClone(manifest);
   dupManifest.entries.push(structuredClone(dupManifest.entries[0]));
   await writeFile(join(f.dir, "dup-manifest.json"), JSON.stringify(dupManifest));
@@ -448,7 +489,6 @@ test("diagnostic restore fails closed on corruption, identity mismatch, duplicat
     /Duplicate or invalid diagnostic entry path/,
   );
 
-  // Corrupt payload byte fails closed and cleans output directory.
   const partFile = join(f.dest, manifest.parts[0].file);
   const origBytes = await readFile(partFile);
   const corrupted = Buffer.from(origBytes);
@@ -462,7 +502,6 @@ test("diagnostic restore fails closed on corruption, identity mismatch, duplicat
   await assert.rejects(readFile(join(corruptOut, "case-1-fail/error-context.md")), /ENOENT/);
   await writeFile(partFile, origBytes);
 
-  // Refuses existing output directory.
   const existingOut = join(f.dir, "existing-out");
   await mkdir(existingOut);
   await assert.rejects(
@@ -470,7 +509,6 @@ test("diagnostic restore fails closed on corruption, identity mismatch, duplicat
     /EEXIST/,
   );
 
-  // Symlink in source is rejected by packer.
   await symlink(join(f.source, "case-1-fail/error-context.md"), join(f.source, "evil-link.md"));
   const symManifest = await packDiagnosticEvidence(f.source, join(f.dir, "sym-dest"), diagIdentity, { policy: "tier1-only" });
   assert.equal(symManifest.schema, diagnosticEvidenceSchema);
@@ -478,28 +516,31 @@ test("diagnostic restore fails closed on corruption, identity mismatch, duplicat
   assert.match(symManifest.errors.join("\n"), /Unsupported diagnostic evidence entry/);
 });
 
-test("runner CLI supports --list-inventory and --dry-run and rejects invalid selectors", () => {
-  const runnerScript = fileURLToPath(new URL("../../scripts/ci-diagnostic-spike/runner.mjs", import.meta.url));
-  const dry = spawnSync(process.execPath, [
-    runnerScript,
-    "--case", "transit-fieldwork.spec.ts::guided records a complete Brownline ride (desktop)::chromium",
-    "--trace-tier", "tier2-lite",
-    "--dry-run",
-  ], { encoding: "utf8" });
-  assert.equal(dry.status, 0, dry.stderr);
-  const parsed = JSON.parse(dry.stdout);
-  assert.equal(parsed.diagnosticOnly, true);
-  assert.equal(parsed.acceptanceEligible, false);
-  assert.equal(parsed.packPolicy, "tier1+bounded");
-  assert.equal(parsed.selectedTests.length, 1);
+test("runner argument parsing, trace-tier presets, and diagnostic identity reject invalid inputs", () => {
+  const opts = parseRunnerArgs(["--group", "transit-desktop", "--trace-tier", "tier2-lite", "--dry-run"]);
+  assert.equal(opts.packPolicy, "tier1+bounded");
+  assert.deepEqual(playwrightTraceConfigForTier("tier2-lite"), {
+    mode: "retain-on-failure",
+    screenshots: false,
+    snapshots: false,
+    sources: true,
+    attachments: false,
+  });
+  assert.equal(playwrightTraceConfigForTier("tier1"), "off");
+  assert.equal(defaultPackPolicyForTier("tier3-full"), "all");
 
-  for (const badArgs of [
-    ["--dry-run"],
-    ["--group", "unknown-group", "--dry-run"],
-    ["--case", "nonexistent.spec.ts::missing::chromium", "--dry-run"],
-    ["--group", "transit-desktop", "--trace-tier", "bad-tier", "--dry-run"],
-  ]) {
-    const res = spawnSync(process.execPath, [runnerScript, ...badArgs], { encoding: "utf8" });
-    assert.notEqual(res.status, 0, `Expected failure for ${badArgs.join(" ")}`);
-  }
+  const id = buildDiagnosticIdentity({ ...opts, head, base, runId: "55", runAttempt: "1", repository: "5gmt/mind-forever-voyaging" }, {
+    mode: "group",
+    selectedGroups: ["transit-desktop"],
+    selectedCases: [],
+    selectedIds: ["a:chromium"],
+  });
+  assert.equal(id.mode, "diagnostic-only");
+  assert.equal(id.acceptanceEligible, false);
+  assert.equal(id.scope, "transit-desktop");
+
+  assert.throws(() => parseRunnerArgs(["--trace-tier", "bad"]), /Unknown --trace-tier/);
+  assert.throws(() => parseRunnerArgs(["--pack-policy", "bad"]), /Unknown --pack-policy/);
+  assert.throws(() => parseRunnerArgs(["--global-timeout-ms", "10"]), /Invalid --global-timeout-ms/);
+  assert.throws(() => parseRunnerArgs(["--bad-flag"]), /Unknown runner option/);
 });
