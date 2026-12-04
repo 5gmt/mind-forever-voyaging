@@ -11,7 +11,7 @@
 
 ## 現在の到達点
 
-日本語化は、canonical Release 79 を変更しない presentation-only localization として、opening、最初の line-input tableau、直後の `LOOK`、最初の `PEOF` Dr. Perelman office scene、同室の deterministic inspection、初回 Simulation Mode 移行、Kennedy Park の録画開始、Courthouse、新聞購入と読書、Roy’s Pagoda の食事、City Hall の会話録画、発電所の録画見学、聖ミカエル教会の長老との会話録画、映画の鑑賞録画、自宅の居間録画、公共交通の実乗車・録画・降車と公園帰着まで到達した。
+日本語化は、canonical Release 79 を変更しない presentation-only localization として、opening、最初の line-input tableau、直後の `LOOK`、最初の `PEOF` Dr. Perelman office scene、同室の deterministic inspection、初回 Simulation Mode 移行、Kennedy Park の録画開始、Courthouse、新聞購入と読書、Roy’s Pagoda の食事、City Hall の会話録画、発電所の録画見学、聖ミカエル教会の長老との会話録画、映画の鑑賞録画、自宅の居間録画、公共交通の実乗車・録画・降車と公園帰着、初回 Simulation の正式評価、成功時の Part II 冒頭の最初の通常入力まで到達した。
 [PR #107](https://github.com/5gmt/mind-forever-voyaging/pull/107) を merge `06e6633ff2a3572959955d320ef1e9d8477a5de4` で統合し、同じ fresh session の六課題を Classic / Guided / Actions × desktop / narrow の6経路で受け入れた。
 [教会受入記録](./docs/church-fieldwork-acceptance.md)、[Sol差分レビュー](https://github.com/5gmt/mind-forever-voyaging/pull/107#pullrequestreview-5726523333)、[Work全体受入](https://github.com/5gmt/mind-forever-voyaging/pull/107#pullrequestreview-5726308616)、[#29完了報告](https://github.com/5gmt/mind-forever-voyaging/issues/29#issuecomment-6553674912)に証拠と限界を記録している。
 Reading checkpoint の P2 は修正と新ZIPの独立監査を完了し、C1–C3はすべてclose済みである。
@@ -20,14 +20,18 @@ PR #118では、先行六課題に続く映画館の購入、鑑賞録画、明�
 独立Sol通常レビュー後、[Work/Astra最終受入](https://github.com/5gmt/mind-forever-voyaging/pull/118#pullrequestreview-5815595635)と全5 ZIPの監査を完了し、merge `7e32503146a9e7454c573f6ee236448663601b8f` で統合済みである。これは既存レビュー記録の反映であり、今回のCI保守による再監査ではない。
 [映画館の統合検証](./docs/cinema-fieldwork-acceptance.md)に証拠と検証状況を集約し、補助7/9を原作の正式評価と区別する。
 [PR #126](https://github.com/5gmt/mind-forever-voyaging/pull/126)では同じsessionに自宅の鍵操作、居間の録画中LOOK、明示OFF、公園帰着を追加した。[独立Solレビュー](https://github.com/5gmt/mind-forever-voyaging/pull/126#pullrequestreview-6088099756)、[Work最終受入と全7 ZIP監査](https://github.com/5gmt/mind-forever-voyaging/pull/126#pullrequestreview-6091596637)を経て、merge `76f2c438e69a81d13dfba6c8fa2ab42b5598f4b9` で統合済み。H1–H3は完了し、この時点で補助8/9となった。
-[PR #134](https://github.com/5gmt/mind-forever-voyaging/pull/134) は交通候補Aの実乗車・録画・降車・明示OFF・公園帰着を追加し、merge `e761b3422736fbfe700cb4ce96d130d7324f2319` で統合済み。[独立Solレビュー](https://github.com/5gmt/mind-forever-voyaging/pull/134#pullrequestreview-6104350203)、[Work最終受入・全9 ZIP監査](https://github.com/5gmt/mind-forever-voyaging/pull/134#pullrequestreview-6104721132)、[merge後確認](https://github.com/5gmt/mind-forever-voyaging/pull/134#issuecomment-7262409774)に基づきT1–T3は完了、補助9/9となった。これは既存レビュー記録の反映で、CI保守での再監査ではない。正式九課題評価は未受入。
+[PR #134](https://github.com/5gmt/mind-forever-voyaging/pull/134) は交通候補Aの実乗車・録画・降車・明示OFF・公園帰着を追加し、merge `e761b3422736fbfe700cb4ce96d130d7324f2319` で統合済み。[独立Solレビュー](https://github.com/5gmt/mind-forever-voyaging/pull/134#pullrequestreview-6104350203)、[Work最終受入・全9 ZIP監査](https://github.com/5gmt/mind-forever-voyaging/pull/134#pullrequestreview-6104721132)、[merge後確認](https://github.com/5gmt/mind-forever-voyaging/pull/134#issuecomment-7262409774)に基づきT1–T3は完了、補助9/9となった。これは既存レビュー記録の反映で、CI保守での再監査ではない。T3 の受入時点では正式九課題評価は対象外だった。
+
+[R4 PR #144](https://github.com/5gmt/mind-forever-voyaging/pull/144) は merge `3ebd29be1ff4bedd1e0d41c6200008cc8a764d6a` で統合済み。
+同じ自然 session の正式成功6経路と交通不足1経路で、承認済みの評価本文・引用・文字入力から、成功時は Part II、交通不足時は Part I の最初の通常入力までを受け入れた。
+[Work 最終受入](https://github.com/5gmt/mind-forever-voyaging/pull/144#pullrequestreview-6184504182)と[完了記録](https://github.com/5gmt/mind-forever-voyaging/pull/144#issuecomment-7403641425)を正本とする。今回の CI 設計では既存監査を再実行していない。
 
 現在到達済みの opening、Communications Mode、最初の PEOF を取り囲む wrapper UI についても、承認済みの範囲を日本語化している。これには core header、reading/play settings、introduction overlay、companion shell、PEOF SceneActions、original-package overlay、identity rail、shared story shell、visible label、accessible name が含まれる。
 
 | 層 | 現在の日本語 coverage | 意図的に未対応の境界 |
 | --- | --- | --- |
-| Story presentation | opening、initial tableau、`LOOK`、PEOF arrival、7-command inspection packet、4回の `WAIT` と simulation-ready brief、security prompt、Kennedy Park entry / `LOOK`、最初の recording loop、Elm & Park 経由の 2041 Courthouse recording 往復、Main & Kennedy / Centre & Kennedy / Bodanski Square 経由の新聞購入・四段落の読書・帰着、Elm & University / Elm Underpass / Roy’s Pagoda の来店・食事・支払・公園帰着、Rockvil Centre / City Hall の到着・政府職員との会話・退場・LOOK・帰着、Elm & River / Southway & River / Bend / Wicker & River 経由の発電所到着・録画中 LOOK・明示 OFF・帰着、Main & River / Main & Church / Church Entrance 経由の聖ミカエル教会到着、長老との会話録画、退場後 LOOK、公園帰着、Museum Entrance / Cinema の購入と15分鑑賞と帰着、Southway & Park / Parkview Apartments / Hall Near Your Apartment / Living Room の開扉・居間LOOK録画・明示OFF・帰着、University駅 / Brown車内 / Junction駅での交通候補Aの乗車・録画・降車・停止・公園帰着（PR #134受入済み） | 他 fieldwork、正式 assignment completion、後続の Simulation story output |
-| Wrapper UI | core header、reading/play settings、introduction、opening / Communications / PEOF companion、PEOF SceneActions、package overlay、identity rail、shared shell、初回2041年の Simulation 入場 CTA / assisted security decoder / 基本操作 / fieldwork launcher・drawer・九課題、地図の共通操作・採用経路・新聞対象操作、初回2041年 Roy’s Pagoda 限定 meal の英日 draft / 一回送信、初回2041年 City Hall の在室が確認された政府職員に限る英日 Talk・説明・draft / 一回送信、発電所往復7地点と map `power` の英日表示、教会経路4地点と map `church`、現在の在室証拠がある長老に限る main / companion の Talk と説明、初回2041年 CINEMA の入場券購入と上映室への入場、自宅経路の地名・入口map・二つの扉に限定した鍵操作・session内の居間録画推定とlive statusの言語境界、交通の限定地名・地図入口・乗降/待機操作・観測履歴と補助9/9の推定（PR #134受入済み） | later mode / later phase 固有 UI、未承認の地名・対象・動詞、QA/debug |
+| Story presentation | opening、initial tableau、`LOOK`、PEOF arrival、7-command inspection packet、4回の `WAIT` と simulation-ready brief、security prompt、Kennedy Park entry / `LOOK`、最初の recording loop、Elm & Park 経由の 2041 Courthouse recording 往復、Main & Kennedy / Centre & Kennedy / Bodanski Square 経由の新聞購入・四段落の読書・帰着、Elm & University / Elm Underpass / Roy’s Pagoda の来店・食事・支払・公園帰着、Rockvil Centre / City Hall の到着・政府職員との会話・退場・LOOK・帰着、Elm & River / Southway & River / Bend / Wicker & River 経由の発電所到着・録画中 LOOK・明示 OFF・帰着、Main & River / Main & Church / Church Entrance 経由の聖ミカエル教会到着、長老との会話録画、退場後 LOOK、公園帰着、Museum Entrance / Cinema の購入と15分鑑賞と帰着、Southway & Park / Parkview Apartments / Hall Near Your Apartment / Living Room の開扉・居間LOOK録画・明示OFF・帰着、University駅 / Brown車内 / Junction駅での交通候補Aの乗車・録画・降車・停止・公園帰着、初回 Simulation の正式成功/交通不足評価、成功時の Poe 引用と Part II 冒頭の最初の通常入力（PR #144受入済み） | Part II 探索、再入場後の修復完走、他 fieldwork、後続年の Simulation story output |
+| Wrapper UI | core header、reading/play settings、introduction、opening / Communications / PEOF companion、PEOF SceneActions、package overlay、identity rail、shared shell、初回2041年の Simulation 入場 CTA / assisted security decoder / 基本操作 / fieldwork launcher・drawer・九課題、地図の共通操作・採用経路・新聞対象操作、初回2041年 Roy’s Pagoda 限定 meal の英日 draft / 一回送信、初回2041年 City Hall の在室が確認された政府職員に限る英日 Talk・説明・draft / 一回送信、発電所往復7地点と map `power` の英日表示、教会経路4地点と map `church`、現在の在室証拠がある長老に限る main / companion の Talk と説明、初回2041年 CINEMA の入場券購入と上映室への入場、自宅経路の地名・入口map・二つの扉に限定した鍵操作・session内の居間録画推定とlive statusの言語境界、交通の限定地名・地図入口・乗降/待機操作・観測履歴と補助9/9の推定、初回正式評価の Main / companion 操作と二つの文字入力、評価本文の言語往復・読書位置の回復（PR #144受入済み） | 受入済み範囲以外の later mode / later phase 固有 UI、未承認の地名・対象・動詞、QA/debug |
 | Input and actions | Guided / Action-menu の日本語表示、canonical command に解決される支援操作 | 日本語 parser input |
 | Fallback | 対応済み leaf / surface の日本語表示と EN → JA → EN recovery | 未観測または未承認の内容は canonical English |
 
@@ -97,42 +101,29 @@ PR更新とmerge後のpushは `CI fast` の短い検証を行い、Fullが必要
 
 - [PR #135](https://github.com/5gmt/mind-forever-voyaging/pull/135): Transitを10群へ再配分し、容量制限付きindex/payload輸送と厳密な復元、先行監査D1–D3の分担を整備。60 unit /95 browser /35 CI制御の成功FullとWorkによる全20 ZIPの監査、独立Sol最終判定を経てmerge済み。待ち時間24分・保存599,680,508 bytesの実測を次期計画のbaselineとする。
 
+- [PR #144](https://github.com/5gmt/mind-forever-voyaging/pull/144) / [Issue #139](https://github.com/5gmt/mind-forever-voyaging/issues/139): 初回 Simulation の正式評価から、成功時の Part II 冒頭または交通不足時の Part I の最初の通常入力までを受入。R1–R4 完了。Sol の通常レビュー、最終 Full 100件、Work の全20 ZIP・12,534元パスの監査、merge後Fastを完了。[Work最終受入](https://github.com/5gmt/mind-forever-voyaging/pull/144#pullrequestreview-6184504182)、[完了記録](https://github.com/5gmt/mind-forever-voyaging/pull/144#issuecomment-7403641425)を正本とする。
+
 ## 現在の frontier
 
-同じ初回2041年sessionのCourthouse → Newspaper → Restaurant → City Hall → Power Station → Church → Cinema → Home → Brownline乗車・録画・降車 → Kennedy Parkまでが日本語の受入済み範囲で、補助9/9。交通候補Aは先行111入力と録画窓を保持し、計136 line submissionsで帰着する。[Transit実測](./docs/transit-runtime-evidence.md)、[文案](./docs/transit-copy-packet.md)、[受入記録](./docs/transit-fieldwork-acceptance.md)、[Work最終受入](https://github.com/5gmt/mind-forever-voyaging/pull/134#pullrequestreview-6104721132)が根拠であり、原作の正式評価は未受入である。
+初回2041年の九課題の自然経路に続き、原作の正式成功評価6経路と交通不足評価1経路を受け入れた。
+成功時は二つの異なる文字入力へ Space を一回ずつ送り、Poe の引用から Part II 最初の通常入力で停止する。交通不足時は Space を送らず、Part I の通常入力で停止する。
+先行136/135 line入力と録画窓、同じlive VMからの ABORT → 21 × WAIT FOR 5 MINUTES → PEOF → 2 × WAIT FOR 5 MINUTES（計25 line）を保持する。
+補助9/9のwrapper推定と原作の正式評価は区別する。[計画](./docs/plans/first-simulation-review.md)、[境界契約](./docs/first-review-boundary.md)、[受入索引](./docs/first-review-acceptance.md)、[Work最終受入](https://github.com/5gmt/mind-forever-voyaging/pull/144#pullrequestreview-6184504182)を参照。
 
-[CI保守 PR #135](https://github.com/5gmt/mind-forever-voyaging/pull/135)はmerge `a02d8fe80942ba2bc194236de52aa7e13b5781b8`で完了した。10群95件の最終Full、全20 ZIPの完全復元・内容監査、merge後Fastが完了している。既存の[Work監査記録と実測値](https://github.com/5gmt/mind-forever-voyaging/pull/135)、[Sol最終判定](https://github.com/5gmt/mind-forever-voyaging/pull/135#pullrequestreview-6132268901)を引き継ぐ。追加O1/O2や監査委譲拡大は行わない。
-
-次の milestone は **初回 Simulation の正式評価を読み、Part II 冒頭の最初の通常入力へ戻る** 範囲。
-[計画 PR #140](https://github.com/5gmt/mind-forever-voyaging/pull/140) は独立 Sol の採択後に merge 済み。
-R1 は採択済み 136 入力の新規セッション二件で原作の成功評価と Part II の通常入力を観測し、交通のみ非録画の 135 入力では原作がその録画の不足を報告した。
-二つの文字入力に限定した同期送信と、通常の処理待ちで審査文脈を保持する設計を Work が採択した。
-採択結果を境界契約に反映した R1 PR #141 は merge 済み。 [Work の採択](https://github.com/5gmt/mind-forever-voyaging/pull/141#pullrequestreview-6142856614)
-[計画](./docs/plans/first-simulation-review.md)、[実測](./docs/first-review-runtime-evidence.md)、[境界契約](./docs/first-review-boundary.md)
+機能開発の区切りとして、次は **診断CIの整備を先行**する。
+[Issue #145](https://github.com/5gmt/mind-forever-voyaging/issues/145)の[試作PR #146](https://github.com/5gmt/mind-forever-voyaging/pull/146)は、[Solの最終予備レビュー](https://github.com/5gmt/mind-forever-voyaging/pull/146#pullrequestreview-6185501198)を受けて設計採択へ移行した。
+[採択設計](./docs/plans/ci-diagnostic-adoption.md)に、identity、ZIP込み予算、upload/restoreの必須契約と段階別受入条件を記録した。診断は正式Fullの代替ではなく、まだ本番workflowへ導入していない。#146はDraftの研究資料、#145は追跡元としてopenを維持する。
 
 ## 基本的な作業順
 
-1. 計画 PR #140 は独立 Sol のレビューと Docs/Fast、readiness を経て merge 済み。
-2. R1 は自然経路の実測を採取し、Work が文字入力と履歴の契約を採択した。Sol のレビューと最終 Full、readiness を経て merge 済み。 [R1 PR #141](https://github.com/5gmt/mind-forever-voyaging/pull/141)
-3. R2 は正式評価と Part II 引用の英語表示、履歴の保持、対象を照合する同期送信を実装した。Sol のレビューと最終 Full、readiness を経て merge 済み。 [R2 PR #143](https://github.com/5gmt/mind-forever-voyaging/pull/143)
-4. R3 の実測に基づく英日文案は Sol の承認、最終 Full、readiness を経て merge 済み。 [英日文案](./docs/first-review-copy-packet.md) [R3 PR #142](https://github.com/5gmt/mind-forever-voyaging/pull/142)
-5. [R4 / #139](https://github.com/5gmt/mind-forever-voyaging/issues/139) の統合差分は、初回 2041 年の帰還から原作の評価を観測し、成功時は Part II 最初の通常入力、交通不足時は Part I の通常入力までを扱う。
-   承認済みの英日本文と Main / companion の操作を既存の Transit 自然経路七件に接続し、短い制御ブラウザー三件を加えた。
-   `91e0d94` の自然経路の計測では Guided desktop のタイムアウト、Actions desktop 録画正例の時間余裕、390 px の既定 M での引用識別が残件となった。
-   Sol は既定 M での限定的な引用識別、旧制御ケースの観測元、履歴拒否後の初回資格の修正を確認した。
-   Full #47091690455 は `e572fda` のブラウザーテスト 100 件に成功した。
-   Work の画像監査で、Classic の操作切り替え後の Poe の引用と、非録画 Actions の言語切り替え後の交通不足本文に表示位置の問題が残った。
-   修正後のローカル Chromium で Classic desktop と narrow の引用、非録画 Actions desktop の不足評価の可視性を確認した。
-   Sol の差分確認後に実行した `9bae092` の Full #47236892473 は、初回実行で 95 件が成功した。失敗群の再実行でも Guided と録画 Actions の評価本文が日本語に戻した後に表示範囲外に残った。
-   同じ Full の初回では、Part II 冒頭の表示位置と、狭幅 Classic の WAIT を送る前の確認にも残件があった。表示位置とテストの送信条件を修正し、Sol の独立再レビューと最新 Fast を経て、同一実行の証拠付き Full と Work の受入監査に進む。 [Full #47236892473](https://github.com/5gmt/mind-forever-voyaging/actions/runs/47236892473) [Sol の失敗調査](https://github.com/5gmt/mind-forever-voyaging/pull/144#pullrequestreview-6182634506)
-   PR #144 は Draft/Open、Issue #139 は open。 [Sol の最終レビュー](https://github.com/5gmt/mind-forever-voyaging/pull/144#pullrequestreview-6171153691) [Full #47091690455](https://github.com/5gmt/mind-forever-voyaging/actions/runs/47091690455) [Work の画像監査](https://github.com/5gmt/mind-forever-voyaging/pull/144#pullrequestreview-6171520267) [R4 の受入記録](./docs/first-review-acceptance.md)
+1. R1の原作実測・文字入力/履歴の設計、R2の英語表示と入力、R3の英日文案、R4の統合は完了。PR #141 / #143 / #142 / #144はmerge済み。R4最終判定とmergeは上記レビューを正本とし、旧失敗runを成功扱いしない。
+2. [D1 / #147](https://github.com/5gmt/mind-forever-voyaging/issues/147): 診断対象の厳密選択、共通identity、reporterと非昇格試験。
+3. [D2 / #148](https://github.com/5gmt/mind-forever-voyaging/issues/148): D1に依存する小容量Tier-1、診断専用pack/restore、容量とreceiptの契約。
+4. [D3 / #149](https://github.com/5gmt/mind-forever-voyaging/issues/149): D1/D2に依存する一件限定・Tier-1の手動診断workflow。各段階を小規模PRでレビューする。
+5. [M1 / #150](https://github.com/5gmt/mind-forever-voyaging/issues/150): 実装の受入後、具体的なhead/base/case/予算のowner承認を得て実runner一件のupload/restore・setupを計測する。今回の設計採択ではdispatchしない。
+6. [F1 / #151](https://github.com/5gmt/mind-forever-voyaging/issues/151)（正式Full失敗証拠）と[S1 / #152](https://github.com/5gmt/mind-forever-voyaging/issues/152)（setup信頼性）はM1後の別設計・別審査。正式Fullの成功証拠・readinessを保持し、timeout延長や自動retryを先行導入しない。
 
-`120f2b8` の検証構成は 69 unit、100 browser、35 CI 制御で、既存 97 件の ID と 10 群を保持し、追加三件を remaining に配分した。
-七つの自然経路は既存の帰着証拠を保持し、先行 D1–D3 と六つの Home witness の分担を引き継ぐ。
-Actions 録画正例を含む七件の個別上限は 540 秒。
-Full 前の時間条件は計画、実測と CI および最終受入の状況は R4 の受入記録と PR レビューに記録する。 [計画の時間枠](./docs/plans/first-simulation-review.md#時間枠)
-
-正式評価とPart II冒頭は今回の新規対象、Part IIの調査・心理検査、他路線、再入場後の修復完走、後続年、他Communications outletは後続候補。Unknown output、RESTORE不明の英語fallbackを保持し、実saved-game RESTORE、実screen reader音声、本番配備、390pxで原作が出力しない時計を検証済みと扱わない。[#44](https://github.com/5gmt/mind-forever-voyaging/issues/44)は独立して扱う。
+Part IIの調査・心理検査、他路線、再入場後の修復完走、後続年、他Communications outletは後続候補。Unknown output、RESTORE不明の英語fallbackを保持し、実saved-game RESTORE、実screen reader音声、本番配備、390pxで原作が出力しない時計や完全なPart見出しを検証済みと扱わない。[#44](https://github.com/5gmt/mind-forever-voyaging/issues/44)は独立して扱う。
 
 ## 現在の開発・配備状況
 
@@ -141,8 +132,10 @@ Full 前の時間条件は計画、実測と CI および最終受入の状況�
 - [PR #3](https://github.com/5gmt/mind-forever-voyaging/pull/3) の ChatGPT Sites adapter は、owner-only preview のための draft experiment であり、現在の baseline には含まれない。
 - Repository は Node.js/npm の version boundary、committed lockfile、`npm ci`、7-day `min-release-age` を採用している。
 - CIは説明文書 /Verify /Fullの必要性を分類する。新しい説明Markdownは原則軽量とし、copy packetと `docs/test-inputs/**` を実行入力として管理する。自動 `CI fast` は短い検証だけを行い、レビューアが最終head /baseの手動Fullを起動する。merge後の自動Fullと提出前の一律ローカルFullは廃止する。`ci-fast-gate` の成功とFull受入を区別し、`scripts/ci-readiness.mjs` で現行head /baseと全jobを確認する。
-- #114 merge後の49 unit /62 browser testsを維持し、映画F3で3 unit /10 browserの回帰を追加した。さらに[CI保守の修正依頼](https://github.com/5gmt/mind-forever-voyaging/pull/118#issuecomment-6707223666)に対応し、共有Restaurant helperの描画遅延回帰1件を追加した。H1でunit回帰を1件、H3でunit回帰を2件とbrowserテストを11件追加し、アプリの検証対象は55 unit /84 browserとなった。T1 の失敗と完走の fixture 回帰、T3 の観測・録画・翻訳の回帰とブラウザー11件を加え、60 unit /95 browserとなった。R1 と R2 で unit を各2件、R2 で browser を2件追加し、現在は64 unit /97 browser。CI制御は分類、起動条件、参照先、受入判定、時間枠、証拠の分割・復元・欠損拒否を検証する。Browserはchurch 10件 /power 9件 /remaining 46件 /cinema-desktop 7件 /cinema-narrow 3件 /home-desktop 8件 /home-narrow 3件 /transit-desktop 6件 /transit-desktop-actions 2件 /transit-narrow 3件で、各1 worker、retryなし。全job上限35分、Playwright全体25分、browser step28分。R3 の統合時点では desktop Actions 録画正例に660秒の暫定上限を適用した。R4 の差分では七つの Transit 自然経路をいずれも540秒とする。未知の spec はremainingに入り、実際のPlaywright一覧照合で欠落と重複を検出する。
-- 通常のPR /pushは成功時も失敗時もartifactを保存しない。独立受入は最終head /baseの手動Full実行で `save_evidence=true` を指定し、同一run /attemptの全10群のindexと全payloadを1日以内に監査する。元fileをhashと索引全体の整合性検証付きで復元し、head /base /run /attempt /groupと証拠パスを照合する。診断時はexact pathの部分復元を許すが、完全受入とは区別する。Payloadは各192 MiB以下、同じ内容は重複除去し、追加npm依存なしで固定版upload-artifactを使う。初回Full #46352149210はActions個別540秒timeout、対象限定660秒を承認後のFull #46394252788はGuided desktop個別540秒timeoutで、ともに94/95成功・受入不可。失敗traceの分割輸送・hash一致復元は確認できたが、元trace ZIPは未完成で、終了処理にもtimeoutを記録した。CIはテスト合否と保存成否を分離表示し、個別timeout使用率を記録する。承認済みの監査分担を実装し、Transitの先行111入力と6地点の状態を同じ自然sessionで検証する構成にした。D1–D3実装はSolの独立差分レビューで承認済み。指定環境の単一ケース診断は成功し、Solの結果監査とWorkの時間余裕の判断を完了。最終[Full #46606624596](https://github.com/5gmt/mind-forever-voyaging/actions/runs/46606624596)は全10群95件成功し、Workが全20 ZIP、12,044元pathの厳密な復元、全6Home witnessとTransit tailを含む独立内容監査を完了した（[調査・設計記録](./docs/plans/ci-bounded-evidence.md)、[受入正本](https://github.com/5gmt/mind-forever-voyaging/pull/135)）。merge後[Fast #46657622417](https://github.com/5gmt/mind-forever-voyaging/actions/runs/46657622417)も成功。本計画による再監査ではない。[CI運用](./docs/ci-operation.md)に分類基準と実行手順を記録した。
+- #114 merge後の49 unit /62 browser testsを維持し、映画F3で3 unit /10 browserの回帰を追加した。さらに[CI保守の修正依頼](https://github.com/5gmt/mind-forever-voyaging/pull/118#issuecomment-6707223666)に対応し、共有Restaurant helperの描画遅延回帰1件を追加した。H1でunit回帰を1件、H3でunit回帰を2件とbrowserテストを11件追加し、アプリの検証対象は55 unit /84 browserとなった。T1 の失敗と完走の fixture 回帰、T3 の観測・録画・翻訳の回帰とブラウザー11件を加え、60 unit /95 browserとなった。R1 と R2 で unit を各2件、R2 で browser を2件追加して64 unit /97 browserとなった。R4統合後は69 unit /100 browser /36 CI制御。CI制御は分類、起動条件、参照先、受入判定、時間枠、証拠の分割・復元・欠損拒否を検証する。Browserはchurch 10件 /power 9件 /remaining 49件 /cinema-desktop 7件 /cinema-narrow 3件 /home-desktop 8件 /home-narrow 3件 /transit-desktop 6件 /transit-desktop-actions 2件 /transit-narrow 3件で、各1 worker、retryなし。全job上限35分、Playwright全体25分、browser step28分。R4統合でdesktop Actions録画正例の暫定660秒を撤廃し、七つのTransit自然経路はいずれも540秒。未知の spec はremainingに入り、実際のPlaywright一覧照合で欠落と重複を検出する。
+- R4最終[Full #47276092256](https://github.com/5gmt/mind-forever-voyaging/actions/runs/47276092256)はattempt1、13 jobs /100 browser成功。既存Work監査が全20 ZIP /619,297,818 bytes、12,534元パスを検証し、自然経路最長389.165/540秒、最長群1,180.319/1,500秒、pack/upload4–9秒を記録した。[Merge後Fast #47282203713](https://github.com/5gmt/mind-forever-voyaging/actions/runs/47282203713)も成功。これは既存受入結果の反映であり、本設計での再実行・再監査ではない。
+- [診断CI採択設計](./docs/plans/ci-diagnostic-adoption.md)は次の実装順を定める段階。現行CIの分類・受入・artifact保存方式は未変更。初期診断のremote上限は1 job20分・ZIP総量50 MiB未満・1日保存とし、D1–D3の実装審査とM1の個別実行承認を経る。
+- 通常のPR /pushは成功時も失敗時もartifactを保存しない。独立受入は最終head /baseの手動Full実行で `save_evidence=true` を指定し、同一run /attemptの全10群のindexと全payloadを1日以内に監査する。元fileをhashと索引全体の整合性検証付きで復元し、head /base /run /attempt /groupと証拠パスを照合する。診断時はexact pathの部分復元を許すが、完全受入とは区別する。Payloadは各192 MiB以下、同じ内容は重複除去し、追加npm依存なしで固定版upload-artifactを使う。初回Full #46352149210はActions個別540秒timeout、対象限定660秒を承認後のFull #46394252788はGuided desktop個別540秒timeoutで、ともに94/95成功・受入不可。失敗traceの分割輸送・hash一致復元は確認できたが、元trace ZIPは未完成で、終了処理にもtimeoutを記録した。CIはテスト合否と保存成否を分離表示し、個別timeout使用率を記録する。承認済みの監査分担を実装し、Transitの先行111入力と6地点の状態を同じ自然sessionで検証する構成にした。PR #135の先行経路監査D1–D3実装はSolの独立差分レビューで承認済み。指定環境の単一ケース診断は成功し、Solの結果監査とWorkの時間余裕の判断を完了。最終[Full #46606624596](https://github.com/5gmt/mind-forever-voyaging/actions/runs/46606624596)は全10群95件成功し、Workが全20 ZIP、12,044元pathの厳密な復元、全6Home witnessとTransit tailを含む独立内容監査を完了した（[調査・設計記録](./docs/plans/ci-bounded-evidence.md)、[受入正本](https://github.com/5gmt/mind-forever-voyaging/pull/135)）。merge後[Fast #46657622417](https://github.com/5gmt/mind-forever-voyaging/actions/runs/46657622417)も成功。本計画による再監査ではない。[CI運用](./docs/ci-operation.md)に分類基準と実行手順を記録した。
 - [PR #119の最終手動Full](https://github.com/5gmt/mind-forever-voyaging/actions/runs/44807419513)は52 unit /73 browser /15 CI制御テストが全成功。Merge後の[Fast](https://github.com/5gmt/mind-forever-voyaging/actions/runs/44816683069)は約2分22秒で成功、artifact 0件、Fullの重複起動なし。条件付きFullは運用上のmerge gateであり、branch protectionの強制は追加していない。
 - H3の[最終Full](https://github.com/5gmt/mind-forever-voyaging/actions/runs/46000628519)は55 unit /84 browser /15 CI制御テストが全成功、全7 ZIP（991,929,960 bytes）を監査済み。Merge後の[Fast](https://github.com/5gmt/mind-forever-voyaging/actions/runs/46042700136)も成功し、artifactは0件、Fullの重複起動なし。これは既存受入結果の反映であり、この計画変更での再実行・再監査ではない。
 - T3の[最終Full](https://github.com/5gmt/mind-forever-voyaging/actions/runs/46299483694)は60 unit /95 browser /16 CI制御成功。既存Workレビューが全9 ZIP（1,354,130,246 bytes）を監査し、merge後[Fast](https://github.com/5gmt/mind-forever-voyaging/actions/runs/46308441794)成功、artifact 0件を記録している。旧Transit desktop job33分27秒、全体36分02秒を本保守の比較起点とする。PR #135の最終成功Fullは全体24分、全job経過時間合計9,133秒、ZIP総量599,680,508 bytes。旧Fullの9,430秒からの減少は約3.1%であり、待ち時間短縮33.4%や保存量減55.7%と同率の計算費用削減ではない。単発の実測で、課金時間・無料枠残量・usage削減量は測っていない。
