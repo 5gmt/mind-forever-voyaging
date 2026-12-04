@@ -123,7 +123,8 @@ R1 は採択済み 136 入力の新規セッション二件で原作の成功評
    Full #47091690455 は `e572fda` のブラウザーテスト 100 件に成功した。
    Work の画像監査で、Classic の操作切り替え後の Poe の引用と、非録画 Actions の言語切り替え後の交通不足本文に表示位置の問題が残った。
    修正後のローカル Chromium で Classic desktop と narrow の引用、非録画 Actions desktop の不足評価の可視性を確認した。
-   Sol の独立再レビューと最新 Fast を経て、証拠付き Full と Work の受入監査に進む。
+   Sol の差分確認後に実行した `9bae092` の Full #47236892473 は、初回実行で 95 件が成功した。失敗群の再実行でも Guided と録画 Actions の評価本文が日本語に戻した後に表示範囲外に残った。
+   同じ Full の初回では、Part II 冒頭の表示位置と、狭幅 Classic の WAIT を送る前の確認にも残件があった。表示位置とテストの送信条件を修正し、Sol の独立再レビューと最新 Fast を経て、同一実行の証拠付き Full と Work の受入監査に進む。 [Full #47236892473](https://github.com/5gmt/mind-forever-voyaging/actions/runs/47236892473) [Sol の失敗調査](https://github.com/5gmt/mind-forever-voyaging/pull/144#pullrequestreview-6182634506)
    PR #144 は Draft/Open、Issue #139 は open。 [Sol の最終レビュー](https://github.com/5gmt/mind-forever-voyaging/pull/144#pullrequestreview-6171153691) [Full #47091690455](https://github.com/5gmt/mind-forever-voyaging/actions/runs/47091690455) [Work の画像監査](https://github.com/5gmt/mind-forever-voyaging/pull/144#pullrequestreview-6171520267) [R4 の受入記録](./docs/first-review-acceptance.md)
 
 `120f2b8` の検証構成は 69 unit、100 browser、35 CI 制御で、既存 97 件の ID と 10 群を保持し、追加三件を remaining に配分した。

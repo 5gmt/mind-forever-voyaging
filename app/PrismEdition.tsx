@@ -465,7 +465,7 @@ export default function PrismEdition({ readFirstReviewScope }: { readFirstReview
   const fieldworkCloseRef = useRef<HTMLButtonElement>(null);
   const presentationRef = useRef<HTMLDivElement>(null);
   const followPresentationRef = useRef(true);
-  const reviewScrollRef = useRef<{ surface: HTMLDivElement; input: string; top: number | null } | null>(null);
+  const reviewScrollRef = useRef<{ surface: HTMLDivElement; input: string; manual: boolean; schedule: () => void } | null>(null);
   const canonicalDocumentRef = useRef<CanonicalDocument | null>(null);
   const reviewReadyRef = useRef(false);
   const firstReviewRef = useRef(initializeFirstReview(0));
@@ -1800,6 +1800,7 @@ export default function PrismEdition({ readFirstReviewScope }: { readFirstReview
   const reviewViewportInput = !readFirstReviewScope && lastReview
     && (reviewStage === "success" || reviewStage === "part-ii-quote" || reviewStage === "missing-transit" || reviewStage === "part-ii-line")
     ? `${lastReview.input.session}:${lastReview.input.id}:${reviewStage}` : undefined;
+  const reviewLayout = reviewViewportInput && `${reviewViewportInput}:${locale}`;
   const reviewStartEntry = reviewViewportInput && (reviewStage === "success" || reviewStage === "part-ii-quote")
     ? lastReview?.input.id : undefined;
 
@@ -1855,32 +1856,58 @@ export default function PrismEdition({ readFirstReviewScope }: { readFirstReview
 
   useEffect(() => {
     const surface = presentationRef.current;
-    if (!reviewViewportInput || !localizedMode || !surface) {
+    const player = surface?.ownerDocument.defaultView;
+    if (!reviewViewportInput || !reviewLayout || !localizedMode || !surface || !player) {
       reviewScrollRef.current = null;
       return;
     }
+    const previous = reviewScrollRef.current;
+    let active = true;
+    let animation: number | undefined;
+    const reading = { surface, input: reviewViewportInput,
+      manual: previous?.surface === surface && previous.input === reviewViewportInput && previous.manual,
+      schedule: () => {
+        if (!active || reading.manual || animation !== undefined) return;
+        animation = player.requestAnimationFrame(() => {
+          animation = undefined;
+          revealReview();
+        });
+      },
+    };
     // The portal can mount while the bridge still hides its host. Restore the
     // current input once the surface has a layout, even with unchanged history.
     const revealReview = () => {
-      if (!surface.clientHeight) return;
-      const previous = reviewScrollRef.current;
-      if (previous?.surface === surface && previous.input === reviewViewportInput && previous.top === null) return;
+      if (!active || reading.manual || presentationRef.current !== surface || surface.dataset.reviewReading !== reviewLayout
+        || canonicalIframeRef.current?.contentDocument !== surface.ownerDocument || !surface.clientHeight) return;
       const start = surface.querySelector("[data-review-reading-start]");
       // Open long evaluations at the start. Align the quote itself so the
       // original blank lines and bottom padding cannot push its opening under the Grid.
-      surface.scrollTop = start
+      const target = start
         ? surface.scrollTop + start.getBoundingClientRect().top - surface.getBoundingClientRect().top
           - Number.parseFloat(getComputedStyle(surface).paddingTop)
         : surface.scrollHeight;
-      reviewScrollRef.current = { surface, input: reviewViewportInput, top: surface.scrollTop };
+      const clamped = Math.max(0, Math.min(target, surface.scrollHeight - surface.clientHeight));
+      if (Math.abs(surface.scrollTop - clamped) >= 1) surface.scrollTop = clamped;
       followPresentationRef.current = true;
     };
+    reviewScrollRef.current = reading;
     revealReview();
-    const resize = new ResizeObserver(revealReview);
+    const resize = new ResizeObserver(reading.schedule);
     resize.observe(surface);
     if (surface.firstElementChild) resize.observe(surface.firstElementChild);
-    return () => resize.disconnect();
-  }, [localizedHost, localizedMode, locale, reviewViewportInput]);
+    return () => {
+      active = false;
+      if (animation !== undefined) player.cancelAnimationFrame(animation);
+      resize.disconnect();
+    };
+  }, [localizedHost, localizedMode, reviewLayout, reviewViewportInput]);
+
+  const noteReviewScroll = (surface: HTMLDivElement) => {
+    const reading = reviewScrollRef.current;
+    if (reading?.surface === surface && reading.input === reviewViewportInput && surface.scrollHeight > surface.clientHeight) {
+      reading.manual = true;
+    }
+  };
 
   return (
     <main className="prism-edition" data-era={displayYear ?? "system"} data-phase={phase} data-mode={(mode || "opening").replace(" Mode", "").toLowerCase()} data-context-open={contextOpen} data-contrast={highContrast ? "high" : "standard"} data-reduce-motion={reduceMotion} data-qa={qaEnabled ? "true" : "false"}>
@@ -1942,13 +1969,30 @@ export default function PrismEdition({ readFirstReviewScope }: { readFirstReview
           <iframe id="canonical-story" ref={canonicalIframeRef} className={`story-frame${qaEnabled ? " story-frame-hidden" : ""}`} src="/player.html" title={uiText(locale, "canonicalStoryTitle")} aria-labelledby="canonical-story-label" aria-hidden={qaEnabled} sandbox="allow-scripts allow-same-origin allow-downloads allow-modals" />
           {qaEnabled && <iframe key={`qa-${iframeNonce}`} ref={qaIframeRef} className="story-frame" src={`/player.html?qa=1&run=${iframeNonce}`} title="A Mind Forever Voyaging — noncanonical QA story" sandbox="allow-scripts allow-same-origin allow-downloads allow-modals" />}
           {localizedMode && localizedHost && createPortal(<>
-          <div ref={presentationRef} className="story-presentation-scroll" data-review-reading={reviewViewportInput ? "" : undefined}
+          {/* eslint-disable-next-line jsx-a11y/no-static-element-interactions -- Observe how the browser scrolls this viewport without adding a control. */}
+          <div ref={presentationRef} className="story-presentation-scroll" data-review-reading={reviewLayout}
+            onWheel={(event) => {
+              // Chromium can apply the wheel delta before delivering the event.
+              if (event.isTrusted && !event.ctrlKey && event.deltaY !== 0 && Math.abs(event.deltaY) >= Math.abs(event.deltaX)) {
+                noteReviewScroll(event.currentTarget);
+              }
+            }}
+            onKeyDown={(event) => {
+              if (event.isTrusted && event.target === event.currentTarget && !event.defaultPrevented
+                && ["ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End", " "].includes(event.key)) noteReviewScroll(event.currentTarget);
+            }}
+            onPointerDown={(event) => {
+              const surface = event.currentTarget;
+              const right = surface.getBoundingClientRect().left + surface.clientLeft + surface.clientWidth;
+              if (event.isTrusted && (event.button === 1 || (event.button === 0 && event.clientX >= right))) noteReviewScroll(surface);
+            }}
+            onTouchMove={(event) => { if (event.isTrusted) noteReviewScroll(event.currentTarget); }}
             onScroll={(event) => {
               const node = event.currentTarget;
               const reading = reviewScrollRef.current;
-              if (reading?.surface === node && reading.top !== null) {
-                if (Math.abs(node.scrollTop - reading.top) < 1) return;
-                reading.top = null;
+              if (reading?.surface === node && reading.input === reviewViewportInput && !reading.manual) {
+                reading.schedule();
+                return;
               }
               followPresentationRef.current = node.scrollHeight - node.scrollTop - node.clientHeight < 48;
             }}>

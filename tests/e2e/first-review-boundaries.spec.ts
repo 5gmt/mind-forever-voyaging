@@ -153,10 +153,19 @@ test("first-review observation boundaries", async ({ page }, info) => {
   await expect(view.host.getByText(/私のオフィスに来てくれ/)).toHaveCount(1);
   await view.report("temporarily pending", { ...invite, acceptsInput: false });
   await expect(office).toBeDisabled();
+  const submit = view.form.locator('button[type="submit"]');
+  await view.input.fill("WAIT FOR 5 MINUTES");
+  await expect(view.input).toBeVisible();
+  await expect(view.inner.locator("textarea.LineInput")).toBeEnabled();
+  await expect(submit).toBeDisabled();
+  await view.input.press("Enter");
+  expect(view.requestLog).toEqual([]);
   await view.report("stale start during pending", startReview);
   await expect(office).toBeDisabled();
   await view.report("same unconsumed prompt", invite);
   await expect(office).toBeEnabled();
+  await expect(submit).toBeEnabled();
+  await view.input.clear();
   await view.step(22);
   await expect(office).toHaveCount(0);
   await view.report("stale invitation after office", invite);
@@ -407,17 +416,66 @@ test("first-review phase and recovery fallback", async ({ page }, info) => {
 
   await view.open();
   await view.arm();
-  for (const index of [0, 1, 21, 22, 23, 24, 25]) await view.step(index);
+  for (let index = 0; index <= 24; index++) await view.step(index);
   await expect(view.continued).toBeEnabled();
-  await view.host.locator(".story-presentation-scroll").evaluate(async (surface) => {
-    surface.scrollTop = 0;
-    await new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
-  });
+  const surface = view.host.locator(".story-presentation-scroll");
+  const scrollTop = () => surface.evaluate(node => node.scrollTop);
+  const settledScroll = () => surface.evaluate(node => new Promise<number>((resolve) => {
+    requestAnimationFrame(() => requestAnimationFrame(() => resolve(node.scrollTop)));
+  }));
+  const nativeCharInput = view.inner.locator("textarea.Input:not(.LineInput)");
+  const evaluationInput = (await view.bridge.capture()).presentation.lines.at(-1)?.id;
+  expect(evaluationInput).toBeTruthy();
+  await view.preferences("日本語", "Classic");
+  await expect(view.host).toBeHidden();
+  await expect(nativeCharInput).toBeEnabled();
+  for (const controls of ["Guided", "Actions"] as const) {
+    await view.preferences("日本語", controls);
+    await expect(view.host.getByText(/見事な仕事だったよ/).last()).toBeInViewport({ ratio: 1 });
+    await view.preferences("English");
+    await expect(view.host.getByText(/An excellent job, PRISM/).last()).toBeInViewport({ ratio: 1 });
+    // Model a position change delivered without wheel, key or pointer input,
+    // as occurs when a viewport is clamped during layout.
+    const previous = await scrollTop();
+    expect(previous).toBeGreaterThan(0);
+    expect(await surface.evaluate(node => { node.scrollTop = 0; return node.scrollTop; })).toBe(0);
+    await settledScroll();
+    await view.preferences("日本語");
+    await expect(view.host.getByText(/見事な仕事だったよ/).last()).toBeInViewport({ ratio: 1 });
+    expect((await view.bridge.capture()).presentation.lines.at(-1)?.id).toBe(evaluationInput);
+    await expect(view.continued).toBeEnabled();
+  }
+  await view.record("first-review-success-after-reflow", info);
+
+  await view.step(25);
+  await expect(view.continued).toBeEnabled();
+  await expect(view.host.getByText(/その闇の奥を見つめ/)).toBeInViewport({ ratio: 1 });
+  const initialTop = await scrollTop();
+  const box = (await surface.boundingBox())!;
+  await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+  await page.mouse.wheel(0, -Math.floor(initialTop / 2));
+  await expect.poll(scrollTop).toBeLessThan(initialTop);
+  const manualTop = await settledScroll();
+  expect(manualTop).toBeGreaterThan(0);
+  await view.preferences("English");
+  expect(await settledScroll()).toBe(manualTop);
+  await page.setViewportSize({ width: 1280, height: 840 });
+  expect(await settledScroll()).toBe(manualTop);
+  await view.preferences("日本語");
+  const toggle = page.locator(".header-actions > button").first();
+  await toggle.click();
+  const readingCompanion = page.locator(".companion-panel");
+  await expect(readingCompanion).toHaveAttribute("aria-hidden", "false");
+  await readingCompanion.locator(".close-context").click();
+  await expect(readingCompanion).toHaveAttribute("aria-hidden", "true");
+  expect(await settledScroll()).toBe(manualTop);
+
   await view.step(26);
   await expect(view.input).toBeVisible();
   await expect(view.host.getByText("特定のアウトレットを起動するには、対応するコードを入力してください。").last()).toBeInViewport({ ratio: 1 });
   await expect(view.host.locator("cite").last()).toHaveText("エドガー・アラン・ポー");
   await view.record("first-review-line-viewport", info);
+  await page.setViewportSize({ width: 1440, height: 900 });
 
   await view.open();
   await view.arm();

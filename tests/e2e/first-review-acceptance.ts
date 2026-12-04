@@ -30,7 +30,7 @@ function response({ presentation }: Snapshot, preceding: string) {
   return presentation.lines.slice(Math.max(start, 0));
 }
 
-function textGeometry(locator: Locator) {
+function textGeometry(locator: Locator, timeout?: number) {
   return locator.evaluate((element) => {
     const clip = { top: 0, bottom: innerHeight, left: 0, right: innerWidth };
     const frame = window.frameElement;
@@ -70,7 +70,7 @@ function textGeometry(locator: Locator) {
     const visible = rects.length > 0 && rects.every(({ top, bottom, left, right }) =>
       top >= clip.top && bottom <= clip.bottom && left >= clip.left && right <= clip.right);
     return { text: element.textContent, rects, clip, scroll, visible };
-  });
+  }, undefined, { timeout });
 }
 
 export async function acceptFirstReviewTail(page: Page, controls: Controls, info: TestInfo, context: Context, recorded = true) {
@@ -81,6 +81,7 @@ export async function acceptFirstReviewTail(page: Page, controls: Controls, info
   const host = frame.locator("#amfv-localized-presentation-host");
   const canonical = frame.locator("#windowport .BufferWindowInner");
   const deck = page.locator(".command-deck");
+  const submit = deck.locator('button[type="submit"]');
   const continueButton = deck.locator("#first-review-continue");
   const review = deck.getByRole("region", { name: "録画の審査" });
   const readerSize = () => frame.locator("html").evaluate((node) => getComputedStyle(node).getPropertyValue("--glkote-buffer-size").trim());
@@ -123,6 +124,7 @@ export async function acceptFirstReviewTail(page: Page, controls: Controls, info
   let result: "success" | "missing-transit" | "incomplete" = "incomplete";
   let requestedWaits = 0;
   let observedMinutes = 0;
+  let stalledInput: object | undefined;
 
   async function measure(targets: ReadingTarget[] = []) {
     const raw = await read();
@@ -139,33 +141,68 @@ export async function acceptFirstReviewTail(page: Page, controls: Controls, info
   }
 
   async function checkpoint(name: string, targets: ReadingTarget[] = [], expectedInput?: string) {
-    for (const { locator } of targets) await expect(locator).toBeVisible();
-    if (targets.length) {
-      const measureVisibility = () => Promise.all(targets.map(async ({ name, locator }) => ({ name, visible: (await textGeometry(locator)).visible })));
-      await expect.poll(measureVisibility, `${name}: visible text within the player clip`).toEqual(targets.map(({ name }) => ({ name, visible: true })));
+    try {
+      for (const { locator } of targets) await expect(locator).toBeVisible();
+      if (targets.length) {
+        const measureVisibility = () => Promise.all(targets.map(async ({ name, locator }) => ({ name, visible: (await textGeometry(locator, 1_000)).visible })));
+        await expect.poll(measureVisibility, `${name}: visible text within the player clip`).toEqual(targets.map(({ name }) => ({ name, visible: true })));
+      }
+      const before = await measure(targets);
+      const snapshot = ["# Reader", await page.locator("body").ariaSnapshot(), "# Player", await frame.locator("body").ariaSnapshot()].join("\n\n");
+      const image = await page.screenshot();
+      const after = await measure(targets);
+      expect({ ...after, browserElapsedMs: 0 }).toEqual({ ...before, browserElapsedMs: 0 });
+      expect(before.inert).toBe(before.owner === "localized host");
+      if (expectedInput) expect(before.inputId).toBe(expectedInput);
+      expect(before.reading.every(({ visible }) => visible)).toBe(true);
+      await attachEvidence(info, name, JSON.stringify({ ...before, readingAfterCapture: after.reading }));
+      await attachEvidence(info, name + "-accessibility", snapshot, "text/plain");
+      await attachEvidence(info, name, image, "image/png");
+      checkpoints.push(name);
+    } catch (error) {
+      const viewport = frame.locator("body").evaluate(() => {
+        const host = document.querySelector("#amfv-localized-presentation-host");
+        const surface = host?.querySelector<HTMLElement>(".story-presentation-scroll");
+        const anchor = surface?.querySelector("[data-review-reading-start]");
+        const { presentation, statusText } = (window as unknown as { AMFVFirstReviewBridge: { read: () => Snapshot } }).AMFVFirstReviewBridge.read();
+        return { inputId: presentation.lines[presentation.activeInput?.line ?? -1]?.id, inputKind: presentation.activeInput?.kind, statusText,
+          hostHidden: host?.hasAttribute("hidden"), locale: host?.getAttribute("lang"), focus: document.activeElement?.tagName,
+          readingStage: surface?.dataset.reviewReading, anchor: anchor?.textContent?.slice(0, 300), anchorRect: anchor?.getBoundingClientRect().toJSON(),
+          scroll: surface && { top: surface.scrollTop, height: surface.scrollHeight, clientHeight: surface.clientHeight } };
+      }, undefined, { timeout: 1_000 });
+      const [observed, reading, image] = await Promise.allSettled([viewport,
+        Promise.allSettled(targets.map(async ({ name, locator }) => ({ name, ...await textGeometry(locator, 1_000) }))),
+        page.screenshot({ timeout: 1_500 })]);
+      const diagnostic = `test-failed-${name}`;
+      await Promise.allSettled([
+        attachEvidence(info, diagnostic, JSON.stringify({ expectedInput,
+          observed: observed.status === "fulfilled" ? observed.value : String(observed.reason),
+          reading: reading.status === "fulfilled" ? reading.value.map(entry => entry.status === "fulfilled" ? entry.value : String(entry.reason)) : String(reading.reason) })),
+        ...(image.status === "fulfilled" ? [attachEvidence(info, diagnostic, image.value, "image/png")] : []),
+      ]);
+      throw error;
     }
-    const before = await measure(targets);
-    const snapshot = ["# Reader", await page.locator("body").ariaSnapshot(), "# Player", await frame.locator("body").ariaSnapshot()].join("\n\n");
-    const image = await page.screenshot();
-    const after = await measure(targets);
-    expect({ ...after, browserElapsedMs: 0 }).toEqual({ ...before, browserElapsedMs: 0 });
-    expect(before.inert).toBe(before.owner === "localized host");
-    if (expectedInput) expect(before.inputId).toBe(expectedInput);
-    expect(before.reading.every(({ visible }) => visible)).toBe(true);
-    await attachEvidence(info, name, JSON.stringify({ ...before, readingAfterCapture: after.reading }));
-    await attachEvidence(info, name + "-accessibility", snapshot, "text/plain");
-    await attachEvidence(info, name, image, "image/png");
-    checkpoints.push(name);
   }
 
   async function afterInput(previous: Snapshot, request: string) {
     const preceding = inputId(previous)!;
     let raw = previous;
-    await expect.poll(async () => {
-      raw = await read();
-      const id = inputId(raw);
-      return Boolean(id && id !== preceding);
-    }).toBe(true);
+    try {
+      await expect.poll(async () => {
+        raw = await read();
+        const id = inputId(raw);
+        return Boolean(id && id !== preceding);
+      }).toBe(true);
+    } catch (error) {
+      stalledInput = { preceding, request, inputId: inputId(raw), inputKind: raw.presentation.activeInput?.kind,
+        statusText: raw.statusText, tail: raw.presentation.lines.slice(-5),
+        form: await deck.evaluate(node => {
+          const input = node.querySelector<HTMLInputElement>("#command-input");
+          const submit = node.querySelector<HTMLButtonElement>('button[type="submit"]');
+          return { value: input?.value, focused: input === document.activeElement, submitDisabled: submit?.disabled };
+        }, undefined, { timeout: 1_000 }).catch(() => null) };
+      throw error;
+    }
     const lines = response(raw, preceding);
     if (request !== " ") {
       expect(lines[0].id).toBe(preceding);
@@ -178,16 +215,25 @@ export async function acceptFirstReviewTail(page: Page, controls: Controls, info
 
   async function line(command: LineCommand, previous: Snapshot) {
     await expect(input).toBeVisible();
+    const waitForNativeLine = () => expect.poll(async () => {
+      const live = await read();
+      return { id: inputId(live), kind: live.presentation.activeInput?.kind };
+    }).toEqual({ id: inputId(previous), kind: "line" });
     if (controls === "classic") {
       await expect(review).toHaveCount(0);
       await input.fill(command);
+      await expect(submit).toBeEnabled();
+      await waitForNativeLine();
       await input.press("Enter");
     } else {
       const button = review.getByRole("button", { name: labels[command], exact: true });
       await expect(button).toBeEnabled();
+      await waitForNativeLine();
       await button.click();
       if (controls === "guided") {
         await expect(input).toHaveValue(command);
+        await expect(submit).toBeEnabled();
+        await waitForNativeLine();
         await input.press("Enter");
       }
     }
@@ -379,7 +425,7 @@ export async function acceptFirstReviewTail(page: Page, controls: Controls, info
     const trace = await rawTrace().catch(() => null);
     await attachEvidence(info, "first-review-runtime-observations", JSON.stringify({
       provenance: "Fresh Release 79 and the same live session as the completed Transit case",
-      controls, viewport: page.viewportSize(), initialReaderSize, quoteReaderSize, startedAt, result, returnId, checkpoints, panels, steps, requestedWaits,
+      controls, viewport: page.viewportSize(), initialReaderSize, quoteReaderSize, startedAt, result, returnId, checkpoints, panels, steps, requestedWaits, stalledInput,
       observedMinutes: clock(beginning) === null ? null : observedMinutes,
       elapsedMs: Math.round(performance.now() - started), timeoutMs: info.timeout,
       prefixLineSubmissions: prefix.requests.length - 1, actualBridgeRequests: trace?.requests,

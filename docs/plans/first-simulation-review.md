@@ -3,6 +3,7 @@
 > 計画 PR と R1–R3 は merge 済み。R4 の PR #144 は Draft/Open、Issue #139 は open。
 > 旧制御テストと履歴拒否後の初回資格を修正し、Sol の独立レビューを経た `e572fda` の Full #47091690455 は 100 件に成功した。
 > Work の画像監査で、操作方式を切り替えた後の引用と、言語を切り替えた後の交通不足本文に表示位置の問題が残った。 [計画 PR #140](https://github.com/5gmt/mind-forever-voyaging/pull/140) [Work の画像監査](https://github.com/5gmt/mind-forever-voyaging/pull/144#pullrequestreview-6171520267)
+> 引用と不足本文の修正後に実行した Full #47236892473 は初回と失敗群の再実行で不合格だった。成功評価の日本語復帰、Part II 冒頭の表示、狭幅 Classic の WAIT 送信条件を修正し、同じ head と base の全十群で証拠を採り直す。 [Sol の失敗調査](https://github.com/5gmt/mind-forever-voyaging/pull/144#pullrequestreview-6182634506)
 
 **Goal:** 初回2041年の調査を終え、原作が録画を評価する場面を日本語で読み、Part II冒頭のCommunications Modeで通常入力へ戻る。補助9/9を原作の正式判定と照合する。
 
@@ -112,7 +113,7 @@ R4 では Actions desktop 録画正例の暫定 660 秒を 540 秒へ戻し、�
 同環境の Guided desktop は、base で交通帰着まで 513.836 秒、修正 `120f2b8` で審査中にタイムアウトした。修正側の失敗 trace は終了処理中にディスクが埋まり、ZIP が未完成だった。
 Work は直前 R3 Full のソースの tree が current base と一致することと runner ログを照合し、ローカルでの七件完走と 90% 未満の確認を Full 前の条件から外した。 [採取結果](../first-review-acceptance.md) [Work の判断](https://github.com/5gmt/mind-forever-voyaging/pull/144#pullrequestreview-6163820918)
 
-1. 引用と交通不足本文の表示位置の修正を対象回帰と自然経路で検証し、最終 head の Fast と独立 Sol の差分レビューを完了する。
+1. 成功評価と Part II 冒頭の表示位置を検証する。同じ入力の手動スクロールの保持と、Classic の WAIT が送信可能になったことを確かめ、最終 head の Fast と独立 Sol の差分レビューを完了する。
 2. 最新 head と current base、未取り込みのないこと、証拠保存容量と一日以内の監査手順を確認する。採択済みの `save_evidence=true` の Full を一回実行する。
 3. 同一実行で七つの自然経路を完走し、ケース、群、終了処理、証拠の pack と upload の時間を分けて記録する。
 4. Work が全十群の全 payload を同一 attempt から復元・監査し、時間余裕を判断する。失敗時は該当ケース・群の資料を使って原因を絞る。
@@ -216,6 +217,7 @@ R2 は [採択済みの同期送信と履歴の契約](../first-review-boundary.
 - [x] 旧制御ケースの現在報告は実 bridge が現在 DOM から採った報告を使う。故意の古い報告や欠落は明示的に再送し、履歴が拒否した live の帰還後に初回資格が復活しないことを確かめた。
 - [x] 先の証拠付き Full は 100 件成功。Work が全十群を復元し、引用と不足評価の PNG に表示位置の不一致を確認した。 [受入記録](../first-review-acceptance.md#full-47091690455-の画像監査)
 - [x] 操作方式と言語の切り替えで本文が画面外に残る現象を短い回帰で再現した。表示位置の修正後に短い五件と、Classic desktop と narrow、非録画 Actions desktop の自然経路を確認した。
+- [x] 次の Full #47236892473 と失敗群の再実行で、評価本文の表示、Part II 最初の通常入力の表示、Classic の送信待ちに残件を確認した。実行ごとの結果と診断を受入記録に残す。
 - [ ] lint / tsc / npm test / checksum、短い回帰、影響する自然経路、CI制御と完全分配を確認し、ローカルFullを一律に重ねない。受入対応表・正確なcase/path・保持と委譲の一覧・失敗/未検証事項をまとめる。
 - [ ] Sol の差分レビュー後、最終 head / current base で証拠付き Full を一回行い、七つの自然経路の settled checkpoint と要求列、ケース・群・終了処理時間を記録する。交通不足例は Part I で止める。Work が全十群を全量復元し、時間と内容を監査して readiness、behind=0、mergeable を確認して merge する。merge 後 Fast、#29 報告、R4 close を行う。最終 CI / merge SHA は PR の記録を正本とする。
 

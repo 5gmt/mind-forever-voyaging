@@ -189,6 +189,39 @@ Work はこの実行の時間と終了処理を確認し、表示位置の修正
 最初の狭幅実行は審査の前にローカルのディスク容量が尽きたため、新しい出力先で単独実行した。
 個別のケース ID、実測、証拠パスは PR に記録する。 [PR #144](https://github.com/5gmt/mind-forever-voyaging/pull/144)
 
+## Full #47236892473 の失敗診断
+
+`9bae092` と base `a67e11a` の attempt 1 は 95 / 100 件、6 / 10 群が成功した。
+attempt 2 は失敗した四群を再実行し、remaining と transit-narrow は全件通過した。
+transit-desktop の Guided と transit-desktop-actions の録画 Actions は、両実行で成功評価の日本語復帰に失敗した。
+attempt 2 の他の六群は attempt 1 の結果を引き継いでおり、両 attempt とも受入は保留である。 [Full #47236892473](https://github.com/5gmt/mind-forever-voyaging/actions/runs/47236892473) [Sol の失敗調査](https://github.com/5gmt/mind-forever-voyaging/pull/144#pullrequestreview-6182634506)
+
+復元した attempt 2 の失敗画像では、成功評価の表示面に以前の交通履歴が見えていた。
+通常アプリの短い回帰で、表示位置が読書操作なしに動いた後、言語を元に戻すと評価本文の可視率が 0 になる現象を再現した。
+手動の読書操作を表す入力イベントを使って意図的なスクロールを識別し、表示面の再配置だけで読書位置を固定しないよう修正した。
+新しい段階や表示面では現在の入力に表示位置を合わせ、以前の表示面や描画のコールバックを無効にする。
+attempt 1 の Part II の trace では、新しい通常入力と本文を表示した後も `scrollTop` が 2,086 px に留まり、末尾の指示は画面外だった。
+修正後の短い回帰では、同じ引用の途中を読んでいる位置を保持し、新しい通常入力に切り替わると Part II の末尾の指示に表示位置が戻った。
+可視性が不合格の場合も、撮影時の入力 ID、所有者、表示の起点、文字矩形、クリップ範囲と PNG を診断用に保存する。
+
+狭幅 Classic では attempt 1 の第16 WAIT が `line-623` の入力欄に残った。
+復元した trace で、Enter 前後の送信ボタンが無効で、約 40 ms 後に有効になったことを確認した。
+raw の入力 ID は `line-623` のまま、送信記録も直前の WAIT から増えていない。
+テストは native の同じ通常入力と送信ボタンの有効化を確認してから一回送る。
+送信後は新しい入力 ID と原作の echo を確認する。
+
+attempt 2 の録画 Actions は、本文の可視性を確認する 5 秒の条件で失敗した。
+Playwright reporter の 448.437 秒はテスト本体と終了フックを含む。復元した `test.trace` では終了フックに 28.251 秒、worker の終了処理に約 29 ms を要した。
+その直後の失敗 trace の最終保存には Playwright の project 既定値である 30 秒が別に適用される。
+CI ログの二つ目のエラーはこの最終保存枠であり、自然経路の上限 540 秒は維持する。
+分割された trace の payload を検証して残っているイベントを読んだが、元 trace ZIP の全体は復元済みの受入証拠に含めない。
+
+修正後のローカル Chromium は、R2 と R4 の短い五件と狭幅 Classic の自然経路が通過した。
+狭幅 Classic は 294.561 秒で完走し、23 回の WAIT と当初の 136 入力を照合した。
+録画 Actions desktop は Part II の最初の通常入力と全 11 組のチェックポイントを採取したが、Playwright は自然経路の時間切れと trace 保存の時間切れを記録した。
+Guided desktop は ABORT 直後に自然経路の上限に達し、終了処理でローカルのディスク容量も尽きた。
+ローカルの二件は不合格として記録し、修正 head の証拠付き Full で完走と撮影を確認する。 [PR #144](https://github.com/5gmt/mind-forever-voyaging/pull/144)
+
 ## レビュー後の受入
 
 Codex Cloud は実装とローカル検証を担当する。
