@@ -4,10 +4,12 @@
 
 import { FormEvent, KeyboardEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { INTERFACE_PORTS, InterfaceWorkbench, PackageOverlay, RockvilNavigator, SceneActions, TransitCompleteNotice, TransitControls, TransitGuidance, hasUsefulSceneAction, rockvilLandmarkLabel, rockvilLandmarks, transitPlaceName, type InteractionLevel, type MapRoutePreview, type PackageItem, type RockvilLandmark, type TransitCommand } from "./StoryTools";
+import { INTERFACE_PORTS, FirstReviewControls, InterfaceWorkbench, PackageOverlay, RockvilNavigator, SceneActions, TransitCompleteNotice, TransitControls, TransitGuidance, hasUsefulSceneAction, rockvilLandmarkLabel, rockvilLandmarks, transitPlaceName, type FirstReviewLineCommand, type InteractionLevel, type MapRoutePreview, type PackageItem, type RockvilLandmark, type TransitCommand } from "./StoryTools";
 import { WORLD_OBJECTS, WORLD_ROOMS, type WorldObject, type WorldRoom } from "./world-data";
 import { companionHeaderLanguage, localizeOutletLabel, localizeSimulationPlace, navigationRouteLabel, navigationSteps, navigationUiText, plotAssignmentLabel, recordedProgress, simulationAssignment, uiText, type Locale, type UiKey } from "./localization";
-import { firstReviewFrameMatches, firstReviewSpaceConsumed, readLiveFirstReview, sameDocumentPresentation, sameFirstReviewCharTarget, sendFirstReviewSpace, type FirstReviewCharTarget, type FirstReviewHistoryScope } from "./first-review-presentation";
+import { firstReviewFrameMatches, firstReviewSpaceConsumed, firstReviewYear, readLiveFirstReview, sameDocumentPresentation, sameFirstReviewCharTarget, sameFirstReviewInput, sendFirstReviewLine, sendFirstReviewSpace, type FirstReviewCharTarget, type FirstReviewHistoryScope, type FirstReviewInput, type FirstReviewSignature } from "./first-review-presentation";
+import { availableFirstReviewActions, initializeFirstReview, observeFirstReview, type FirstReviewInvalidation,
+  type FirstReviewSubmission } from "./first-review-observation";
 import { openingPresentation, type BridgePresentation } from "./story-presentation";
 import { projectPresentationHistory, reconcilePresentationHistory, type PresentationHistory } from "./presentation-history";
 import { churchEchoId, createChurchElderState, observeChurchElder } from "./church-elder";
@@ -376,18 +378,30 @@ type CanonicalDocument = {
   revokedReviewInputs: Set<string>;
 };
 
+type ReviewLineTarget = {
+  document: Document;
+  input: FirstReviewInput;
+  signature: FirstReviewSignature;
+  commands: readonly FirstReviewLineCommand[];
+  observedYear?: string;
+};
+
 type PresentationState = {
   history: PresentationHistory;
   recovering: boolean;
   reviewTarget?: FirstReviewCharTarget;
   reviewLine?: boolean;
+  reviewLineTarget?: ReviewLineTarget;
+  reviewPastSimulation?: boolean;
   reviewNativeOnly?: boolean;
 };
 
-function FirstReviewContinue({ target, disabled, onContinue }: {
+function FirstReviewContinue({ target, disabled, onContinue, locale, controlled }: {
   target: FirstReviewCharTarget;
   disabled: boolean;
   onContinue: (target: FirstReviewCharTarget) => void;
+  locale: Locale;
+  controlled: boolean;
 }) {
   const pointer = useRef<{ id: number; target: FirstReviewCharTarget } | null>(null);
   const space = useRef<FirstReviewCharTarget | null>(null);
@@ -397,7 +411,7 @@ function FirstReviewContinue({ target, disabled, onContinue }: {
 
   // The button can stay focused as the next prompt arrives. A gesture retains
   // the target it started on, even when the button's props have since changed.
-  return <button id="first-review-continue" className="continue-button" lang="en" type="button" disabled={disabled}
+  return <button id="first-review-continue" className="continue-button" lang={locale} type="button" disabled={disabled}
     onPointerDown={(event) => {
       if (!disabled && event.isPrimary && event.button === 0) pointer.current = { id: event.pointerId, target };
     }}
@@ -429,7 +443,7 @@ function FirstReviewContinue({ target, disabled, onContinue }: {
       if (started) activate(started);
     }}
     onBlur={() => { space.current = null; }}
-  ><span>{uiText("en", "continue")}</span><strong>{uiText("en", "pressAnyKey")}</strong></button>;
+  ><span>{uiText(locale, "continue")}</span>{controlled && <strong>{uiText(locale, "pressAnyKey")}</strong>}</button>;
 }
 
 export default function PrismEdition({ readFirstReviewScope }: { readFirstReviewScope?: FirstReviewScopeSource }) {
@@ -451,8 +465,12 @@ export default function PrismEdition({ readFirstReviewScope }: { readFirstReview
   const fieldworkCloseRef = useRef<HTMLButtonElement>(null);
   const presentationRef = useRef<HTMLDivElement>(null);
   const followPresentationRef = useRef(true);
+  const reviewScrollRef = useRef<{ surface: HTMLDivElement; input: string; manual: boolean; schedule: () => void } | null>(null);
   const canonicalDocumentRef = useRef<CanonicalDocument | null>(null);
   const reviewReadyRef = useRef(false);
+  const firstReviewRef = useRef(initializeFirstReview(0));
+  const reviewSubmittedRef = useRef<FirstReviewInput | null>(null);
+  const reviewDraftRef = useRef<ReviewLineTarget | null>(null);
   const sendingReviewRef = useRef(false);
   const initialSimulationRef = useRef<InitialSimulationState>("unknown");
   const churchElderRef = useRef(createChurchElderState());
@@ -535,6 +553,34 @@ export default function PrismEdition({ readFirstReviewScope }: { readFirstReview
   const [cinemaLineInput, setCinemaLineInput] = useState(false);
   const [cityHallOfficial, setCityHallOfficial] = useState<CityHallOfficialPresence>("unknown");
 
+  const clearReviewDraft = useCallback(() => {
+    if (!reviewDraftRef.current) return;
+    reviewDraftRef.current = null;
+    setCommand("");
+    setAliasNotice(null);
+  }, []);
+
+  const invalidateFirstReview = useCallback((reason: FirstReviewInvalidation) => {
+    const state = firstReviewRef.current;
+    firstReviewRef.current = observeFirstReview(state, { type: "invalidate", session: state.session, reason }).state;
+    reviewSubmittedRef.current = null;
+    reviewReadyRef.current = false;
+    clearReviewDraft();
+  }, [clearReviewDraft]);
+
+  const markFirstReviewPending = useCallback((command?: string) => {
+    const state = firstReviewRef.current;
+    const { context } = state;
+    if (context.kind !== "active") return;
+    const action = command?.trim().toUpperCase();
+    const submission: FirstReviewSubmission | undefined =
+      action === "ABORT" || action === "WAIT FOR 5 MINUTES" || action === "PEOF"
+        ? { action, target: context.current.input }
+        : command === " " && context.current.input.kind === "char" ? { action: "Space", target: context.current.input } : undefined;
+    if (command !== undefined) reviewSubmittedRef.current = context.current.input;
+    firstReviewRef.current = observeFirstReview(state, { type: "pending", session: state.session, submission }).state;
+  }, []);
+
   const rememberCanonicalRestart = useCallback((command: string) => {
     if (/^restart$/i.test(command)) restartRequestedRef.current = true;
     else if (!/^y(?:es)?$/i.test(command)) restartRequestedRef.current = false;
@@ -563,7 +609,7 @@ export default function PrismEdition({ readFirstReviewScope }: { readFirstReview
     return normalized.lastIndexOf("select simulation year") > normalized.lastIndexOf("this simulation is based");
   }, [recentText]);
   const yearSelectorActive = selectYearPrompt && availableYears.length > 0;
-  const initialFieldworkActive = discovery.simulationEntered && !discovery.partTwo;
+  const initialFieldworkActive = discovery.simulationEntered && !discovery.partTwo && !presentationState.reviewPastSimulation;
   const initial2041Presentation = mode === "Simulation Mode" && initialFieldworkActive && displayYear === 2041 && initialSimulationState === "active" && !qaEnabled;
   const transitInterior = mode === "Simulation Mode" && transitDirectionsBlocked;
   const confirmedTransitLocation = Boolean(initial2041Presentation && room && statusLocation?.toLowerCase() === room.name.toLowerCase());
@@ -766,9 +812,11 @@ export default function PrismEdition({ readFirstReviewScope }: { readFirstReview
         const previous = presentationStateRef.current;
         const document = activeFrame?.contentDocument;
         if (!qaEnabled && document && document !== canonicalDocumentRef.current?.document && previous.history.length > 0) {
+          if (!readFirstReviewScope) invalidateFirstReview("unknown-reconnect");
           reviewReadyRef.current = false;
           setAcceptsInput(false);
           setPresentationState({ history: previous.history, recovering: true,
+            reviewPastSimulation: previous.reviewPastSimulation,
             reviewNativeOnly: Boolean(previous.reviewTarget || previous.reviewNativeOnly) });
         }
         setLocalizedHost(currentLocalizedHost(activeFrame));
@@ -779,23 +827,31 @@ export default function PrismEdition({ readFirstReviewScope }: { readFirstReview
         markTransitPromptSubmitted();
         setAcceptsInput(false);
         const previous = presentationStateRef.current;
-        if (!qaEnabled && previous.reviewTarget) {
-          reviewReadyRef.current = false;
-          canonicalDocumentRef.current?.revokedReviewInputs.add(previous.reviewTarget.input.id);
-          setPresentationState({ history: previous.history, recovering: true, reviewNativeOnly: true });
+        if (!qaEnabled) {
+          const context = firstReviewRef.current.context;
+          if (context.kind === "active" || previous.reviewTarget) {
+            invalidateFirstReview("busy-rejected");
+            if (previous.reviewTarget) canonicalDocumentRef.current?.revokedReviewInputs.add(previous.reviewTarget.input.id);
+            setPresentationState({ history: previous.history, recovering: true,
+              reviewPastSimulation: previous.reviewPastSimulation, reviewNativeOnly: Boolean(previous.reviewTarget) });
+          }
         }
         return;
       }
       if (event.data.type === "command" && typeof event.data.command === "string") {
         const entered = event.data.command.trim();
         if (!entered) return;
-        if (!qaEnabled) rememberCanonicalRestart(entered);
+        if (!qaEnabled) {
+          rememberCanonicalRestart(entered);
+          markFirstReviewPending(entered);
+        }
         markTransitPromptSubmitted();
         // Commands entered directly in the visible canonical iframe bypass
         // postCommand(). RESTORE is still a canonical timeline boundary, so
         // invalidate the disposable display cache on this bridge path too.
         if (!qaEnabled && /^restore$/i.test(entered)) {
-          setPresentationState({ history: [], recovering: true });
+          invalidateFirstReview("restore");
+          setPresentationState({ history: [], recovering: true, reviewPastSimulation: presentationStateRef.current.reviewPastSimulation });
           initialSimulationRef.current = "unknown";
           setInitialSimulationState("unknown");
           cityHallOfficialRef.current = "unknown";
@@ -833,7 +889,6 @@ export default function PrismEdition({ readFirstReviewScope }: { readFirstReview
       const nextPromptId = nextPresentation?.lines[nextPresentation.activeInput?.line ?? -1]?.id;
       if (submittedTransitPromptRef.current && nextPromptId === submittedTransitPromptRef.current
         && event.data.acceptsInput === true) return;
-      if (nextPromptId && event.data.acceptsInput === true) submittedTransitPromptRef.current = undefined;
       const nextTranscript = typeof event.data.text === "string" ? event.data.text : "";
       const nextRecent = typeof event.data.recentText === "string" ? event.data.recentText : nextTranscript.slice(-5000);
       const status = typeof event.data.statusText === "string" ? event.data.statusText : "";
@@ -846,8 +901,28 @@ export default function PrismEdition({ readFirstReviewScope }: { readFirstReview
       const pristineOpening = ready && reportKind === "char" && Boolean(openingPresentation(nextPresentation, "en"))
         && !/\*\s*PART\s+(?!I\s*\*)[IVX]+\s*\*/i.test(status);
       const openingRestart = !qaEnabled && pristineOpening && restartRequestedRef.current;
-      const session = (priorDocument?.session ?? 0) + (documentChanged || openingRestart ? 1 : 0);
+      const confirmedOpening = !readFirstReviewScope && pristineOpening && Boolean(priorDocument?.awaitingOpening);
+      const newGeneration = documentChanged || openingRestart || confirmedOpening;
+      const session = (priorDocument?.session ?? 0) + (newGeneration ? 1 : 0);
       const priorReview = previousPresentation.history.at(-1)?.firstReview;
+      const priorObservation = firstReviewRef.current;
+      const activeReview = priorObservation.context;
+      const expectedId = activeReview.kind === "active" ? activeReview.current.input.id : previousPresentation.history.at(-1)?.id;
+      const submittedId = reviewSubmittedRef.current?.session === session ? reviewSubmittedRef.current.id : undefined;
+      const knownInput = nextPromptId ? priorObservation.accepted.get(nextPromptId) : undefined;
+      // Exact historical repeats cannot update the room or controls. A QA
+      // round trip can leave the same native prompt live with an empty wrapper
+      // history. Rebuild ordinary display only from that verified prompt.
+      if (!qaEnabled && !readFirstReviewScope && ready && !newGeneration && nextPresentation && knownInput
+        && (expectedId !== nextPromptId || nextPromptId === submittedId)
+        && (knownInput.stage !== "first-2041" || !firstReviewYear(status) || firstReviewYear(status) === "2041")
+        && knownInput.input.kind === reportKind
+        && firstReviewFrameMatches({ presentation: nextPresentation, statusText: status }, knownInput, knownInput.stage)) {
+        const recoveringDisplay = activeReview.kind === "invalidated" && activeReview.reason === "unknown-reconnect"
+          && previousPresentation.recovering && !previousPresentation.history.length && nextPromptId !== submittedId;
+        const current = recoveringDisplay ? readLiveFirstReview(playerDocument) : null;
+        if (!current || current.statusText !== status || !sameDocumentPresentation(nextPresentation, current.presentation)) return;
+      }
       const knownReport = readFirstReviewScope && previousPresentation.history.find((entry) => entry.id === nextPromptId)?.firstReview;
       const verifyDocument = documentChanged || pristineOpening;
       const readLive = !qaEnabled && (verifyDocument || knownReport || priorReview?.input.kind === "char");
@@ -861,18 +936,25 @@ export default function PrismEdition({ readFirstReviewScope }: { readFirstReview
         || !sameDocumentPresentation(nextPresentation, observedLive.presentation))) return;
       if (readLive && knownReport && (observedLiveId !== nextPromptId
         || (!ready && previousPresentation.reviewTarget?.input.id !== nextPromptId))) return;
-      if (!documentChanged && !openingRestart && previousPresentation.reviewTarget
+      if (readFirstReviewScope && !documentChanged && !openingRestart && previousPresentation.reviewTarget
         && nextPromptId === previousPresentation.reviewTarget.input.id && firstReviewSpaceConsumed(previousPresentation.reviewTarget)) return;
       const suppliedScope = ready && playerDocument
         ? readFirstReviewScope?.({ document: playerDocument, session, presentation: nextPresentation, statusText: status }) : null;
       const reviewScope = suppliedScope && ["success", "part-ii-quote", "part-ii-line"].includes(suppliedScope.kind) ? suppliedScope : null;
-      const live = readLive ? observedLive : reviewScope ? readLiveFirstReview(playerDocument) : null;
-      const liveKind = live?.presentation.activeInput?.kind;
+      let live = readLive ? observedLive : reviewScope ? readLiveFirstReview(playerDocument) : null;
       const liveId = live?.presentation.lines[live.presentation.activeInput?.line ?? -1]?.id;
       const freshCanonicalOpening = !qaEnabled && pristineOpening && (documentChanged || openingRestart || Boolean(priorDocument?.awaitingOpening));
-      const awaitingOpening = !freshCanonicalOpening && (documentChanged ? previousPresentation.history.length > 0 : Boolean(priorDocument?.awaitingOpening));
+      const awaitingOpening = !freshCanonicalOpening && (documentChanged ? Boolean(priorDocument) : Boolean(priorDocument?.awaitingOpening));
       if (ready && playerDocument && (documentChanged || freshCanonicalOpening)) {
         canonicalDocumentRef.current = { document: playerDocument, session, awaitingOpening, revokedReviewInputs: new Set() };
+      }
+      if (!qaEnabled && ready && newGeneration) {
+        firstReviewRef.current = observeFirstReview(firstReviewRef.current, {
+          type: "reset", session, reason: openingRestart || confirmedOpening ? "opening-restart" : "player-replaced",
+        }).state;
+        reviewSubmittedRef.current = null;
+        clearReviewDraft();
+        if (awaitingOpening) invalidateFirstReview("unknown-reconnect");
       }
       if (freshCanonicalOpening) {
         restartRequestedRef.current = false;
@@ -881,16 +963,23 @@ export default function PrismEdition({ readFirstReviewScope }: { readFirstReview
         setInitialSimulationState("eligible");
       }
       const revoked = canonicalDocumentRef.current?.revokedReviewInputs;
-      const matchedReview = !awaitingOpening && reviewScope && !revoked?.has(reviewScope.input.id)
+      let matchedReview = !awaitingOpening && reviewScope && !revoked?.has(reviewScope.input.id)
         && reviewScope.input.session === session && reviewScope.input.kind === reportKind && nextPresentation && live && firstReviewFrameMatches({ presentation: nextPresentation, statusText: status }, reviewScope)
         && firstReviewFrameMatches(live, reviewScope) ? reviewScope : null;
-      const reviewRequired = Boolean(reviewScope || knownReport || priorReview?.input.kind === "char");
-      if (!qaEnabled) {
+      let reviewRequired = Boolean(reviewScope || knownReport || priorReview?.input.kind === "char");
+      if (!ready) reviewReadyRef.current = false;
+      if (!qaEnabled && readFirstReviewScope) {
         reviewReadyRef.current = ready && Boolean(matchedReview);
         if (ready && !matchedReview && reviewRequired && previousPresentation.reviewTarget?.input.id === liveId && liveId) revoked?.add(liveId);
       }
       const priorMode = modeRef.current;
-      const nextMode = freshCanonicalOpening ? null : detectMode(status, nextTranscript, priorMode);
+      const reviewChapterScreen = !qaEnabled && reportKind === "char"
+        && (priorReview?.input.kind === "char" || /\*\s*PART\s+(?!I\s*\*)[IVX]+\s*\*/i.test(status))
+        && !/\bMode:/i.test(status);
+      const firstReviewContext = firstReviewRef.current.context;
+      const confirmedReviewMode = !qaEnabled && !readFirstReviewScope && firstReviewContext.kind === "active"
+        ? MODES.find((candidate) => new RegExp(`\\bMode:\\s*${candidate}\\b`, "i").test(status)) : undefined;
+      const nextMode = freshCanonicalOpening || reviewChapterScreen ? null : confirmedReviewMode ?? detectMode(status, nextTranscript, priorMode);
       const nextYear = nextMode === "Simulation Mode" ? detectYear(status, nextRecent, yearRef.current) : null;
       const locationMatch = status.match(/Location:\s*([\s\S]*?)(?:Date:|$)/i);
       const nextStatusLocation = locationMatch?.[1].replace(/\s+/g, " ").trim();
@@ -905,8 +994,74 @@ export default function PrismEdition({ readFirstReviewScope }: { readFirstReview
         ? displayLocationName(nextStatusLocation)
         : null;
 
-      modeRef.current = nextMode;
-      yearRef.current = nextYear;
+      let nextInitialSimulationState = initialSimulationRef.current;
+      if (!qaEnabled) {
+        const priorCanonicalMode = canonicalModeRef.current;
+        const observedSimulationEntry = /this simulation is based \d+ years hence/i.test(nextTranscript);
+        if (/\* part ii \*|simulations are available/i.test(nextTranscript)) {
+          nextInitialSimulationState = "complete";
+        } else if (priorCanonicalMode === "Simulation Mode" && nextMode !== "Simulation Mode" && nextInitialSimulationState === "active") {
+          nextInitialSimulationState = "complete";
+        } else if (nextMode === "Simulation Mode" && nextInitialSimulationState === "eligible" && observedSimulationEntry) {
+          nextInitialSimulationState = nextYear === 2041 ? "active" : "complete";
+        } else if (nextMode === "Simulation Mode" && priorCanonicalMode !== "Simulation Mode" && nextInitialSimulationState !== "eligible") {
+          nextInitialSimulationState = "complete";
+        }
+      }
+      const initial2041Scope = !qaEnabled && nextMode === "Simulation Mode" && nextYear === 2041
+        && nextInitialSimulationState === "active";
+      // A report is only a candidate. In particular, first-2041, WAIT carry
+      // and resuming the same prompt can change the target without an event.
+      let reviewCandidate = firstReviewRef.current;
+      let reviewHistoryTarget: FirstReviewInput | undefined;
+      const previousReview = reviewCandidate.context;
+      let reviewPastSimulation = !freshCanonicalOpening && Boolean(previousPresentation.reviewPastSimulation
+        || previousReview.kind === "finished" || (previousReview.kind === "active" && previousReview.current.stage !== "first-2041"));
+      if (!qaEnabled && !readFirstReviewScope && !awaitingOpening) {
+        if (!ready) {
+          markFirstReviewPending();
+        } else {
+          const observed = observeFirstReview(reviewCandidate, { type: "stable", session, eligibleFirst2041: initial2041Scope,
+            inputKind: reportKind, statusText: status, presentation: nextPresentation });
+          const candidate = observed.state.context;
+          const invalidReview = candidate.kind === "invalidated" && candidate !== previousReview;
+          if (observed.state !== reviewCandidate || observed.event) {
+            const target = candidate.kind === "active" ? candidate.current : observed.event;
+            live = readLive ? observedLive : readLiveFirstReview(playerDocument);
+            const document = canonicalDocumentRef.current;
+            const stage = candidate.kind === "active" ? candidate.current.stage : observed.event?.kind;
+            const matchesLive = live && (target
+              ? !revoked?.has(target.input.id) && firstReviewFrameMatches(live, target, stage)
+                && (stage !== "first-2041" || firstReviewYear(live.statusText) === firstReviewYear(status))
+              : live.statusText === status && (nextPresentation?.activeInput
+                ? sameDocumentPresentation(nextPresentation, live.presentation)
+                : !live.presentation.activeInput || (!nextPresentation && previousReview.kind === "active"
+                  && firstReviewFrameMatches(live, previousReview.current, previousReview.current.stage))));
+            const sameTarget = matchesLive && document?.document === playerDocument && document?.session === session;
+            if (!sameTarget) {
+              // Keep the accepted predecessor available to the next real
+              // response, but suspend assistance while its target is unknown.
+              markFirstReviewPending();
+              clearReviewDraft();
+              reviewReadyRef.current = false;
+              const kind = live?.presentation.activeInput?.kind ?? reportKind;
+              setPresentationState({ history: previousPresentation.history, recovering: true, reviewPastSimulation,
+                reviewNativeOnly: kind === "char" });
+              setInputKind(kind);
+              setAcceptsInput(false);
+              return;
+            }
+            reviewCandidate = observed.state;
+            matchedReview = observed.event;
+            reviewHistoryTarget = target?.input;
+          }
+          reviewRequired = Boolean(matchedReview || (invalidReview && reviewPastSimulation)
+            || (!freshCanonicalOpening && reportKind === "char" && priorReview?.input.kind === "char"));
+          if (matchedReview?.kind === "aborted") reviewPastSimulation = true;
+        }
+      }
+
+      if (nextPromptId && ready) submittedTransitPromptRef.current = undefined;
       if (freshCanonicalOpening) {
         lastPackageCueRef.current = -1;
         visitedYearsRef.current = [];
@@ -958,27 +1113,7 @@ export default function PrismEdition({ readFirstReviewScope }: { readFirstReview
       const recentCommands = [...nextRecent.matchAll(/>[ \t]*([^\r\n]+)(?:\r?\n|$)/g)];
       const recentCommand = recentCommands.at(-1);
       const responseAfterCommand = recentCommand?.index === undefined ? nextRecent : nextRecent.slice(recentCommand.index + recentCommand[0].length);
-      if (!qaEnabled) {
-        const priorCanonicalMode = canonicalModeRef.current;
-        canonicalModeRef.current = nextMode;
-        const observedSimulationEntry = /this simulation is based \d+ years hence/i.test(nextTranscript);
-        let nextInitialSimulationState = initialSimulationRef.current;
-        if (/\* part ii \*|simulations are available/i.test(nextTranscript)) {
-          nextInitialSimulationState = "complete";
-        } else if (priorCanonicalMode === "Simulation Mode" && nextMode !== "Simulation Mode" && nextInitialSimulationState === "active") {
-          nextInitialSimulationState = "complete";
-        } else if (nextMode === "Simulation Mode" && nextInitialSimulationState === "eligible" && observedSimulationEntry) {
-          nextInitialSimulationState = nextYear === 2041 ? "active" : "complete";
-        } else if (nextMode === "Simulation Mode" && priorCanonicalMode !== "Simulation Mode" && nextInitialSimulationState !== "eligible") {
-          nextInitialSimulationState = "complete";
-        }
-        if (nextInitialSimulationState !== initialSimulationRef.current) {
-          initialSimulationRef.current = nextInitialSimulationState;
-          setInitialSimulationState(nextInitialSimulationState);
-        }
-      }
-      const initial2041Scope = !qaEnabled && nextMode === "Simulation Mode" && nextYear === 2041
-        && initialSimulationRef.current === "active";
+      const liveKind = live?.presentation.activeInput?.kind;
       const transitLine = event.data.inputKind === "line";
       const transitHasStatus = Boolean(nextStatusLocation) && /Mode:\s*Simulation Mode\b/i.test(status);
       const transitAcceptsInput = event.data.acceptsInput === true;
@@ -1094,6 +1229,7 @@ export default function PrismEdition({ readFirstReviewScope }: { readFirstReview
       setHomeControlsRoom(homeLine ? homeRoom : undefined);
       // Keep the accepted history through processing and fall back to native
       // ownership when a stable review frame cannot be represented safely.
+      let acceptCurrentReport = true;
       if (!qaEnabled && ready) {
         setLiveCanonicalPresentation(nextPresentation);
         const reconciliation = awaitingOpening || (!freshCanonicalOpening && reviewRequired && !matchedReview)
@@ -1106,15 +1242,54 @@ export default function PrismEdition({ readFirstReviewScope }: { readFirstReview
             home2041: homeLine ? homeRoom : undefined,
             transit2041: transitRoom,
             firstReview: matchedReview ?? undefined,
+            originalStory: reviewPastSimulation && !matchedReview,
             openingRestart: freshCanonicalOpening,
           });
-        const reviewTarget: FirstReviewCharTarget | undefined = reconciliation.representable && playerDocument
+        const lastEntry = reconciliation.history.at(-1);
+        const representable = reconciliation.representable && (!reviewHistoryTarget
+          || (lastEntry?.id === reviewHistoryTarget.id && lastEntry.presentation.activeInput?.kind === reviewHistoryTarget.kind));
+        const reviewTarget: FirstReviewCharTarget | undefined = representable && playerDocument
           && matchedReview?.input.kind === "char" && (matchedReview.kind === "success" || matchedReview.kind === "part-ii-quote")
           ? { document: playerDocument, input: { ...matchedReview.input, kind: "char" }, stage: matchedReview.kind, signature: matchedReview.signature }
           : undefined;
-        setPresentationState({ history: reconciliation.history, recovering: !reconciliation.representable, reviewTarget,
-          reviewLine: reconciliation.representable && matchedReview?.kind === "part-ii-line",
+        if (!readFirstReviewScope) {
+          if (reviewHistoryTarget && !representable) {
+            invalidateFirstReview("conflicting");
+          } else if (reviewCandidate.context.kind === "invalidated" && reviewCandidate.context !== previousReview) {
+            invalidateFirstReview(reviewCandidate.context.reason);
+          } else {
+            const previousInput = previousReview.kind === "active" ? previousReview.current.input : undefined;
+            if (reviewHistoryTarget && (!previousInput || !sameFirstReviewInput(previousInput, reviewHistoryTarget))) {
+              clearReviewDraft();
+              reviewSubmittedRef.current = null;
+            }
+            firstReviewRef.current = reviewCandidate;
+            reviewReadyRef.current = representable && Boolean(matchedReview);
+          }
+        }
+        acceptCurrentReport = !reviewHistoryTarget || representable;
+        if (acceptCurrentReport) canonicalModeRef.current = nextMode;
+        // This report's live input was verified above. A history rejection
+        // can bar a new scope, but a verified exit still ends the old one.
+        const closesInitialScope = initialSimulationRef.current === "active" && nextInitialSimulationState === "complete";
+        if ((acceptCurrentReport || closesInitialScope) && nextInitialSimulationState !== initialSimulationRef.current) {
+          initialSimulationRef.current = nextInitialSimulationState;
+          setInitialSimulationState(nextInitialSimulationState);
+        }
+        const context = firstReviewRef.current.context;
+        const commands = availableFirstReviewActions(firstReviewRef.current).filter((action) => action !== "Space");
+        const reviewLineTarget = representable && playerDocument && context.kind === "active" && reviewHistoryTarget
+          && sameFirstReviewInput(reviewHistoryTarget, context.current.input) && context.current.input.kind === "line" && commands.length
+          ? { document: playerDocument, input: context.current.input, signature: context.current.signature, commands,
+            observedYear: firstReviewYear(status) } : undefined;
+        setPresentationState({ history: representable ? reconciliation.history : previousPresentation.history, recovering: !representable, reviewTarget,
+          reviewLineTarget, reviewPastSimulation,
+          reviewLine: representable && matchedReview?.kind === "part-ii-line",
           reviewNativeOnly: !freshCanonicalOpening && (awaitingOpening || reviewRequired) && !reviewTarget && (liveKind ?? reportKind) === "char" });
+      }
+      if (acceptCurrentReport && (ready || firstReviewRef.current.context.kind !== "active")) {
+        modeRef.current = nextMode;
+        yearRef.current = nextYear;
       }
       setTranscriptRevision((revision) => revision + 1);
       setMode(nextMode);
@@ -1139,7 +1314,11 @@ export default function PrismEdition({ readFirstReviewScope }: { readFirstReview
       }
 
       setDiscovery((previous) => {
+        if (!acceptCurrentReport) return previous;
         const next = progressFromTranscript(freshCanonicalOpening ? EMPTY_DISCOVERY : previous, nextTranscript);
+        if (!qaEnabled && !readFirstReviewScope && ready && matchedReview
+          && (matchedReview.kind === "part-ii-line" || matchedReview.kind === "part-ii-quote")
+          && !presentationStateRef.current.recovering) next.partTwo = true;
         return next;
       });
 
@@ -1168,7 +1347,8 @@ export default function PrismEdition({ readFirstReviewScope }: { readFirstReview
     const activeFrame = qaEnabled ? qaIframeRef.current : canonicalIframeRef.current;
     activeFrame?.contentWindow?.postMessage({ channel: BRIDGE_CHANNEL, type: "request-state" }, window.location.origin);
     return () => window.removeEventListener("message", onMessage);
-  }, [markTransitPromptSubmitted, qaEnabled, readFirstReviewScope, rememberCanonicalRestart, resetTransit, setPresentationState]);
+  }, [clearReviewDraft, invalidateFirstReview, markFirstReviewPending, markTransitPromptSubmitted, qaEnabled, readFirstReviewScope,
+    rememberCanonicalRestart, resetTransit, setPresentationState]);
 
   useEffect(() => {
     if (!playerReady) return;
@@ -1185,18 +1365,39 @@ export default function PrismEdition({ readFirstReviewScope }: { readFirstReview
     } catch { /* optional */ }
   }, [fontScale, readingMode, interactionLevel, highContrast, reduceMotion, playerReady, qaEnabled]);
 
-  const postCommand = (value: string, raw = false, focus: "command" | "preserve" = "command") => {
+  const postCommand = (value: string, raw = false, focus: "command" | "preserve" = "command", target?: ReviewLineTarget) => {
     const activeFrame = qaEnabled ? qaIframeRef.current : canonicalIframeRef.current;
-    if (!activeFrame?.contentWindow) return;
+    if (!activeFrame?.contentWindow) return false;
     const normalized = raw ? value : normalizeCommand(value);
+    if (target) {
+      if (qaEnabled || sendingReviewRef.current || !isCurrentReviewLine(target)) return false;
+      sendingReviewRef.current = true;
+      try {
+        const sent = sendFirstReviewLine(activeFrame, target, normalized, (frame, reserve) => {
+          if (!isCurrentReviewLine(target) || !matchesReviewYear(frame.statusText, target)) return false;
+          if (reserve) markFirstReviewPending(normalized);
+          return true;
+        });
+        if (!sent) {
+          revokeReviewLine();
+          return false;
+        }
+      } finally {
+        sendingReviewRef.current = false;
+      }
+    }
     lastCommandRef.current = normalized.trim();
-    if (!qaEnabled && lastCommandRef.current) rememberCanonicalRestart(lastCommandRef.current);
+    if (!qaEnabled) {
+      if (lastCommandRef.current) rememberCanonicalRestart(lastCommandRef.current);
+      markFirstReviewPending(normalized);
+    }
     markTransitPromptSubmitted();
     // RESTORE may replace the canonical timeline without retaining the command
     // echo in the restored transcript. Drop the session-only display cache at
     // submission, before Parchment opens its canonical file interaction.
     if (!qaEnabled && /^restore$/i.test(normalized.trim())) {
-      setPresentationState({ history: [], recovering: true });
+      invalidateFirstReview("restore");
+      setPresentationState({ history: [], recovering: true, reviewPastSimulation: presentationStateRef.current.reviewPastSimulation });
       initialSimulationRef.current = "unknown";
       setInitialSimulationState("unknown");
       cityHallOfficialRef.current = "unknown";
@@ -1211,14 +1412,22 @@ export default function PrismEdition({ readFirstReviewScope }: { readFirstReview
       resetTransit();
     }
     setAcceptsInput(false);
-    activeFrame.contentWindow.postMessage({ channel: BRIDGE_CHANNEL, type: "command", command: normalized }, window.location.origin);
+    if (!target) activeFrame.contentWindow.postMessage({ channel: BRIDGE_CHANNEL, type: "command", command: normalized }, window.location.origin);
     if (focus === "command") setTimeout(() => commandRef.current?.focus(), 120);
+    return true;
   };
 
-  const sendCommand = (raw: string, focus: "command" | "preserve" = "command") => {
+  const sendCommand = (raw: string, focus: "command" | "preserve" = "command", target?: ReviewLineTarget) => {
     if (!acceptsInput || inputKind !== "line" || !raw.trim()) return;
-    if (!qaEnabled && readFirstReviewScope
-      && readLiveFirstReview(canonicalIframeRef.current?.contentDocument ?? null)?.presentation.activeInput?.kind !== "line") return;
+    if (!qaEnabled) {
+      if (!target) {
+        const live = readLiveFirstReview(canonicalIframeRef.current?.contentDocument ?? null);
+        if (live && live.presentation.activeInput?.kind !== "line") return;
+      }
+      const submitted = reviewSubmittedRef.current;
+      const context = firstReviewRef.current.context;
+      if (context.kind === "active" && submitted && sameFirstReviewInput(submitted, context.current.input)) return;
+    }
     const normalized = normalizeCommand(raw);
     setAliasNotice(normalized.toLowerCase() !== raw.trim().toLowerCase() ? { key: "understoodAs", value: normalized } : null);
     if (normalized === "record") setRecording(true);
@@ -1227,7 +1436,8 @@ export default function PrismEdition({ readFirstReviewScope }: { readFirstReview
       activeOutletRef.current = normalized.toUpperCase();
       setActiveOutletCode(normalized.toUpperCase());
     }
-    postCommand(normalized, false, focus);
+    if (!postCommand(normalized, false, focus, target)) return;
+    reviewDraftRef.current = null;
     setCommand("");
     setHistoryIndex(-1);
   };
@@ -1244,7 +1454,41 @@ export default function PrismEdition({ readFirstReviewScope }: { readFirstReview
     else if (interactionLevel === "actions") sendCommand(value);
   };
 
+  const isCurrentReviewLine = (target: ReviewLineTarget) => {
+    const current = presentationStateRef.current.reviewLineTarget;
+    return Boolean(current && current.document === target.document && sameFirstReviewInput(current.input, target.input)
+      && canonicalIframeRef.current?.contentDocument === target.document && availableFirstReviewActions(firstReviewRef.current).length);
+  };
+
+  const matchesReviewYear = (status: string, target: ReviewLineTarget) => {
+    const year = firstReviewYear(status);
+    return !target.commands.includes("ABORT") || year === "2041"
+      || (target.observedYear === undefined && !/\bDate:/i.test(status));
+  };
+
+  const revokeReviewLine = () => {
+    invalidateFirstReview("target-changed");
+    const previous = presentationStateRef.current;
+    setPresentationState({ history: previous.history, recovering: true, reviewPastSimulation: previous.reviewPastSimulation });
+    setAcceptsInput(false);
+  };
+
+  const chooseFirstReviewCommand = (value: FirstReviewLineCommand, target: ReviewLineTarget) => {
+    if (!acceptsInput || inputKind !== "line" || !availableFirstReviewActions(firstReviewRef.current).includes(value)
+      || !isCurrentReviewLine(target)) return;
+    if (interactionLevel === "guided") {
+      const live = readLiveFirstReview(target.document);
+      if (!live || !firstReviewFrameMatches(live, target) || !matchesReviewYear(live.statusText, target)) {
+        revokeReviewLine();
+        return;
+      }
+      reviewDraftRef.current = target;
+      draftSceneCommand(value);
+    } else if (interactionLevel === "actions") sendCommand(value, "command", target);
+  };
+
   const chooseInteractionLevel = (value: InteractionLevel) => {
+    if (value !== "guided") clearReviewDraft();
     setInteractionLevel(value);
     if (value === "classic" && activePanel === "context") setActivePanel("guide");
     if (value === "classic") setFieldworkOpen(false);
@@ -1344,7 +1588,10 @@ export default function PrismEdition({ readFirstReviewScope }: { readFirstReview
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [acceptsInput, debugQueue, inputKind, qaEnabled, transcriptRevision]);
 
-  const submitCommand = (event: FormEvent) => { event.preventDefault(); sendCommand(command); };
+  const submitCommand = (event: FormEvent) => {
+    event.preventDefault();
+    sendCommand(command, "command", reviewDraftRef.current ?? undefined);
+  };
 
   const navigateHistory = (event: KeyboardEvent<HTMLInputElement>) => {
     if (!commandHistory.length || (event.key !== "ArrowUp" && event.key !== "ArrowDown")) return;
@@ -1393,6 +1640,7 @@ export default function PrismEdition({ readFirstReviewScope }: { readFirstReview
   };
 
   const resetWrapperForStory = () => {
+    if (!qaEnabled) invalidateFirstReview("unknown-reconnect");
     lastPackageCueRef.current = -1;
     modeRef.current = null;
     yearRef.current = null;
@@ -1424,7 +1672,7 @@ export default function PrismEdition({ readFirstReviewScope }: { readFirstReview
     resetTransit();
     setSceneText("");
     setGridText("");
-    setPresentationState({ history: [], recovering: true });
+    setPresentationState({ history: [], recovering: true, reviewPastSimulation: presentationStateRef.current.reviewPastSimulation });
     setKnownModes([]);
     setDiscovery(EMPTY_DISCOVERY);
     setCommand("");
@@ -1500,7 +1748,9 @@ export default function PrismEdition({ readFirstReviewScope }: { readFirstReview
       baseActions.push([modeLabel, `enter ${knownMode.toLowerCase()}`]);
     }
   }
-  const simulationReady = simulationInvitationSeen && mode === "Communications Mode" && phase !== "witness" && phase !== "lockdown";
+  const reviewLineTarget = presentationState.reviewLineTarget;
+  const officeReviewAction = reviewLineTarget?.commands.includes("PEOF") && interactionLevel !== "classic";
+  const simulationReady = simulationInvitationSeen && !reviewLineTarget && mode === "Communications Mode" && phase !== "witness" && phase !== "lockdown";
   const simulationPrompt = phase === "epilogue"
     ? { kicker: "Simulation Controller ready", title: "Begin the final voyage", detail: "The New Plan simulation is ready." }
     : phase === "comparative"
@@ -1535,11 +1785,24 @@ export default function PrismEdition({ readFirstReviewScope }: { readFirstReview
   const assistedYearSelector = assisted && inputKind === "line" && yearSelectorActive;
   const blockingOverlayOpen = introOpen || qaWarningOpen || Boolean(packageItem) || fieldworkOpen;
   const { reviewTarget, reviewNativeOnly } = presentationState;
+  const nativeReviewCharacter = !readFirstReviewScope && inputKind === "char" && (reviewNativeOnly || (reviewTarget && !assisted));
+  const reviewControls = assisted && inputKind === "line" && reviewLineTarget && !blockingOverlayOpen
+    ? <FirstReviewControls locale={locale} level={interactionLevel} commands={reviewLineTarget.commands}
+      disabled={!acceptsInput} onCommand={(value) => chooseFirstReviewCommand(value, reviewLineTarget)} />
+    : null;
   const presentedStory = useMemo(() => (locale === "ja" || presentationState.reviewTarget || presentationState.reviewLine) && !presentationState.recovering
-    ? projectPresentationHistory(presentationState.history, locale)
-    : [], [locale, presentationState]);
+    ? projectPresentationHistory(presentationState.history, locale, readFirstReviewScope ? "en" : locale)
+    : [], [locale, presentationState, readFirstReviewScope]);
   const livePresentation = liveCanonicalPresentation;
-  const localizedMode = presentedStory.length > 0 && !qaEnabled && !presentationState.recovering;
+  const localizedMode = presentedStory.length > 0 && !qaEnabled && !presentationState.recovering && !nativeReviewCharacter;
+  const lastReview = presentationState.history.at(-1)?.firstReview;
+  const reviewStage = lastReview?.kind;
+  const reviewViewportInput = !readFirstReviewScope && lastReview
+    && (reviewStage === "success" || reviewStage === "part-ii-quote" || reviewStage === "missing-transit" || reviewStage === "part-ii-line")
+    ? `${lastReview.input.session}:${lastReview.input.id}:${reviewStage}` : undefined;
+  const reviewLayout = reviewViewportInput && `${reviewViewportInput}:${locale}`;
+  const reviewStartEntry = reviewViewportInput && (reviewStage === "success" || reviewStage === "part-ii-quote")
+    ? lastReview?.input.id : undefined;
 
   useEffect(() => {
     const frame = canonicalIframeRef.current;
@@ -1573,9 +1836,12 @@ export default function PrismEdition({ readFirstReviewScope }: { readFirstReview
       if (!isCurrent() || result === "already-consumed") return;
       reviewReadyRef.current = false;
       if (result === "unavailable") {
+        invalidateFirstReview("target-changed");
         canonicalDocumentRef.current?.revokedReviewInputs.add(target.input.id);
-        setPresentationState({ history: presentationStateRef.current.history, recovering: true, reviewNativeOnly: true });
+        const previous = presentationStateRef.current;
+        setPresentationState({ history: previous.history, recovering: true, reviewPastSimulation: previous.reviewPastSimulation, reviewNativeOnly: true });
       } else {
+        markFirstReviewPending(" ");
         setAcceptsInput(false);
       }
     } finally {
@@ -1585,12 +1851,67 @@ export default function PrismEdition({ readFirstReviewScope }: { readFirstReview
 
   useEffect(() => {
     const surface = presentationRef.current;
-    if (surface && followPresentationRef.current) surface.scrollTop = surface.scrollHeight;
-  }, [presentedStory.length]);
+    if (surface && !reviewViewportInput && followPresentationRef.current) surface.scrollTop = surface.scrollHeight;
+  }, [presentedStory.length, reviewViewportInput]);
+
+  useEffect(() => {
+    const surface = presentationRef.current;
+    const player = surface?.ownerDocument.defaultView;
+    if (!reviewViewportInput || !reviewLayout || !localizedMode || !surface || !player) {
+      reviewScrollRef.current = null;
+      return;
+    }
+    const previous = reviewScrollRef.current;
+    let active = true;
+    let animation: number | undefined;
+    const reading = { surface, input: reviewViewportInput,
+      manual: previous?.surface === surface && previous.input === reviewViewportInput && previous.manual,
+      schedule: () => {
+        if (!active || reading.manual || animation !== undefined) return;
+        animation = player.requestAnimationFrame(() => {
+          animation = undefined;
+          revealReview();
+        });
+      },
+    };
+    // The portal can mount while the bridge still hides its host. Restore the
+    // current input once the surface has a layout, even with unchanged history.
+    const revealReview = () => {
+      if (!active || reading.manual || presentationRef.current !== surface || surface.dataset.reviewReading !== reviewLayout
+        || canonicalIframeRef.current?.contentDocument !== surface.ownerDocument || !surface.clientHeight) return;
+      const start = surface.querySelector("[data-review-reading-start]");
+      // Open long evaluations at the start. Align the quote itself so the
+      // original blank lines and bottom padding cannot push its opening under the Grid.
+      const target = start
+        ? surface.scrollTop + start.getBoundingClientRect().top - surface.getBoundingClientRect().top
+          - Number.parseFloat(getComputedStyle(surface).paddingTop)
+        : surface.scrollHeight;
+      const clamped = Math.max(0, Math.min(target, surface.scrollHeight - surface.clientHeight));
+      if (Math.abs(surface.scrollTop - clamped) >= 1) surface.scrollTop = clamped;
+      followPresentationRef.current = true;
+    };
+    reviewScrollRef.current = reading;
+    revealReview();
+    const resize = new ResizeObserver(reading.schedule);
+    resize.observe(surface);
+    if (surface.firstElementChild) resize.observe(surface.firstElementChild);
+    return () => {
+      active = false;
+      if (animation !== undefined) player.cancelAnimationFrame(animation);
+      resize.disconnect();
+    };
+  }, [localizedHost, localizedMode, reviewLayout, reviewViewportInput]);
+
+  const noteReviewScroll = (surface: HTMLDivElement) => {
+    const reading = reviewScrollRef.current;
+    if (reading?.surface === surface && reading.input === reviewViewportInput && surface.scrollHeight > surface.clientHeight) {
+      reading.manual = true;
+    }
+  };
 
   return (
     <main className="prism-edition" data-era={displayYear ?? "system"} data-phase={phase} data-mode={(mode || "opening").replace(" Mode", "").toLowerCase()} data-context-open={contextOpen} data-contrast={highContrast ? "high" : "standard"} data-reduce-motion={reduceMotion} data-qa={qaEnabled ? "true" : "false"}>
-      <a className="skip-link" href={reviewTarget ? "#first-review-continue" : "#command-input"} lang={locale}>{uiText(locale, "skipInteractionControls")}</a>
+      <a className="skip-link" href={nativeReviewCharacter ? "#canonical-story" : reviewTarget ? "#first-review-continue" : "#command-input"} lang={locale}>{uiText(locale, "skipInteractionControls")}</a>
 
       <aside className="identity-rail" aria-labelledby="identity-rail-label" aria-hidden={blockingOverlayOpen} inert={blockingOverlayOpen ? true : undefined}>
         <span id="identity-rail-label" hidden lang={locale}>{uiText(locale, "storyContext")}</span>
@@ -1645,17 +1966,44 @@ export default function PrismEdition({ readFirstReviewScope }: { readFirstReview
         <div className="story-frame-wrap">
           {!playerReady && <div className="player-loading" lang={locale}><span className="loading-prism">◇</span><p>{uiText(locale, "opening")}</p></div>}
           <span id="canonical-story-label" hidden lang={locale}>{locale === "ja" ? <><span lang="en">A Mind Forever Voyaging</span> — オリジナル版 <span lang="en">Release 79</span></> : uiText(locale, "canonicalStoryTitle")}</span>
-          <iframe ref={canonicalIframeRef} className={`story-frame${qaEnabled ? " story-frame-hidden" : ""}`} src="/player.html" title={uiText(locale, "canonicalStoryTitle")} aria-labelledby="canonical-story-label" aria-hidden={qaEnabled} sandbox="allow-scripts allow-same-origin allow-downloads allow-modals" />
+          <iframe id="canonical-story" ref={canonicalIframeRef} className={`story-frame${qaEnabled ? " story-frame-hidden" : ""}`} src="/player.html" title={uiText(locale, "canonicalStoryTitle")} aria-labelledby="canonical-story-label" aria-hidden={qaEnabled} sandbox="allow-scripts allow-same-origin allow-downloads allow-modals" />
           {qaEnabled && <iframe key={`qa-${iframeNonce}`} ref={qaIframeRef} className="story-frame" src={`/player.html?qa=1&run=${iframeNonce}`} title="A Mind Forever Voyaging — noncanonical QA story" sandbox="allow-scripts allow-same-origin allow-downloads allow-modals" />}
           {localizedMode && localizedHost && createPortal(<>
-          <div ref={presentationRef} onScroll={(event) => { const node = event.currentTarget; followPresentationRef.current = node.scrollHeight - node.scrollTop - node.clientHeight < 48; }} className="story-presentation-scroll">
+          {/* eslint-disable-next-line jsx-a11y/no-static-element-interactions -- Observe how the browser scrolls this viewport without adding a control. */}
+          <div ref={presentationRef} className="story-presentation-scroll" data-review-reading={reviewLayout}
+            onWheel={(event) => {
+              // Chromium can apply the wheel delta before delivering the event.
+              if (event.isTrusted && !event.ctrlKey && event.deltaY !== 0 && Math.abs(event.deltaY) >= Math.abs(event.deltaX)) {
+                noteReviewScroll(event.currentTarget);
+              }
+            }}
+            onKeyDown={(event) => {
+              if (event.isTrusted && event.target === event.currentTarget && !event.defaultPrevented
+                && ["ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End", " "].includes(event.key)) noteReviewScroll(event.currentTarget);
+            }}
+            onPointerDown={(event) => {
+              const surface = event.currentTarget;
+              const right = surface.getBoundingClientRect().left + surface.clientLeft + surface.clientWidth;
+              if (event.isTrusted && (event.button === 1 || (event.button === 0 && event.clientX >= right))) noteReviewScroll(surface);
+            }}
+            onTouchMove={(event) => { if (event.isTrusted) noteReviewScroll(event.currentTarget); }}
+            onScroll={(event) => {
+              const node = event.currentTarget;
+              const reading = reviewScrollRef.current;
+              if (reading?.surface === node && reading.input === reviewViewportInput && !reading.manual) {
+                reading.schedule();
+                return;
+              }
+              followPresentationRef.current = node.scrollHeight - node.scrollTop - node.clientHeight < 48;
+            }}>
           <div className="story-presentation-content">
             {presentedStory.flatMap((entry) => entry.blocks.map((block, blockIndex) => block.kind === "heading"
-              ? <h2 key={`${entry.entryId}-${blockIndex}`} className="story-presentation-heading">{block.text}</h2>
+              ? <h2 key={`${entry.entryId}-${blockIndex}`} className="story-presentation-heading" lang={block.text === block.canonicalText ? "en" : undefined}>{block.text}</h2>
               : block.kind === "title"
                 ? <p key={`${entry.entryId}-${blockIndex}`} className="story-presentation-title" lang={block.text === block.canonicalText ? "en" : undefined}><strong>{block.text}</strong></p>
                 : block.kind === "quote"
-                ? <blockquote key={`${entry.entryId}-${blockIndex}`} className="story-presentation-quote" lang={block.text === block.canonicalText ? "en" : undefined}><p>{block.text}</p>{block.attribution && <cite>{block.attribution}</cite>}</blockquote>
+                ? <blockquote key={`${entry.entryId}-${blockIndex}`} className="story-presentation-quote" lang={block.text === block.canonicalText ? "en" : undefined}
+                    data-review-reading-start={entry.entryId === reviewStartEntry ? "" : undefined}><p>{block.text}</p>{block.attribution && <cite lang={block.canonicalAttribution === block.attribution ? "en" : undefined}>{block.attribution}</cite>}</blockquote>
                 : block.kind === "prompt"
                   ? <p key={`${entry.entryId}-${blockIndex}`} className="story-presentation-prompt" lang={block.text === block.canonicalText ? "en" : undefined}>{block.text}</p>
                   : block.kind === "security-prompt"
@@ -1665,8 +2013,16 @@ export default function PrismEdition({ readFirstReviewScope }: { readFirstReview
                     : block.kind === "spacer"
                       ? <div key={`${entry.entryId}-${blockIndex}`} className="story-presentation-spacer" aria-hidden="true" />
                       : block.kind === "list"
-                        ? <ul key={`${entry.entryId}-${blockIndex}`} className="story-presentation-list">{block.items?.map((item, itemIndex) => <li key={`${entry.entryId}-${blockIndex}-${itemIndex}`} lang={item === block.canonicalItems?.[itemIndex] ? "en" : undefined}>{item}</li>)}</ul>
-                        : <p key={`${entry.entryId}-${blockIndex}`} className="story-presentation-prose" lang={block.text === block.canonicalText ? "en" : undefined}>{block.text}</p>))}
+                        ? <ul key={`${entry.entryId}-${blockIndex}`} className="story-presentation-list">{block.items?.map((item, itemIndex) => {
+                          const original = item === block.canonicalItems?.[itemIndex];
+                          const code = !original && entry.firstReview?.kind === "part-ii-line" ? /([（(](?:PPCC|RCRO|PEOF|PCAF|MACO|WNNF)[）)])$/.exec(item) : null;
+                          return <li key={`${entry.entryId}-${blockIndex}-${itemIndex}`} lang={original ? "en" : undefined}>
+                            {code ? <>{item.slice(0, code.index)}<span lang="en">{code[0]}</span></> : item}
+                          </li>;
+                        })}</ul>
+                        : <p key={`${entry.entryId}-${blockIndex}`} className="story-presentation-prose" lang={block.text === block.canonicalText ? "en" : undefined}
+                            data-review-reading-start={entry.entryId === reviewStartEntry && reviewStage === "success"
+                              && blockIndex === entry.blocks.findIndex(({ kind }) => kind === "prose") ? "" : undefined}>{block.text}</p>))}
           </div>
           {livePresentation?.activeInput?.kind === "line" && <div className="story-presentation-active-prompt" lang={locale} aria-label={uiText(locale, "currentGamePrompt")}>&gt;</div>}
           </div>
@@ -1689,7 +2045,7 @@ export default function PrismEdition({ readFirstReviewScope }: { readFirstReview
 
           {!assistedSecurity && !assistedYearSelector && assisted && inputKind === "line" && mode === "Communications Mode" && outlets.length > 0 && <section className="outlet-switcher" lang={locale} aria-label={uiText(locale, "communicationOutlets")}>
             <div className="inline-tool-heading"><span>{uiText(locale, "communicationOutlets")}</span><button type="button" onClick={() => sendCommand("display outlets")} disabled={!acceptsInput}>{uiText(locale, "refreshOutlets")}</button></div>
-            <div>{outlets.map((outlet) => <button type="button" key={outlet.code} className={activeOutletCode === outlet.code ? "active" : ""} onClick={() => sendCommand(outlet.code)} disabled={!acceptsInput}><span lang="en">{outlet.code}</span><strong>{localizeOutletLabel(locale, outlet.code, outlet.name)}</strong></button>)}</div>
+            <div>{outlets.filter(({ code }) => !(officeReviewAction && code === "PEOF")).map((outlet) => <button type="button" key={outlet.code} className={activeOutletCode === outlet.code ? "active" : ""} onClick={() => sendCommand(outlet.code)} disabled={!acceptsInput}><span lang="en">{outlet.code}</span><strong>{localizeOutletLabel(locale, outlet.code, outlet.name)}</strong></button>)}</div>
           </section>}
 
           {!assistedSecurity && !assistedYearSelector && assisted && inputKind === "line" && mode === "Simulation Mode" && discovery.simulationEntered && (travelOptions.length === 0 || showRecordingReminder) && <section className="fieldwork-launcher" lang={initial2041Presentation ? locale : "en"} aria-label={initialFieldworkActive ? initial2041Presentation ? uiText(locale, "mapFieldworkBriefLabel") : "Rockvil map and fieldwork brief" : "Rockvil map"}>
@@ -1720,9 +2076,10 @@ export default function PrismEdition({ readFirstReviewScope }: { readFirstReview
             <button type="button" onClick={() => sendCommand("enter simulation mode")} disabled={!acceptsInput}>{initialInvitationPresentation ? uiText(locale, "enterSimulation") : "Enter Simulation Mode"} <span aria-hidden="true">→</span></button>
           </section>}
 
-          {!assistedSecurity && !assistedYearSelector && !yesNoPrompt && (inputKind === "char" ? <div className="character-prompt">
+          {!assistedSecurity && !assistedYearSelector && !yesNoPrompt && (inputKind === "char" ? nativeReviewCharacter ? null : <div className="character-prompt">
             {mode === "Library Mode" ? <><span className="section-kicker">Character menu active</span><div className="library-controls">{[["Previous", "p"], ["Next", "n"], ["Open", "o"], ["Read", "r"], ["Close", "c"], ["Exit", "e"]].map(([label, value]) => <button type="button" key={value} onClick={() => postCommand(value, true)} disabled={!acceptsInput}>{label}<kbd>{value.toUpperCase()}</kbd></button>)}</div></> : reviewTarget
-              ? <FirstReviewContinue target={reviewTarget} disabled={!acceptsInput} onContinue={continueReview} />
+              ? <FirstReviewContinue target={reviewTarget} disabled={!acceptsInput} onContinue={continueReview}
+                locale={readFirstReviewScope ? "en" : locale} controlled={Boolean(readFirstReviewScope)} />
               : <button className="continue-button" lang={locale} type="button" onClick={() => postCommand(" ", true)} disabled={!acceptsInput || reviewNativeOnly}>
                 <span>{phase === "signal" ? (locale === "ja" ? "原作を始める" : "Begin the original story") : uiText(locale, "continue")}</span><strong>{uiText(locale, "pressAnyKey")}</strong>
               </button>}
@@ -1732,19 +2089,20 @@ export default function PrismEdition({ readFirstReviewScope }: { readFirstReview
               <div className="command-field"><span aria-hidden="true">›</span><input ref={commandRef} id="command-input" lang="en" value={command} onChange={(event) => { setCommand(event.target.value); setAliasNotice(null); }} onKeyDown={navigateHistory} placeholder={mode === "Simulation Mode" ? uiText(locale, "simulationPlaceholder") : mode === "Library Mode" ? uiText(locale, "libraryPlaceholder") : uiText(locale, "commandPlaceholder")} autoComplete="off" spellCheck="false" aria-describedby="command-help" /><button type="submit" disabled={!command.trim() || !acceptsInput}>{uiText(locale, "send")} <span aria-hidden="true">↵</span></button></div>
               <div className="command-meta" id="command-help"><span>{commandHelp}</span><span className={recording ? "recording-live" : ""}>{recording ? "● RECORDING" : ""}</span></div>
             </form>
-            {assisted && <div className="quick-actions" lang={locale} aria-label={uiText(locale, "commonActions")}>{baseActions.map(([label, value]) => <button type="button" key={`${mode}-${label}`} onClick={() => sendCommand(value)} disabled={!acceptsInput} lang={mode === "Simulation Mode" ? initial2041Presentation ? locale : "en" : ["look", "display outlets", "enter library mode", "enter interface mode"].includes(value) ? locale : "en"}>{label}</button>)}</div>}
+            {assisted && <div className="quick-actions" lang={locale} aria-label={uiText(locale, "commonActions")}>{reviewControls}{baseActions.filter(([, value]) => !(value === "abort" && reviewLineTarget?.commands.includes("ABORT"))).map(([label, value]) => <button type="button" key={`${mode}-${label}`} onClick={() => sendCommand(value)} disabled={!acceptsInput} lang={mode === "Simulation Mode" ? initial2041Presentation ? locale : "en" : ["look", "display outlets", "enter library mode", "enter interface mode"].includes(value) ? locale : "en"}>{label}</button>)}</div>}
             <TransitControls locale={locale} level={interactionLevel} commands={transitCommands} guidance={showTransitGuidance} onCommand={useTransitCommand} />
             {mode !== "Library Mode" && mode !== "Interface Mode" && mode !== "Sleep Mode" && !transitInterior && (mode !== "Communications Mode" || activeOutlet) && <SceneActions objects={sceneActionObjects} roomId={mode === "Communications Mode" && activeOutletCode ? OUTLET_SOURCE_ROOMS[activeOutletCode] : room?.id} level={interactionLevel} locale={locale} initial2041={initial2041Presentation} lineInput={inputKind === "line" && (room?.id !== "CINEMA" || cinemaLineInput)} homeControlsRoom={homeControlsRoom} sendCommand={sendCommand} draftCommand={draftSceneCommand} disabled={!acceptsInput} />}
           </>)}
         </section>
       </section>
 
-      <aside className="companion-panel" lang={locale} aria-label={uiText(locale, "readerCompanion")} aria-hidden={blockingOverlayOpen || !contextOpen} inert={blockingOverlayOpen ? true : undefined}>
+      <aside className="companion-panel" lang={locale} aria-label={uiText(locale, "readerCompanion")} aria-hidden={blockingOverlayOpen || !contextOpen} inert={blockingOverlayOpen || !contextOpen ? true : undefined}>
         <div className="companion-tabs" role="tablist" aria-label={uiText(locale, "companionViews")} style={{ "--tab-count": panelTabs.length } as React.CSSProperties}>{panelTabs.map((panel) => <button key={panel.id} lang={(panel.id === "context" && mode && mode !== "Communications Mode" && !(mode === "Simulation Mode" && initial2041Presentation)) || panel.id === "evidence" || panel.id === "debug" ? "en" : locale} type="button" role="tab" aria-selected={activePanel === panel.id} onClick={() => setActivePanel(panel.id)}>{panel.label}</button>)}<button className="close-context" type="button" onClick={() => setContextOpen(false)} aria-label={uiText(locale, "closeCompanion")}>×</button></div>
         <div className="companion-content">
           {activePanel === "guide" && <section className="companion-section" lang={locale}><span className="section-kicker">{uiText(locale, "help")}</span><h2 lang={guide.localized ? locale : "en"}>{guide.label}</h2><p lang={guide.localized ? locale : "en"}>{guide.copy}</p><div className="play-style-picker" aria-label={uiText(locale, "choosePlayControls")}>{([['classic', 'classic', 'guideClassicDescription'], ['guided', 'guided', 'guideGuidedDescription'], ['actions', 'actionMenus', 'introActionMenusDescription']] as Array<[InteractionLevel, UiKey, UiKey]>).map(([value, labelKey, copyKey]) => <button type="button" key={value} aria-pressed={interactionLevel === value} className={interactionLevel === value ? "active" : ""} onClick={() => chooseInteractionLevel(value)}><strong>{uiText(locale, labelKey)}</strong><span>{uiText(locale, copyKey)}</span></button>)}</div><div className="purpose-loop"><span>{uiText(locale, "notice")}</span><i>→</i><span>{uiText(locale, "act")}</span>{discovery.simulationEntered && <><i>→</i><span lang="en">RECORD</span></>}{visitedYears.length >= 2 && <><i>→</i><span lang="en">COMPARE</span></>}{discovery.evidenceAccepted && <><i>→</i><span lang="en">DECIDE</span></>}{discovery.lockdown && <><i>→</i><span lang="en">TRANSMIT</span></>}</div><div className="guide-callout"><span>01</span><p>{uiText(locale, interactionLevel === "classic" ? "classicCallout" : interactionLevel === "guided" ? "guidedCallout" : "actionMenusCallout")}</p></div><div className="guide-callout"><span>02</span><p>{uiText(locale, "lookInventoryHelp")}</p></div><div className="guide-callout"><span>03</span><p>{uiText(locale, "storySafeHelp")}</p></div><details><summary>{uiText(locale, "interactiveFictionHelp")}</summary><p>{uiText(locale, "interactiveFictionHelpCopy")}</p></details><details><summary>{uiText(locale, "stuckHelp")}</summary><p>{uiText(locale, "stuckHelpCopy")}</p></details></section>}
 
-          {activePanel === "context" && mode === "Communications Mode" && <section className="companion-section signal-section" lang={locale}><span className="section-kicker">{uiText(locale, "communications")}</span><h2>{outlets.length ? activeOutlet ? localizeOutletLabel(locale, activeOutlet.code, activeOutlet.name) : uiText(locale, "outletDirectory") : uiText(locale, "noDirectory")}</h2><p>{uiText(locale, outlets.length ? "outletGuide" : "outletEmptyGuide")}</p>{outlets.length ? <div className="outlet-grid">{outlets.map((outlet) => <button type="button" className={activeOutletCode === outlet.code ? "active" : ""} key={outlet.code} onClick={() => sendCommand(outlet.code)} disabled={!acceptsInput}><span lang="en">{outlet.code}</span><strong>{localizeOutletLabel(locale, outlet.code, outlet.name)}</strong><small>{uiText(locale, activeOutletCode === outlet.code ? "connected" : "connect")}</small></button>)}</div> : <button className="context-primary" type="button" onClick={() => sendCommand("display outlets")} disabled={!acceptsInput}>{uiText(locale, "displayActiveOutlets")}</button>}</section>}
+          {contextOpen && activePanel === "context" && (mode === "Simulation Mode" || mode === "Communications Mode") && reviewControls}
+          {activePanel === "context" && inputKind === "line" && mode === "Communications Mode" && <section className="companion-section signal-section" lang={locale}><span className="section-kicker">{uiText(locale, "communications")}</span><h2>{outlets.length ? activeOutlet ? localizeOutletLabel(locale, activeOutlet.code, activeOutlet.name) : uiText(locale, "outletDirectory") : uiText(locale, "noDirectory")}</h2><p>{uiText(locale, outlets.length ? "outletGuide" : "outletEmptyGuide")}</p>{outlets.length ? <div className="outlet-grid">{outlets.filter(({ code }) => !(officeReviewAction && code === "PEOF")).map((outlet) => <button type="button" className={activeOutletCode === outlet.code ? "active" : ""} key={outlet.code} onClick={() => sendCommand(outlet.code)} disabled={!acceptsInput}><span lang="en">{outlet.code}</span><strong>{localizeOutletLabel(locale, outlet.code, outlet.name)}</strong><small>{uiText(locale, activeOutletCode === outlet.code ? "connected" : "connect")}</small></button>)}</div> : <button className="context-primary" type="button" onClick={() => sendCommand("display outlets")} disabled={!acceptsInput}>{uiText(locale, "displayActiveOutlets")}</button>}</section>}
 
           {activePanel === "context" && mode === "Library Mode" && <section className="companion-section library-section" lang="en"><span className="section-kicker">Library</span><h2>Current directory</h2><p>Select Previous or Next to move the highlight, then Open a directory or Read a file.</p><pre className="library-grid">{gridText || "Opening directory…"}</pre><div className="library-controls vertical">{[["Previous", "p"], ["Next", "n"], ["Open", "o"], ["Read", "r"], ["Close", "c"], ["Exit", "e"]].map(([label, value]) => <button type="button" key={value} onClick={() => postCommand(value, true)} disabled={!acceptsInput}><span>{label}</span><kbd>{value.toUpperCase()}</kbd></button>)}</div></section>}
 
@@ -1796,7 +2154,7 @@ export default function PrismEdition({ readFirstReviewScope }: { readFirstReview
       <PackageOverlay item={packageItem} locale={locale} home2041={initial2041Presentation} onSelect={setPackageItem} onClose={() => setPackageItem(null)} />
 
       <div className="screen-reader-status" aria-live="polite" aria-hidden={introOpen || qaWarningOpen}>
-        {openingOrCommunications ? (
+        {reviewTarget?.stage === "part-ii-quote" ? null : openingOrCommunications ? (
           <span lang={locale}>{mode === "Communications Mode" ? uiText(locale, "communicationsAnnouncement") : uiText(locale, "storyOpeningAnnouncement")} {currentPlace || ""}</span>
         ) : (
           <span lang="en">

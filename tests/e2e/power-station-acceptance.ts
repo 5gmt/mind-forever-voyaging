@@ -270,7 +270,7 @@ export async function acceptPowerStationMilestone(page: Page, controls: "classic
 // The replay begins after a live restart. Injected turns are controlled
 // wrapper observations, separate from route and saved-game RESTORE evidence.
 export async function probePowerStationBoundary(page: Page, testInfo: TestInfo, scenario: "history" | "scope") {
-  const { hold, post, restart } = await controlBridgeTranscripts(page);
+  const { hold, post, observeCurrent, restart } = await controlBridgeTranscripts(page);
   await page.goto("/");
   await page.getByRole("dialog", { name: /A Mind Forever Voyaging/i }).getByRole("button", { name: /^Begin/ }).click();
   await page.getByRole("button", { name: /Begin the original story/i }).click();
@@ -294,8 +294,8 @@ export async function probePowerStationBoundary(page: Page, testInfo: TestInfo, 
     const command = observed.lines[0].text.replace(/^>/, "");
     await post({ type: "command", command });
     const statusText = `Mode: Simulation Mode Time: 1:00pm Location: ${location} Date: 3/6/${year}`;
-    await post({ type: "transcript", text: `${prefix}${raw}`, recentText: raw, statusText, inputKind: "line", acceptsInput: true, presentation: observed });
-    reports.push({ location, year, prefix, statusText, presentation: observed });
+    const captured = await observeCurrent({ text: `${prefix}${raw}`, recentText: raw, statusText, presentation: observed });
+    reports.push({ location, year, prefix, ...captured });
   };
   const fresh = async (enter = true) => {
     await restart();
@@ -349,11 +349,11 @@ export async function probePowerStationBoundary(page: Page, testInfo: TestInfo, 
       await locale(name);
       for (const button of await page.locator(".quick-actions button, .compass-exit").all()) await expect(button).toBeDisabled();
     }
-    await post({ type: "transcript", text: ">LOOK\nPower Station\n>", recentText: ">LOOK\nPower Station\n>", statusText: "Mode: Simulation Mode Location: Power Station Date: 3/6/2041", inputKind: "char", acceptsInput: true });
+    await observeCurrent({ text: ">LOOK\nPower Station\n>", recentText: ">LOOK\nPower Station\n>", statusText: "Mode: Simulation Mode Location: Power Station Date: 3/6/2041", inputKind: "char", acceptsInput: true });
     await expect(page.locator(".movement-compass, .quick-actions")).toHaveCount(0);
     observed.push("busy disables main controls in EN/JA; character input excludes normal command controls");
     await fresh();
-    await post({ type: "transcript", text: ">ABORT\nCommunications Mode\n>", recentText: ">ABORT\nCommunications Mode\n>", statusText: "Mode: Communications Mode", inputKind: "line", acceptsInput: true });
+    await observeCurrent({ text: ">ABORT\nCommunications Mode\n>", recentText: ">ABORT\nCommunications Mode\n>", statusText: "Mode: Communications Mode", inputKind: "line", acceptsInput: true });
     await report("Power Station", 2041, "This simulation is based 10 years hence.\n");
     await expect(prose(english)).toHaveCount(1); await expect(prose(japanese)).toHaveCount(1);
     await expect(page.locator(".location-block strong")).toHaveText("Power Station");
@@ -373,14 +373,14 @@ export async function probePowerStationBoundary(page: Page, testInfo: TestInfo, 
     await hold(qa);
     const qaPresentation = unique(fixture.sessions[0].observations[55].presentation);
     const raw = qaPresentation.lines.map(({ text }) => text).join("\n");
-    await post({ type: "transcript", text: "This simulation is based 10 years hence.\n" + raw, recentText: raw,
-      statusText: "Mode: Simulation Mode Location: Power Station Date: 3/6/2041", inputKind: "line", acceptsInput: true, presentation: qaPresentation }, qa);
-    reports.push({ frame: "noncanonical QA", presentation: qaPresentation });
+    const qaReport = await observeCurrent({ text: "This simulation is based 10 years hence.\n" + raw, recentText: raw,
+      statusText: "Mode: Simulation Mode Location: Power Station Date: 3/6/2041", presentation: qaPresentation }, qa);
+    reports.push({ frame: "noncanonical QA", ...qaReport });
     await expect(page.locator(".location-block strong")).toHaveText("Power Station");
     expect(await qa.locator("body").ariaSnapshot()).not.toContain(japanese);
     observed.push("noncanonical QA never adopts new canonical-only copy");
   }
-  await attachEvidence(testInfo, `power-station-controlled-${scenario}`, JSON.stringify({ provenance: "synthetic controlled wrapper bridge reports only; no VM state/output edits or actual saved-game RESTORE; not natural route evidence", observed, reports }));
+  await attachEvidence(testInfo, `power-station-controlled-${scenario}`, JSON.stringify({ provenance: "controlled DOM and native bridge capture with a live restart; separate from runtime route and saved-game RESTORE evidence", observed, reports }));
   await attachEvidence(testInfo, `power-station-controlled-${scenario}-accessibility`, await page.locator("body").ariaSnapshot(), "text/plain");
   await attachEvidence(testInfo, `power-station-controlled-${scenario}`, await page.screenshot(), "image/png");
 }

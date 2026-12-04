@@ -14,6 +14,7 @@ export type PresentationHistoryEntry = {
   home2041?: string;
   transit2041?: string;
   firstReview?: FirstReviewHistoryScope;
+  originalStory?: boolean;
 };
 
 export type PresentationHistory = PresentationHistoryEntry[];
@@ -84,7 +85,7 @@ export const reconcilePresentationHistory = (
     }
     const preceding = previous.at(-1);
     if (preceding?.id !== review.previousInput.id || preceding.presentation.activeInput?.kind !== review.previousInput.kind
-      || (review.kind !== "success" && (!preceding.firstReview
+      || ((review.kind === "part-ii-quote" || review.kind === "part-ii-line") && (!preceding.firstReview
         || !sameFirstReviewInput(preceding.firstReview.input, review.previousInput)
         || preceding.firstReview.kind !== (review.kind === "part-ii-quote" ? "success" : "part-ii-quote")))) {
       return { history: previous, representable: false };
@@ -121,6 +122,7 @@ export const reconcilePresentationHistory = (
       ...(scope.cinema2041 ? { cinema2041: scope.cinema2041 } : {}),
       ...(scope.home2041 ? { home2041: scope.home2041 } : {}),
       ...(scope.transit2041 ? { transit2041: scope.transit2041 } : {}),
+      ...(scope.originalStory ? { originalStory: true } : {}),
     }],
     representable: true,
   };
@@ -207,15 +209,17 @@ const CINEMA_COPY_ROOMS: Record<string, string> = {
 };
 
 const reviewBlocks = (presentation: BridgePresentation, scope: FirstReviewHistoryScope, locale: Locale) =>
-  projectFirstReview(presentation, scope, locale)?.blocks ?? projectFirstReviewLine(presentation, scope);
+  projectFirstReview(presentation, scope, locale)?.blocks ?? projectFirstReviewLine(presentation, scope, locale);
 
 export const projectPresentationHistory = (
   history: PresentationHistory,
   locale: Locale,
-): Array<{ entryId: string; blocks: StoryPresentationBlock[] }> => history.map((entry) => ({
+  reviewLocale: Locale = locale,
+): Array<{ entryId: string; blocks: StoryPresentationBlock[]; firstReview?: FirstReviewHistoryScope }> => history.map((entry) => ({
   entryId: entry.id,
-  blocks: (entry.firstReview ? reviewBlocks(entry.presentation, entry.firstReview, locale) ?? []
-    : storyPresentation(entry.presentation, locale, entry.home2041, entry.transit2041)
+  ...(entry.firstReview ? { firstReview: entry.firstReview } : {}),
+  blocks: (entry.firstReview ? reviewBlocks(entry.presentation, entry.firstReview, reviewLocale) ?? []
+    : storyPresentation(entry.presentation, entry.originalStory ? "en" : locale, entry.home2041, entry.transit2041)
       ?? fallbackTurnPresentation(entry.presentation)
       ?? []).map((block) => block.contentId?.startsWith("part1.simulation.city-hall.")
       && entry.cityHall2041 !== CITY_HALL_COPY_ROOMS[block.contentId]

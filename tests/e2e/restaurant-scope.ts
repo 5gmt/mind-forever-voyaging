@@ -3,10 +3,10 @@ import type { controlBridgeTranscripts } from "./controlled-bridge";
 
 // Controlled bridge boundary probes after the real route. These are not VM
 // runtime observations or evidence of restoring an actual saved game.
-export async function acceptMealScope(page: Page, testInfo: TestInfo, { hold, post, restart }: Awaited<ReturnType<typeof controlBridgeTranscripts>>) {
+export async function acceptMealScope(page: Page, testInfo: TestInfo, { hold, post, observeCurrent, restart }: Awaited<ReturnType<typeof controlBridgeTranscripts>>) {
   const frame = page.frameLocator('iframe[src="/player.html"]');
   await hold();
-  const report = (text: string, location = "Roy's Pagoda", year = 2041, inputKind = "line", target = frame) => post({ type: "transcript", text, recentText: text, statusText: `Mode: Simulation Mode Location: ${location} Date: 3/10/${year} Time: 1:29pm`, inputKind, acceptsInput: true }, target);
+  const report = (text: string, location = "Roy's Pagoda", year = 2041, inputKind: "line" | "char" = "line", target = frame) => observeCurrent({ text, statusText: `Mode: Simulation Mode Location: ${location} Date: 3/10/${year} Time: 1:29pm`, inputKind, acceptsInput: true }, target);
   const meal = page.locator(".scene-actions").filter({ hasText: /Choose the meal|コマンドを1回送信/ });
   const observed: string[] = [];
   await report(`${"Routine observation.\n".repeat(1200)}>S\nRoy's Pagoda\nThis is a small Chinese restaurant, crowded with students. There is an exit to the north.\n>`);
@@ -44,7 +44,7 @@ export async function acceptMealScope(page: Page, testInfo: TestInfo, { hold, po
   await restart();
   await report("This simulation is based 10 years hence.\n>S\nRoy's Pagoda\n>");
   await expect(meal.getByRole("button")).toBeEnabled();
-  await post({ type: "transcript", text: ">ABORT\nCommunications Mode\n>", recentText: ">ABORT\nCommunications Mode\n>", statusText: "Mode: Communications Mode", inputKind: "line", acceptsInput: true });
+  await observeCurrent({ text: ">ABORT\nCommunications Mode\n>", recentText: ">ABORT\nCommunications Mode\n>", statusText: "Mode: Communications Mode", inputKind: "line", acceptsInput: true });
   await report("This simulation is based 10 years hence.\n>S\nRoy's Pagoda\n>");
   await expect(meal).toHaveCount(0);
   await expect(page.locator(".location-block strong")).toHaveText("Roy's Pagoda");
@@ -59,5 +59,5 @@ export async function acceptMealScope(page: Page, testInfo: TestInfo, { hold, po
   await report("This simulation is based 10 years hence.\n>S\nRoy's Pagoda\n>", "Roy's Pagoda", 2041, "line", qa);
   await expect(meal).toHaveCount(0);
   observed.push("QA active with Roy's/2041/line input excludes meal");
-  await testInfo.attach("restaurant-controlled-scope-probes", { body: JSON.stringify({ provenance: "controlled bridge replay after the natural route, with a live restart and no saved-game RESTORE", observed }), contentType: "application/json" });
+  await testInfo.attach("restaurant-controlled-scope-probes", { body: JSON.stringify({ provenance: "controlled DOM and native bridge capture after the natural route, with a live restart", observed }), contentType: "application/json" });
 }

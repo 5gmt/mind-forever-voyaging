@@ -348,7 +348,7 @@ export async function acceptChurchMilestone(page: Page, controls: "classic" | "g
 // These probes replay wrapper reports after a live restart. Replayed reports
 // are neither canonical routes nor saved-game RESTORE evidence.
 export async function probeChurchBoundary(page: Page, testInfo: TestInfo, scenario: "history" | "input-scope" | "recording") {
-  const { hold, post, restart } = await controlBridgeTranscripts(page);
+  const { hold, post, capture, renderCurrent, observeCurrent, restart } = await controlBridgeTranscripts(page);
   await page.goto("/");
   await page.getByRole("dialog", { name: /A Mind Forever Voyaging/i }).getByRole("button", { name: /^Begin/ }).click();
   await page.getByRole("button", { name: /Begin the original story/i }).click();
@@ -407,11 +407,20 @@ export async function probeChurchBoundary(page: Page, testInfo: TestInfo, scenar
     const current = options.reuseIds ? structuredClone(p) : unique(p);
     const raw = current.lines.map(({ text }) => text).join("\n"), command = current.lines[0].text.replace(/^>/, "");
     await post({ type: "command", command });
-    const payload: Record<string, unknown> = { type: "transcript", text: `${options.prefix ?? ""}${options.history ?? ""}${raw}`, recentText: raw,
-      statusText: options.statusText ?? `Mode: Simulation Mode${options.recording ? " (recording)" : ""} Time: 1:00pm Location: ${options.location ?? "St. Michael's"} Date: 3/6/${options.year ?? 2041}`,
-      inputKind: options.inputKind ?? "line", acceptsInput: options.acceptsInput ?? true, presentation: current };
+    const statusText = options.statusText ?? `Mode: Simulation Mode${options.recording ? " (recording)" : ""} Time: 1:00pm Location: ${options.location ?? "St. Michael's"} Date: 3/6/${options.year ?? 2041}`;
+    const inputKind = options.inputKind === "char" ? "char" : "line";
+    const text = `${options.prefix ?? ""}${options.history ?? ""}${raw}`;
+    const captured = options.reuseIds
+      ? { type: "transcript", text, recentText: raw, statusText, inputKind, acceptsInput: true, presentation: current }
+      : options.omit?.includes("presentation")
+        ? await capture()
+        : await renderCurrent({ text, recentText: raw, statusText: options.omit?.includes("statusText") ? "" : statusText,
+          presentation: current, inputKind, acceptsInput: options.acceptsInput });
+    const payload: Record<string, unknown> = { ...captured, ...(options.inputKind ? { inputKind: options.inputKind } : {}) };
     for (const key of options.omit ?? []) delete payload[key];
-    await post(payload); reports.push({ command, ...payload }); return current;
+    await post(payload);
+    reports.push(payload);
+    return captured.presentation;
   };
   const fresh = async (enter: "present" | "heading" | "none" = "present") => {
     await restart();
@@ -518,7 +527,7 @@ export async function probeChurchBoundary(page: Page, testInfo: TestInfo, scenar
     await fresh(); await post({ type: "command", command: "RESTORE" }); await report(); await both(false);
     await fresh();
     await post({ type: "command", command: "ABORT" });
-    await post({ type: "transcript", text: ">ABORT\nCommunications Mode\n>", recentText: ">ABORT\nCommunications Mode\n>", statusText: "Mode: Communications Mode", inputKind: "line", acceptsInput: true, presentation: unique(make("ABORT", ["Communications Mode", " "])) });
+    await observeCurrent({ text: ">ABORT\nCommunications Mode\n>", recentText: ">ABORT\nCommunications Mode\n>", statusText: "Mode: Communications Mode", inputKind: "line", acceptsInput: true, presentation: unique(make("ABORT", ["Communications Mode", " "])) });
     await report(arrival, { prefix: "This simulation is based 10 years hence.\n" }); await both(false);
     await expect(prose(PRESENCE)).toHaveCount(1);
     await fresh(); await report(arrival, { prefix: "* PART II *\n" }); await both(false); await expect(prose(PRESENCE)).toHaveCount(1);
@@ -533,13 +542,13 @@ export async function probeChurchBoundary(page: Page, testInfo: TestInfo, scenar
     const qaPresentation = unique(arrival);
     const raw = qaPresentation.lines.map(({ text }) => text).join("\n");
     await post({ type: "command", command: "W" }, qa);
-    await post({ type: "transcript", text: "This simulation is based 10 years hence.\n" + raw, recentText: raw,
+    await observeCurrent({ text: "This simulation is based 10 years hence.\n" + raw, recentText: raw,
       statusText: "Mode: Simulation Mode Location: St. Michael's Date: 3/6/2041", inputKind: "line", acceptsInput: true, presentation: qaPresentation }, qa);
     await expect(talk()).toHaveCount(0); await expect(page.locator(".location-block strong")).toHaveText("St. Michael's");
     expect(await qa.locator("body").ariaSnapshot()).not.toContain(presenceJapanese);
     reports.push({ frame: "noncanonical QA", presentation: qaPresentation }); observed.push("active noncanonical QA frame receives no church-specific assistance or Japanese");
   }
-  await attachEvidence(testInfo, `church-controlled-${scenario}`, JSON.stringify({ provenance: "controlled bridge replay with native restart checkpoints, separate from natural route and saved-game RESTORE evidence", observed, reports }));
+  await attachEvidence(testInfo, `church-controlled-${scenario}`, JSON.stringify({ provenance: "controlled DOM and native bridge capture with native restart checkpoints, separate from natural route and saved-game RESTORE evidence", observed, reports }));
   await attachEvidence(testInfo, `church-controlled-${scenario}-accessibility`, await page.locator("body").ariaSnapshot(), "text/plain");
   await attachEvidence(testInfo, `church-controlled-${scenario}`, await page.screenshot(), "image/png");
 }
