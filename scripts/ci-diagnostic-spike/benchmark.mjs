@@ -6,10 +6,10 @@ import { pathToFileURL } from "node:url";
 import { chromium } from "@playwright/test";
 import { packEvidence, restoreEvidence } from "../ci-evidence.mjs";
 import {
-  inspectZipIntegrity,
   packDiagnosticEvidence,
   payloadLimit,
   restoreDiagnosticEvidence,
+  screenZipEocd,
 } from "./evidence.mjs";
 import { createPhaseTracer } from "./trace-tiers.mjs";
 
@@ -366,7 +366,7 @@ export async function benchmarkBrowserTraceTiers(iterations = 3) {
           let zipBytes = 0;
           if (fin.saved) {
             zipBytes = (await stat(tracePath)).size;
-            validEocd = (await inspectZipIntegrity(tracePath)).validEocd;
+            validEocd = (await screenZipEocd(tracePath)).validEocd;
           }
           totalMsList.push(totalMs);
           stopMsList.push(stopMs);

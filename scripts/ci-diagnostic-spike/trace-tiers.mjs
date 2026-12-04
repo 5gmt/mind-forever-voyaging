@@ -1,28 +1,100 @@
 import { writeFile } from "node:fs/promises";
 
 export const maxTier1StateBytes = 256 * 1024;
+export const minTier1StateBytes = 512;
 export const traceModes = new Set(["off", "lite", "screens", "chunk", "phase-restart", "full"]);
 
-function trimOldestHistory(payload, maxBytes) {
-  let json = JSON.stringify(payload, null, 2) + "\n";
+export function enforceTier1StateLimit(payload, maxBytes = maxTier1StateBytes) {
+  if (!Number.isSafeInteger(maxBytes) || maxBytes < minTier1StateBytes) {
+    throw new Error(`Invalid maxBytes for Tier-1 state: ${maxBytes}`);
+  }
+  const serialize = value => JSON.stringify(value, null, 2) + "\n";
+  let json = serialize(payload);
   if (Buffer.byteLength(json) <= maxBytes) return { payload, json };
 
   const trimmed = structuredClone(payload);
+  const omittedFields = new Set(Array.isArray(trimmed.omittedFields) ? trimmed.omittedFields : []);
   trimmed.truncated = true;
-  for (const key of ["readingTrace", "lastInputs", "phaseHistory", "lastCheckpoints"]) {
-    while (Array.isArray(trimmed[key]) && trimmed[key].length > 5 && Buffer.byteLength(json) > maxBytes) {
-      trimmed[key] = trimmed[key].slice(Math.ceil(trimmed[key].length / 2));
-      json = JSON.stringify(trimmed, null, 2) + "\n";
+  trimmed.omittedFields = [...omittedFields];
+
+  const markAndSerialize = () => {
+    trimmed.omittedFields = [...omittedFields];
+    json = serialize(trimmed);
+    return Buffer.byteLength(json) <= maxBytes;
+  };
+
+  // 1) Trim oldest tail arrays first (keep latest state intact).
+  for (const arrayHolder of [
+    [trimmed, "readingTrace"],
+    [trimmed, "lastInputs"],
+    [trimmed, "phaseHistory"],
+    [trimmed, "lastCheckpoints"],
+    [trimmed.domState?.top, "readingTraceTail"],
+    [trimmed.domState?.playerFrame, "readingTraceTail"],
+  ]) {
+    const [obj, key] = arrayHolder;
+    while (obj && Array.isArray(obj[key]) && obj[key].length > 3) {
+      obj[key] = obj[key].slice(Math.ceil(obj[key].length / 2));
+      if (markAndSerialize()) return { payload: trimmed, json };
     }
   }
-  if (Buffer.byteLength(json) > maxBytes && typeof trimmed.errorMessage === "string" && trimmed.errorMessage.length > 4096) {
-    trimmed.errorMessage = trimmed.errorMessage.slice(0, 4096) + "\n...[truncated]";
-    json = JSON.stringify(trimmed, null, 2) + "\n";
+
+  // 2) Truncate long text fields.
+  for (const field of ["errorMessage", "domCaptureError"]) {
+    if (typeof trimmed[field] === "string" && trimmed[field].length > 512) {
+      trimmed[field] = trimmed[field].slice(0, 512) + "\n...[truncated]";
+      if (markAndSerialize()) return { payload: trimmed, json };
+    }
   }
-  return { payload: trimmed, json };
+
+  // 3) Drop large caller-supplied or nested DOM blocks cleanly, recording every omitted key.
+  const coreKeys = new Set([
+    "schema", "capturedAt", "truncated", "omittedFields", "testTitle", "status",
+    "errorMessage", "domCaptureError", "availability", "domState",
+  ]);
+  for (const key of Object.keys(trimmed).filter(k => !coreKeys.has(k)).reverse()) {
+    delete trimmed[key];
+    omittedFields.add(key);
+    if (markAndSerialize()) return { payload: trimmed, json };
+  }
+
+  if (trimmed.domState && typeof trimmed.domState === "object") {
+    for (const key of ["top", "playerFrame"]) {
+      if (trimmed.domState[key] !== undefined && trimmed.domState[key] !== null) {
+        delete trimmed.domState[key];
+        omittedFields.add(`domState.${key}`);
+        if (markAndSerialize()) return { payload: trimmed, json };
+      }
+    }
+    delete trimmed.domState;
+    omittedFields.add("domState");
+    if (markAndSerialize()) return { payload: trimmed, json };
+  }
+
+  // 4) Hard bounded stub guarantee if metadata itself still exceeds maxBytes.
+  const stub = {
+    schema: trimmed.schema ?? "diagnostic-tier1-state-v1",
+    capturedAt: trimmed.capturedAt ?? null,
+    truncated: true,
+    hardCapped: true,
+    maxBytes,
+    testTitle: typeof trimmed.testTitle === "string" ? trimmed.testTitle.slice(0, 120) : null,
+    status: trimmed.status ?? null,
+    omittedCount: omittedFields.size,
+  };
+  json = serialize(stub);
+  if (Buffer.byteLength(json) > maxBytes) {
+    stub.testTitle = null;
+    delete stub.capturedAt;
+    json = JSON.stringify(stub) + "\n";
+  }
+  return { payload: stub, json };
 }
 
 export async function captureTier1FailureState(page, testInfo, extra = {}, { maxBytes = maxTier1StateBytes } = {}) {
+  if (!Number.isSafeInteger(maxBytes) || maxBytes < minTier1StateBytes) {
+    throw new Error(`Invalid maxBytes for Tier-1 state: ${maxBytes}`);
+  }
   let domState = null;
   let domCaptureError = null;
   try {
@@ -63,35 +135,62 @@ export async function captureTier1FailureState(page, testInfo, extra = {}, { max
       const topInfo = pickScrollGeometry(document, "top");
       const frame = document.querySelector('iframe[src="/player.html"]');
       let frameInfo = null;
-      try {
-        if (frame?.contentDocument) frameInfo = pickScrollGeometry(frame.contentDocument, "player-iframe");
-      } catch {
-        frameInfo = { scope: "player-iframe", error: "inaccessible" };
+      let frameStatus = "absent";
+      if (frame) {
+        try {
+          if (frame.contentDocument) {
+            frameInfo = pickScrollGeometry(frame.contentDocument, "player-iframe");
+            frameStatus = "available";
+          } else {
+            frameStatus = "inaccessible";
+          }
+        } catch {
+          frameInfo = { scope: "player-iframe", error: "inaccessible" };
+          frameStatus = "inaccessible";
+        }
       }
       return {
         url: window.location.href,
         viewport: { width: window.innerWidth, height: window.innerHeight },
         top: topInfo,
         playerFrame: frameInfo,
+        frameStatus,
       };
     });
   } catch (error) {
     domCaptureError = String(error);
   }
 
+  const hasRawInput = Object.prototype.hasOwnProperty.call(extra, "rawInputState") ||
+    Object.prototype.hasOwnProperty.call(extra, "inputId");
+  const hasTextGeometry = Object.prototype.hasOwnProperty.call(extra, "textGeometry") ||
+    Object.prototype.hasOwnProperty.call(extra, "reading");
+  const hasReadingTrace = Boolean(domState?.top?.readingTraceTail?.length || domState?.playerFrame?.readingTraceTail?.length);
+
+  const availability = {
+    domState: domState ? "available" : "unavailable",
+    playerFrame: domState?.frameStatus ?? "unavailable",
+    readingTrace: hasReadingTrace ? "available" : "absent",
+    rawInputState: hasRawInput ? "provided" : "unavailable-in-dom-only-probe",
+    textGeometry: hasTextGeometry ? "provided" : "unavailable-in-dom-only-probe",
+  };
+  if (domState && "frameStatus" in domState) delete domState.frameStatus;
+
   const basePayload = {
     schema: "diagnostic-tier1-state-v1",
     capturedAt: new Date().toISOString(),
     truncated: false,
+    omittedFields: [],
     testTitle: testInfo?.title ?? null,
     status: testInfo?.status ?? null,
     errorMessage: testInfo?.error?.message ?? null,
     domCaptureError,
+    availability,
     domState,
     ...extra,
   };
 
-  const { payload, json } = trimOldestHistory(basePayload, maxBytes);
+  const { payload, json } = enforceTier1StateLimit(basePayload, maxBytes);
   const path = testInfo.outputPath("diagnostic-state.json");
   await writeFile(path, json);
   await testInfo.attach("diagnostic-state", { path, contentType: "application/json" });

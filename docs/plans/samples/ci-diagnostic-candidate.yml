@@ -45,6 +45,10 @@ on:
           - tier1+bounded
           - all
         default: tier1-only
+      allow_full_trace:
+        description: 'Explicit owner opt-in required to run tier3-full (default false)'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -62,6 +66,12 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
+      - name: Reject unapproved full-trace trial
+        if: ${{ inputs.trace_tier == 'tier3-full' && !inputs.allow_full_trace }}
+        run: |
+          echo "tier3-full requires explicit allow_full_trace=true owner opt-in" >&2
+          exit 1
+
       - name: Checkout comparison history
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -74,7 +84,7 @@ jobs:
           node-version: '22'
           package-manager-cache: false
 
-      - name: Verify target head and base
+      - name: Verify target head and base at start
         run: node scripts/ci-reviewed-ref.mjs
 
       - name: Set up npm
@@ -84,11 +94,12 @@ jobs:
         run: npm ci
 
       - name: Install Chromium
+        timeout-minutes: 5
         run: npx playwright install --with-deps chromium
 
-      - name: Run targeted diagnostic test
+      - name: Run targeted diagnostic test and pack bounded tiers
         id: diagnostic
-        timeout-minutes: 14
+        timeout-minutes: 12
         env:
           SELECTOR_MODE: ${{ inputs.selector_mode }}
           SELECTOR_VALUE: ${{ inputs.selector_value }}
@@ -97,28 +108,78 @@ jobs:
         run: |
           if [[ "$SELECTOR_MODE" == "group" ]]; then
             node scripts/ci-diagnostic-spike/runner.mjs \
+              --strict-clean \
               --group "$SELECTOR_VALUE" \
               --trace-tier "$TRACE_TIER" \
               --pack-policy "$PACK_POLICY" \
-              --global-timeout-ms 720000 \
+              --triage-total-limit 16777216 \
+              --max-total-payload-bytes 46137344 \
+              --global-timeout-ms 600000 \
               --output ci-diag-results \
               --pack-dir ci-diag-evidence
           else
             node scripts/ci-diagnostic-spike/runner.mjs \
+              --strict-clean \
               --case "$SELECTOR_VALUE" \
               --trace-tier "$TRACE_TIER" \
               --pack-policy "$PACK_POLICY" \
-              --global-timeout-ms 720000 \
+              --triage-total-limit 16777216 \
+              --max-total-payload-bytes 46137344 \
+              --global-timeout-ms 600000 \
               --output ci-diag-results \
               --pack-dir ci-diag-evidence
           fi
 
-      - name: Upload tiered diagnostic bundle (index and bounded parts)
-        if: ${{ !cancelled() && hashFiles('ci-diag-evidence/manifest.json') != '' }}
+      - name: Upload bounded payload 01 (Tier-1 triage isolated first)
+        id: part_01
+        if: ${{ !cancelled() && steps.diagnostic.outputs.part_01 != '' }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: diag-candidate-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ci-diag-evidence/
+          name: ${{ steps.diagnostic.outputs.part_01 }}
+          path: ci-diag-evidence/*-01.bin
           if-no-files-found: error
           compression-level: 0
           retention-days: 1
+
+      - name: Upload bounded payload 02
+        id: part_02
+        if: ${{ !cancelled() && steps.diagnostic.outputs.part_02 != '' }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: ${{ steps.diagnostic.outputs.part_02 }}
+          path: ci-diag-evidence/*-02.bin
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+      - name: Upload bounded payload 03
+        id: part_03
+        if: ${{ !cancelled() && steps.diagnostic.outputs.part_03 != '' }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: ${{ steps.diagnostic.outputs.part_03 }}
+          path: ci-diag-evidence/*-03.bin
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+      - name: Record diagnostic upload receipts
+        id: finalize
+        if: ${{ !cancelled() && steps.diagnostic.outputs.index != '' }}
+        env:
+          UPLOAD_RESULTS: ${{ toJSON(steps) }}
+          BROWSER_OUTCOME: ${{ steps.diagnostic.outcome }}
+        run: node scripts/ci-diagnostic-spike/evidence.mjs finalize ci-diag-evidence
+
+      - name: Upload diagnostic index last (including partial or failed uploads)
+        if: ${{ !cancelled() && steps.diagnostic.outputs.index != '' }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: ${{ steps.diagnostic.outputs.index }}
+          path: ci-diag-evidence/manifest.json
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Verify target head and base at end
+        if: ${{ !cancelled() }}
+        run: node scripts/ci-reviewed-ref.mjs

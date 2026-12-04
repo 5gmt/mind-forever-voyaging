@@ -1,5 +1,5 @@
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -11,7 +11,12 @@ import {
   summarizeInventoryByGroup,
   verifyExactExecutionPlan,
 } from "./selector.mjs";
-import { packDiagnosticEvidence, packPolicies } from "./evidence.mjs";
+import {
+  computeSelectionDigest,
+  packDiagnosticEvidence,
+  packPolicies,
+  triageTotalLimitDefault,
+} from "./evidence.mjs";
 import { evaluateDiagnosticReport } from "./reporter.mjs";
 
 const playwrightCli = resolve("node_modules/@playwright/test/cli.js");
@@ -36,6 +41,7 @@ export function parseRunnerArgs(argv) {
   const opts = {
     listInventory: false,
     dryRun: false,
+    strictClean: process.env.GITHUB_ACTIONS === "true",
     groups: [],
     cases: [],
     output: undefined,
@@ -49,6 +55,8 @@ export function parseRunnerArgs(argv) {
     runAttempt: process.env.GITHUB_RUN_ATTEMPT ?? "1",
     repository: process.env.GITHUB_REPOSITORY ?? "5gmt/mind-forever-voyaging",
     globalTimeoutMs: defaultDiagnosticGlobalTimeoutMs,
+    triageTotalLimit: triageTotalLimitDefault,
+    maxTotalPayloadBytes: null,
   };
   const nextVal = (flag, idx) => {
     if (idx + 1 >= argv.length) throw new Error(`Missing value for ${flag}`);
@@ -58,6 +66,7 @@ export function parseRunnerArgs(argv) {
     const arg = argv[i];
     if (arg === "--list-inventory") opts.listInventory = true;
     else if (arg === "--dry-run") opts.dryRun = true;
+    else if (arg === "--strict-clean") opts.strictClean = true;
     else if (arg === "--group") { opts.groups.push(nextVal(arg, i)); i++; }
     else if (arg === "--case") { opts.cases.push(nextVal(arg, i)); i++; }
     else if (arg === "--output") { opts.output = nextVal(arg, i); i++; }
@@ -76,6 +85,18 @@ export function parseRunnerArgs(argv) {
         throw new Error(`Invalid --global-timeout-ms: ${argv[i + 1]}`);
       }
       i++;
+    } else if (arg === "--triage-total-limit") {
+      opts.triageTotalLimit = Number(nextVal(arg, i));
+      if (!Number.isSafeInteger(opts.triageTotalLimit) || opts.triageTotalLimit < 1024) {
+        throw new Error(`Invalid --triage-total-limit: ${argv[i + 1]}`);
+      }
+      i++;
+    } else if (arg === "--max-total-payload-bytes") {
+      opts.maxTotalPayloadBytes = Number(nextVal(arg, i));
+      if (!Number.isSafeInteger(opts.maxTotalPayloadBytes) || opts.maxTotalPayloadBytes < 1024) {
+        throw new Error(`Invalid --max-total-payload-bytes: ${argv[i + 1]}`);
+      }
+      i++;
     } else {
       throw new Error(`Unknown runner option: ${arg}`);
     }
@@ -86,25 +107,55 @@ export function parseRunnerArgs(argv) {
   return opts;
 }
 
-function resolveGitRef(ref) {
-  return execFileSync("git", ["rev-parse", ref], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+function readLocalGitInfo(requestedBase) {
+  const git = (...args) => execFileSync("git", args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+  const actualHead = git("rev-parse", "HEAD");
+  let base = requestedBase;
+  if (!base) {
+    try { base = git("rev-parse", `origin/${targetBranch}`); }
+    catch { base = git("rev-parse", targetBranch); }
+  }
+  let baseIncluded = false;
+  if (isSha(base)) {
+    try { git("merge-base", "--is-ancestor", base, actualHead); baseIncluded = true; }
+    catch { baseIncluded = false; }
+  }
+  const porcelain = git("status", "--porcelain");
+  return {
+    actualHead,
+    base,
+    baseIncluded,
+    worktreeDirty: porcelain.length > 0,
+  };
 }
 
-export function buildDiagnosticIdentity(opts, selection) {
-  const commit = opts.head ?? resolveGitRef("HEAD");
-  let base = opts.base;
-  if (!base) {
-    try { base = resolveGitRef(`origin/${targetBranch}`); }
-    catch { base = resolveGitRef(targetBranch); }
-  }
+export function buildDiagnosticIdentity(opts, selection, { gitInfo } = {}) {
+  const gitState = gitInfo ?? readLocalGitInfo(opts.base);
+  const actualHead = gitState.actualHead;
+  const commit = opts.head ?? actualHead;
+  const base = opts.base ?? gitState.base;
+
   if (!isSha(commit) || !isSha(base)) throw new Error("Diagnostic runner requires full 40-char head and base SHAs");
+  if (!isSha(actualHead) || commit !== actualHead) {
+    throw new Error(`Checked out HEAD (${actualHead}) differs from requested --head (${commit})`);
+  }
+  if (opts.strictClean && gitState.worktreeDirty) {
+    throw new Error("Strict diagnostic mode rejects dirty git worktree");
+  }
+  if (opts.strictClean && !gitState.baseIncluded) {
+    throw new Error(`Strict diagnostic mode requires base (${base}) to be an ancestor of HEAD (${commit})`);
+  }
+
   const scopeSlug = selection.mode === "group" && selection.selectedGroups.length === 1
     ? selection.selectedGroups[0]
     : `${selection.mode}-${selection.selectedIds.length}cases`;
+  const selectionDigest = computeSelectionDigest(selection.selectedIds);
   return {
     repository: opts.repository,
     commit,
     base,
+    baseIncluded: Boolean(gitState.baseIncluded),
+    worktreeDirty: Boolean(gitState.worktreeDirty),
     runId: String(opts.runId),
     runAttempt: String(opts.runAttempt),
     scope: scopeSlug,
@@ -112,6 +163,8 @@ export function buildDiagnosticIdentity(opts, selection) {
     selectedGroups: selection.selectedGroups,
     selectedCases: selection.selectedCases,
     selectedIds: selection.selectedIds,
+    selectionCount: selection.selectedIds.length,
+    selectionDigest,
     traceTier: opts.traceTier,
     mode: "diagnostic-only",
     acceptanceEligible: false,
@@ -197,6 +250,10 @@ export default {
   let report = null;
   let evaluation = null;
   try {
+    // Re-verify exact selection directly on the generated wrapper config before executing tests.
+    const wrapperInventory = listInventory({ configPath: wrapperConfig, filters: filterArgs });
+    verifyExactExecutionPlan(selection.selectedTests, wrapperInventory);
+
     const env = {
       ...process.env,
       CI_DIAGNOSTIC_REPORT: reportPath,
@@ -228,12 +285,23 @@ export default {
     packed = await packDiagnosticEvidence(outputDir, opts.packDir, identity, {
       policy: opts.packPolicy,
       traceTier: opts.traceTier,
+      triageTotalLimit: opts.triageTotalLimit,
+      maxTotalPayloadBytes: opts.maxTotalPayloadBytes,
     });
+    if (process.env.GITHUB_OUTPUT) {
+      const outLines = packed.parts.map((p, idx) => `part_${String(idx + 1).padStart(2, "0")}=${p.name}`);
+      outLines.push(`index=diag-${identity.scope}-${identity.runId}-${identity.runAttempt}-index`);
+      appendFileSync(process.env.GITHUB_OUTPUT, outLines.join("\n") + "\n");
+    }
   }
 
-  const ok = exitStatus === 0 && evaluation?.verdict === "diagnostic-passed" && (!packed || packed.packComplete);
+  const executionOk = exitStatus === 0 && evaluation?.verdict === "diagnostic-passed";
+  const packOk = !packed || (packed.packComplete && packed.errors.length === 0);
+  const ok = executionOk && packOk;
   return {
     ok,
+    executionOk,
+    packOk,
     exitStatus: ok ? 0 : (exitStatus || 1),
     diagnosticOnly: true,
     acceptanceEligible: false,
@@ -244,12 +312,13 @@ export default {
     packed: packed ? {
       packDir: resolve(opts.packDir),
       policy: packed.policy,
+      executionVerdict: packed.executionVerdict,
       packComplete: packed.packComplete,
       truncated: packed.truncated,
       totals: packed.totals,
       tierSummary: packed.tierSummary,
       parts: packed.parts.map(part => ({ name: part.name, tier: part.tier, size: part.size })),
-      zipWarnings: packed.zipWarnings,
+      eocdWarnings: packed.eocdWarnings,
       errors: packed.errors,
     } : null,
   };

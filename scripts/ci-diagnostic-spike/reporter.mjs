@@ -1,3 +1,6 @@
+// Diagnostic-only Playwright reporter.
+// Maps Playwright runtime `test.id` + `projectName` (`${test.id}:${project}`) to match the exact
+// `${spec.id}:${test.projectName}` identity produced by `scripts/ci-e2e.mjs` and `selector.mjs`.
 import { appendFileSync, mkdirSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, relative, resolve } from "node:path";
 import { groupForFile } from "../ci-e2e.mjs";
@@ -29,6 +32,12 @@ export function evaluateDiagnosticReport(report) {
   if (report.schema !== diagnosticReportSchema) reasons.push(`Unexpected diagnostic report schema: ${report.schema}`);
   if (report.mode !== "diagnostic-only") reasons.push(`Expected mode=diagnostic-only, got ${report.mode}`);
   if (report.acceptanceEligible !== false) reasons.push("Diagnostic report must declare acceptanceEligible=false");
+  if (!report.identity || typeof report.identity !== "object") {
+    reasons.push("Missing diagnostic report identity");
+  } else {
+    if (report.identity.mode !== "diagnostic-only") reasons.push(`Identity mode must be diagnostic-only, got ${report.identity.mode}`);
+    if (report.identity.acceptanceEligible !== false) reasons.push("Identity must declare acceptanceEligible=false");
+  }
 
   const expectedIds = (report.expected ?? []).map(test => test.id);
   const results = report.results ?? [];
@@ -39,7 +48,11 @@ export function evaluateDiagnosticReport(report) {
   if (new Set(resultIds).size !== resultIds.length) reasons.push("Duplicate result diagnostic IDs");
 
   const selectedIds = report.identity?.selectedIds;
-  if (Array.isArray(selectedIds) && selectedIds.length) {
+  if (!Array.isArray(selectedIds) || !selectedIds.length) {
+    reasons.push("Missing non-empty identity.selectedIds");
+  } else if (new Set(selectedIds).size !== selectedIds.length || selectedIds.some(id => typeof id !== "string" || !id)) {
+    reasons.push("Invalid or duplicate identity.selectedIds");
+  } else {
     const missingFromExpected = selectedIds.filter(id => !expectedIds.includes(id));
     const unexpectedInExpected = expectedIds.filter(id => !selectedIds.includes(id));
     if (missingFromExpected.length) reasons.push(`Selected IDs missing from run: ${missingFromExpected.join(", ")}`);
@@ -53,6 +66,9 @@ export function evaluateDiagnosticReport(report) {
 
   for (const result of results) {
     if (result.retry !== 0) reasons.push(`Retry is disallowed in diagnostic runs (${result.id}: retry=${result.retry})`);
+    if (result.expectedStatus !== "passed") {
+      reasons.push(`Case ${result.id} expectedStatus=${result.expectedStatus} (xfail/skip annotations disallowed)`);
+    }
     if (result.status !== "passed") reasons.push(`Case ${result.id} status=${result.status}`);
   }
   if (Array.isArray(report.errors) && report.errors.length) {
@@ -61,9 +77,13 @@ export function evaluateDiagnosticReport(report) {
   if (report.status !== "passed") reasons.push(`Overall Playwright run status=${report.status}`);
 
   const hasTimedOut = report.status === "timedout" || results.some(result => result.status === "timedOut");
-  const hasIncomplete = !expectedIds.length || missingResults.length > 0 || unexpectedResults.length > 0 ||
-    report.status === "interrupted" || (Array.isArray(selectedIds) && expectedIds.length !== selectedIds.length);
-  const completeExecution = !hasIncomplete && reasons.every(reason => !reason.startsWith("Missing") && !reason.startsWith("Unexpected") && !reason.startsWith("Selected IDs"));
+  const hasIncomplete = !expectedIds.length || !Array.isArray(selectedIds) || !selectedIds.length ||
+    missingResults.length > 0 || unexpectedResults.length > 0 ||
+    report.status === "interrupted" || expectedIds.length !== selectedIds.length ||
+    reasons.some(reason => reason.startsWith("Selected IDs") || reason.startsWith("Unselected IDs"));
+  const completeExecution = !hasIncomplete && reasons.every(reason =>
+    !reason.startsWith("Missing") && !reason.startsWith("Unexpected") &&
+    !reason.startsWith("Selected IDs") && !reason.startsWith("Unselected IDs"));
 
   let verdict = "diagnostic-passed";
   if (reasons.length) {
@@ -136,6 +156,7 @@ export default class DiagnosticEvidenceReporter {
       file: expected?.file ?? "",
       project: expected?.project ?? project,
       group: expected?.group ?? "remaining",
+      expectedStatus: test.expectedStatus,
       status: result.status,
       retry: result.retry,
       durationMs: result.duration,

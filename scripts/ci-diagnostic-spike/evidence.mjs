@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { createReadStream, createWriteStream } from "node:fs";
-import { copyFile, lstat, mkdir, open, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
+import { appendFile, copyFile, lstat, mkdir, open, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
@@ -12,7 +12,9 @@ import { evaluateDiagnosticReport } from "./reporter.mjs";
 
 export const diagnosticEvidenceSchema = "diagnostic-tiered-v1";
 export const payloadLimit = 192 * 1024 * 1024;
-export const triagePartLimit = 16 * 1024 * 1024;
+export const triageTotalLimitDefault = 16 * 1024 * 1024;
+export const triageTotalLimitMax = 16 * 1024 * 1024;
+export const maxPartHeaderBytes = 2048;
 export const archiveLimit = 256 * 1024 * 1024;
 export const indexLimit = 16 * 1024 * 1024;
 export const maxParts = 9;
@@ -27,7 +29,22 @@ export const packPolicies = new Set(["tier1-only", "tier1+bounded", "all"]);
 const identityKeys = ["repository", "commit", "base", "runId", "runAttempt", "scope", "mode", "acceptanceEligible"];
 const shaPattern = /^[a-f0-9]{64}$/;
 
-class PartLimitError extends Error {}
+class BudgetLimitError extends Error {
+  constructor(reason, message) {
+    super(message);
+    this.reason = reason;
+  }
+}
+
+export function computeSelectionDigest(selectedIds) {
+  if (!Array.isArray(selectedIds) || !selectedIds.length ||
+      new Set(selectedIds).size !== selectedIds.length ||
+      selectedIds.some(id => typeof id !== "string" || !id.trim())) {
+    throw new Error("Diagnostic identity requires non-empty unique selectedIds");
+  }
+  const canonical = JSON.stringify([...selectedIds].sort());
+  return createHash("sha256").update(canonical).digest("hex");
+}
 
 export function validateDiagnosticIdentity(identity) {
   if (!identity || typeof identity !== "object") throw new Error("Missing diagnostic identity");
@@ -41,14 +58,71 @@ export function validateDiagnosticIdentity(identity) {
   }
   if (identity.mode !== "diagnostic-only") throw new Error("Diagnostic evidence must set mode=diagnostic-only");
   if (identity.acceptanceEligible !== false) throw new Error("Diagnostic evidence must set acceptanceEligible=false");
+  const digest = computeSelectionDigest(identity.selectedIds);
+  if (identity.selectionDigest !== undefined && identity.selectionDigest !== digest) {
+    throw new Error("Diagnostic identity selectionDigest mismatch");
+  }
 }
 
-export function classifyDiagnosticTier(path, { traceTier = "tier3-full" } = {}) {
+export function buildPartHeaderIdentity(identity) {
+  const selectionDigest = computeSelectionDigest(identity.selectedIds);
+  return {
+    repository: identity.repository,
+    commit: identity.commit,
+    base: identity.base,
+    runId: identity.runId,
+    runAttempt: identity.runAttempt,
+    scope: identity.scope,
+    ...(typeof identity.selectorMode === "string" ? { selectorMode: identity.selectorMode } : {}),
+    ...(typeof identity.traceTier === "string" ? { traceTier: identity.traceTier } : {}),
+    mode: "diagnostic-only",
+    acceptanceEligible: false,
+    localExecution: Boolean(identity.localExecution),
+    selectionCount: identity.selectedIds.length,
+    selectionDigest,
+  };
+}
+
+export function collectFailedTriageContext(report) {
+  const failedCaseDirs = new Set();
+  const failedTriageAttachments = new Set();
+  for (const result of report?.results ?? []) {
+    const failed = result?.status !== "passed" || (result?.expectedStatus && result.expectedStatus !== "passed");
+    if (!failed) continue;
+    for (const attachment of result.attachments ?? []) {
+      const attPath = attachment?.path;
+      if (typeof attPath !== "string" || !attPath) continue;
+      const slash = attPath.indexOf("/");
+      if (slash > 0) failedCaseDirs.add(attPath.slice(0, slash));
+      const name = String(attachment?.name ?? "");
+      if (/(?:test-failed-|runtime-observations|diagnostic-state|failure-state|accessibility|error-context|screenshot)/i.test(name) ||
+          /(?:^|\/)(?:test-failed-[^/]+\.(?:json|png|txt)|[^/]+-runtime-observations\.json|diagnostic-state\.json|error-context\.md)$/i.test(attPath)) {
+        failedTriageAttachments.add(attPath);
+      }
+    }
+  }
+  return { failedCaseDirs, failedTriageAttachments };
+}
+
+export function classifyDiagnosticTier(path, {
+  traceTier = "tier3-full",
+  failedCaseDirs = new Set(),
+  failedTriageAttachments = new Set(),
+} = {}) {
   if (/^(?:ci-diagnostic-provenance|ci-diagnostic-report|ci-provenance|ci-test-report|\.last-run)\.json$/.test(path)) {
     return "tier1-triage";
   }
-  if (/(?:^|\/)(?:error-context\.md|test-failed-.*\.png|(?:diagnostic-state|failure-state|reading-trace).*\.json|transit-prefix.*\.json|(?:last|failure)-[^/]+\.(?:json|png|txt))$/.test(path)) {
+  if (/(?:^|\/)(?:error-context\.md|test-failed-[^/]+\.(?:png|json|txt)|(?:diagnostic-state|failure-state|reading-trace)[^/]*\.json|(?:transit-prefix|[^/]+-runtime-observations)[^/]*\.json|(?:last|failure)-[^/]+\.(?:json|png|txt))$/.test(path)) {
     return "tier1-triage";
+  }
+  if (failedTriageAttachments.has(path)) {
+    return "tier1-triage";
+  }
+  const slash = path.indexOf("/");
+  if (slash > 0 && failedCaseDirs.has(path.slice(0, slash))) {
+    if (/(?:^|\/)[^/]+-accessibility\.txt$/.test(path) || /(?:^|\/)[^/]+-runtime-observations\.json$/.test(path)) {
+      return "tier1-triage";
+    }
   }
   if (/(?:^|\/)(?:trace-(?:lite|screens|chunk|phase|bounded)|bounded-trace|phase-trace)\.zip$/.test(path)) {
     return "tier2-bounded-trace";
@@ -75,10 +149,12 @@ export function shouldCompressPath(path) {
   return !/\.(?:zip|png|webm|jpe?g|webp|gz|br|zst)$/i.test(path);
 }
 
-export async function inspectZipIntegrity(filePath) {
+// Screening check for ZIP End of Central Directory (EOCD) and Central Directory bounds.
+// Explicitly NOT a substitute for full ZIP entry CRC-32 verification.
+export async function screenZipEocd(filePath) {
   const info = await lstat(filePath);
   if (info.size < 22) {
-    return { checked: true, validEocd: false, entryCount: null, note: "File smaller than minimum 22-byte ZIP EOCD" };
+    return { screeningOnly: true, fullCrcVerified: false, validEocd: false, entryCount: null, note: "File smaller than minimum 22-byte ZIP EOCD" };
   }
   const tailSize = Math.min(info.size, 65557);
   const offsetFromStart = info.size - tailSize;
@@ -98,13 +174,19 @@ export async function inspectZipIntegrity(filePath) {
         const cdOffset = buffer.readUInt32LE(i + 16);
         const eocdAbsoluteOffset = offsetFromStart + i;
         if (cdOffset + cdSize <= eocdAbsoluteOffset) {
-          return { checked: true, validEocd: true, entryCount, note: null };
+          return { screeningOnly: true, fullCrcVerified: false, validEocd: true, entryCount, note: null };
         }
-        return { checked: true, validEocd: false, entryCount, note: "ZIP central directory bounds exceed file EOCD offset" };
+        return { screeningOnly: true, fullCrcVerified: false, validEocd: false, entryCount, note: "ZIP central directory bounds exceed file EOCD offset" };
       }
     }
   }
-  return { checked: true, validEocd: false, entryCount: null, note: "Missing ZIP End of Central Directory (likely truncated during teardown)" };
+  return {
+    screeningOnly: true,
+    fullCrcVerified: false,
+    validEocd: false,
+    entryCount: null,
+    note: "Missing ZIP End of Central Directory (likely truncated during teardown)",
+  };
 }
 
 async function digestFile(path) {
@@ -119,18 +201,17 @@ async function digestFile(path) {
   return { sha256: hash.digest("hex"), size };
 }
 
-async function inventorySource(root, { sub = "", traceTier = "tier3-full" } = {}) {
+async function listSourceFiles(root, sub = "") {
   const files = [];
   for (const dirent of (await readdir(join(root, sub), { withFileTypes: true })).sort((a, b) => a.name.localeCompare(b.name))) {
     const relPath = safePath(sub ? `${sub}/${dirent.name}` : dirent.name);
     const absPath = join(root, relPath);
     if (dirent.isDirectory()) {
-      files.push(...await inventorySource(root, { sub: relPath, traceTier }));
+      files.push(...await listSourceFiles(root, relPath));
     } else if (dirent.isFile()) {
       const digest = await digestFile(absPath);
-      const tier = classifyDiagnosticTier(relPath, { traceTier });
-      const zipIntegrity = /\.zip$/i.test(relPath) ? await inspectZipIntegrity(absPath) : undefined;
-      files.push({ path: relPath, tier, ...digest, ...(zipIntegrity ? { zipIntegrity } : {}) });
+      const eocdScreening = /\.zip$/i.test(relPath) ? await screenZipEocd(absPath) : undefined;
+      files.push({ path: relPath, ...digest, ...(eocdScreening ? { eocdScreening } : {}) });
     } else {
       throw new Error(`Unsupported diagnostic evidence entry: ${relPath}`);
     }
@@ -192,16 +273,25 @@ export async function packDiagnosticEvidence(source, dest, identity, {
   policy = "tier1+bounded",
   traceTier: explicitTraceTier,
   limit = payloadLimit,
-  triageLimit = triagePartLimit,
+  triageTotalLimit = triageTotalLimitDefault,
+  maxTotalPayloadBytes = null,
   partCount = maxParts,
 } = {}) {
   validateDiagnosticIdentity(identity);
   if (!packPolicies.has(policy)) throw new Error(`Unsupported diagnostic pack policy: ${policy}`);
   if (!Number.isSafeInteger(limit) || limit < 1024 || limit > payloadLimit ||
-      !Number.isSafeInteger(triageLimit) || triageLimit < 1024 || triageLimit > payloadLimit ||
+      !Number.isSafeInteger(triageTotalLimit) || triageTotalLimit < 1024 || triageTotalLimit > triageTotalLimitMax ||
       !Number.isInteger(partCount) || partCount < 1 || partCount > maxParts) {
     throw new Error("Invalid diagnostic packing limits");
   }
+  if (maxTotalPayloadBytes !== null && (!Number.isSafeInteger(maxTotalPayloadBytes) || maxTotalPayloadBytes < 1024 || maxTotalPayloadBytes > partCount * limit)) {
+    throw new Error("Invalid maxTotalPayloadBytes limit");
+  }
+
+  const normalizedIdentity = {
+    ...identity,
+    selectionDigest: computeSelectionDigest(identity.selectedIds),
+  };
 
   source = resolve(source);
   dest = resolve(dest);
@@ -214,15 +304,22 @@ export async function packDiagnosticEvidence(source, dest, identity, {
     acceptanceEligible: false,
     partial: true,
     policy,
-    traceTier: explicitTraceTier ?? "tier3-full",
-    identity,
+    traceTier: explicitTraceTier ?? normalizedIdentity.traceTier ?? "tier3-full",
+    limits: {
+      partLimit: limit,
+      triageTotalLimit,
+      maxTotalPayloadBytes,
+      maxParts: partCount,
+    },
+    identity: normalizedIdentity,
+    executionVerdict: "unknown",
     packComplete: false,
     testComplete: false,
     uploadComplete: false,
     truncated: false,
     errors: [],
     missing: [],
-    zipWarnings: [],
+    eocdWarnings: [],
     report: null,
     diagnosticEvaluation: null,
     entries: [],
@@ -246,12 +343,23 @@ export async function packDiagnosticEvidence(source, dest, identity, {
     await saveDiagnosticIndex(dest, manifest);
 
     let provenanceLoaded = false;
-    let detectedTraceTier = explicitTraceTier ?? "tier3-full";
+    let detectedTraceTier = explicitTraceTier ?? normalizedIdentity.traceTier ?? "tier3-full";
     for (const provPath of ["ci-diagnostic-provenance.json", "ci-provenance.json"]) {
       try {
         const prov = JSON.parse(await readFile(join(source, provPath), "utf8"));
         for (const key of ["repository", "commit", "base", "runId", "runAttempt"]) {
-          if (prov[key] !== identity[key]) throw new Error(`Provenance mismatch in ${provPath}: ${key}`);
+          if (prov[key] !== normalizedIdentity[key]) throw new Error(`Provenance mismatch in ${provPath}: ${key}`);
+        }
+        if (provPath === "ci-diagnostic-provenance.json") {
+          for (const key of ["scope", "mode", "acceptanceEligible"]) {
+            if (prov[key] !== normalizedIdentity[key]) throw new Error(`Provenance mismatch in ${provPath}: ${key}`);
+          }
+          if (Array.isArray(prov.selectedIds) && computeSelectionDigest(prov.selectedIds) !== normalizedIdentity.selectionDigest) {
+            throw new Error(`Provenance mismatch in ${provPath}: selectedIds`);
+          }
+          if (normalizedIdentity.traceTier && prov.traceTier && prov.traceTier !== normalizedIdentity.traceTier) {
+            throw new Error(`Provenance mismatch in ${provPath}: traceTier`);
+          }
         }
         if (!explicitTraceTier && typeof prov.traceTier === "string" && prov.traceTier) {
           detectedTraceTier = prov.traceTier;
@@ -265,23 +373,55 @@ export async function packDiagnosticEvidence(source, dest, identity, {
     if (!provenanceLoaded) manifest.errors.push("Missing provenance file (ci-diagnostic-provenance.json or ci-provenance.json)");
     manifest.traceTier = detectedTraceTier;
 
-    const allFiles = await inventorySource(source, { traceTier: detectedTraceTier });
-    for (const file of allFiles) {
-      if (file.zipIntegrity && !file.zipIntegrity.validEocd) {
-        manifest.zipWarnings.push({ path: file.path, size: file.size, note: file.zipIntegrity.note });
-      }
-    }
-
+    let reportLoaded = false;
     let reportFile = "ci-diagnostic-report.json";
     try {
       manifest.report = JSON.parse(await readFile(join(source, reportFile), "utf8"));
       manifest.diagnosticEvaluation = evaluateDiagnosticReport(manifest.report);
+      manifest.executionVerdict = manifest.diagnosticEvaluation.verdict;
+      if (manifest.report.mode !== "diagnostic-only" || manifest.report.acceptanceEligible !== false) {
+        manifest.errors.push("Diagnostic report failed non-acceptance assertion");
+      }
+      if (manifest.report.identity) {
+        for (const key of ["repository", "commit", "base", "runId", "runAttempt", "scope"]) {
+          if (manifest.report.identity[key] && manifest.report.identity[key] !== normalizedIdentity[key]) {
+            manifest.errors.push(`Report identity mismatch: ${key}`);
+          }
+        }
+        if (Array.isArray(manifest.report.identity.selectedIds) &&
+            computeSelectionDigest(manifest.report.identity.selectedIds) !== normalizedIdentity.selectionDigest) {
+          manifest.errors.push("Report identity mismatch: selectedIds");
+        }
+        if (manifest.report.identity.traceTier && manifest.report.identity.traceTier !== detectedTraceTier) {
+          manifest.errors.push("Report identity mismatch: traceTier");
+        }
+      }
+      reportLoaded = true;
     } catch {
       try {
         reportFile = "ci-test-report.json";
         manifest.report = JSON.parse(await readFile(join(source, reportFile), "utf8"));
+        manifest.executionVerdict = manifest.report?.status ?? "unknown";
+        reportLoaded = true;
       } catch (error) {
         manifest.errors.push(`Missing or unreadable diagnostic test report: ${error}`);
+      }
+    }
+
+    const rawFiles = await listSourceFiles(source);
+    const { failedCaseDirs, failedTriageAttachments } = collectFailedTriageContext(manifest.report);
+    const allFiles = rawFiles.map(file => ({
+      ...file,
+      tier: classifyDiagnosticTier(file.path, {
+        traceTier: detectedTraceTier,
+        failedCaseDirs,
+        failedTriageAttachments,
+      }),
+    }));
+
+    for (const file of allFiles) {
+      if (file.eocdScreening && !file.eocdScreening.validEocd) {
+        manifest.eocdWarnings.push({ path: file.path, size: file.size, note: file.eocdScreening.note });
       }
     }
 
@@ -311,7 +451,6 @@ export async function packDiagnosticEvidence(source, dest, identity, {
       }
     }
 
-    // Sort selected entries deterministically by strict tier priority, then path.
     selectedEntries.sort((a, b) => {
       const tierDiff = tierOrder.indexOf(a.tier) - tierOrder.indexOf(b.tier);
       return tierDiff !== 0 ? tierDiff : a.path.localeCompare(b.path);
@@ -324,6 +463,9 @@ export async function packDiagnosticEvidence(source, dest, identity, {
 
     const completedObjects = new Set();
     let overflowError = null;
+    let tier1BytesPacked = 0;
+    let totalBytesPacked = 0;
+
     for (const entry of unique.values()) {
       const compress = shouldCompressPath(entry.path);
       const encoding = compress ? "gzip" : "identity";
@@ -335,7 +477,7 @@ export async function packDiagnosticEvidence(source, dest, identity, {
         encoding,
         slices: [],
       };
-      const tierLimit = entry.tier === "tier1-triage" ? triageLimit : limit;
+      const tierLimit = entry.tier === "tier1-triage" ? Math.min(limit, triageTotalLimit) : limit;
       const input = createReadStream(join(source, entry.path));
       const payloadStream = compress ? input.pipe(createGzip()) : input;
       if (compress) input.on("error", error => payloadStream.destroy(error));
@@ -353,11 +495,30 @@ export async function packDiagnosticEvidence(source, dest, identity, {
             if (!handle || part.size >= tierLimit || part.tier !== entry.tier) {
               await finishPart();
               if (manifest.parts.length >= partCount) {
-                throw new PartLimitError(`Diagnostic evidence exceeds ${partCount} payload parts while packing ${entry.path}`);
+                throw new BudgetLimitError("truncated-part-limit", `Diagnostic evidence exceeds ${partCount} payload parts while packing ${entry.path}`);
               }
               const number = String(manifest.parts.length + 1).padStart(2, "0");
               const slug = tierSlugs[entry.tier];
-              const name = `diag-${identity.scope}-${identity.runId}-${identity.runAttempt}-${slug}-${number}`;
+              const name = `diag-${normalizedIdentity.scope}-${normalizedIdentity.runId}-${normalizedIdentity.runAttempt}-${slug}-${number}`;
+              const header = Buffer.from(JSON.stringify({
+                schema: diagnosticEvidenceSchema,
+                mode: "diagnostic-only",
+                acceptanceEligible: false,
+                identity: buildPartHeaderIdentity(normalizedIdentity),
+                tier: entry.tier,
+                part: name,
+              }) + "\n");
+              if (header.length > maxPartHeaderBytes) {
+                throw new Error(`Diagnostic part header exceeds fixed ${maxPartHeaderBytes}-byte bound (${header.length} bytes)`);
+              }
+              if (header.length >= tierLimit) throw new Error("Diagnostic part limit smaller than header");
+              if (entry.tier === "tier1-triage" && tier1BytesPacked + header.length > triageTotalLimit) {
+                throw new BudgetLimitError("truncated-triage-limit", `Tier-1 triage exceeds ${triageTotalLimit}-byte total limit while packing ${entry.path}`);
+              }
+              if (maxTotalPayloadBytes !== null && totalBytesPacked + header.length > maxTotalPayloadBytes) {
+                throw new BudgetLimitError("truncated-budget-limit", `Diagnostic payload exceeds ${maxTotalPayloadBytes}-byte total budget while packing ${entry.path}`);
+              }
+
               part = {
                 name,
                 file: `${name}.bin`,
@@ -368,24 +529,36 @@ export async function packDiagnosticEvidence(source, dest, identity, {
               };
               handle = await open(join(dest, part.file), "wx");
               manifest.parts.push(part);
-              const header = Buffer.from(JSON.stringify({
-                schema: diagnosticEvidenceSchema,
-                mode: "diagnostic-only",
-                acceptanceEligible: false,
-                identity,
-                tier: entry.tier,
-                part: name,
-              }) + "\n");
-              if (header.length >= tierLimit) throw new Error("Diagnostic part limit smaller than header");
               await handle.writeFile(header);
               part.size = header.length;
+              totalBytesPacked += header.length;
+              if (entry.tier === "tier1-triage") tier1BytesPacked += header.length;
             }
-            const length = Math.min(chunk.length - offset, tierLimit - part.size);
+
+            let maxChunk = tierLimit - part.size;
+            if (entry.tier === "tier1-triage") {
+              const tier1Remaining = triageTotalLimit - tier1BytesPacked;
+              if (tier1Remaining <= 0) {
+                throw new BudgetLimitError("truncated-triage-limit", `Tier-1 triage exceeds ${triageTotalLimit}-byte total limit while packing ${entry.path}`);
+              }
+              maxChunk = Math.min(maxChunk, tier1Remaining);
+            }
+            if (maxTotalPayloadBytes !== null) {
+              const budgetRemaining = maxTotalPayloadBytes - totalBytesPacked;
+              if (budgetRemaining <= 0) {
+                throw new BudgetLimitError("truncated-budget-limit", `Diagnostic payload exceeds ${maxTotalPayloadBytes}-byte total budget while packing ${entry.path}`);
+              }
+              maxChunk = Math.min(maxChunk, budgetRemaining);
+            }
+
+            const length = Math.min(chunk.length - offset, maxChunk);
             await handle.writeFile(chunk.subarray(offset, offset + length));
             const last = object.slices.at(-1);
             if (last?.part === part.name) last.length += length;
             else object.slices.push({ part: part.name, offset: part.size, length });
             part.size += length;
+            totalBytesPacked += length;
+            if (entry.tier === "tier1-triage") tier1BytesPacked += length;
             offset += length;
           }
         }
@@ -395,7 +568,7 @@ export async function packDiagnosticEvidence(source, dest, identity, {
         manifest.objects.push(object);
         completedObjects.add(object.id);
       } catch (error) {
-        if (error instanceof PartLimitError) {
+        if (error instanceof BudgetLimitError) {
           overflowError = error;
           manifest.truncated = true;
           manifest.errors.push(error.message);
@@ -419,7 +592,7 @@ export async function packDiagnosticEvidence(source, dest, identity, {
           tier: entry.tier,
           size: entry.size,
           sha256: entry.sha256,
-          reason: overflowError ? "truncated-part-limit" : "pack-incomplete",
+          reason: overflowError?.reason ?? "pack-incomplete",
         });
       }
     }
@@ -436,9 +609,10 @@ export async function packDiagnosticEvidence(source, dest, identity, {
       omittedFiles: manifest.omitted.length,
       omittedBytes: manifest.omitted.reduce((n, e) => n + e.size, 0),
     };
-    manifest.packComplete = !overflowError;
+    manifest.packComplete = !overflowError && provenanceLoaded && reportLoaded && manifest.missing.length === 0 && manifest.errors.length === 0;
   } catch (error) {
     manifest.errors.push(String(error));
+    manifest.packComplete = false;
   } finally {
     await finishPart();
     await saveDiagnosticIndex(dest, manifest);
@@ -448,11 +622,14 @@ export async function packDiagnosticEvidence(source, dest, identity, {
 
 export function diagnosticEvidenceStatus(manifest) {
   const uploaded = manifest.parts.filter(part => part.uploaded === true).length;
-  const verdict = manifest.diagnosticEvaluation?.verdict ?? "unknown";
+  const verdict = manifest.executionVerdict ?? manifest.diagnosticEvaluation?.verdict ?? "unknown";
   return `mode=diagnostic-only; acceptanceEligible=false; verdict=${verdict}; packing=${manifest.packComplete ? "complete" : manifest.truncated ? "truncated" : "incomplete"}; payload uploads=${uploaded}/${manifest.parts.length}`;
 }
 
-export async function recordDiagnosticUploads(dir, manifest, results) {
+export async function recordDiagnosticUploads(dir, manifest, results, { browserOutcome } = {}) {
+  if (browserOutcome && browserOutcome !== "success") {
+    manifest.browserOutcome = browserOutcome;
+  }
   for (const [i, part] of manifest.parts.entries()) {
     const step = results[`part_${String(i + 1).padStart(2, "0")}`];
     const id = step?.outputs?.["artifact-id"];
@@ -464,25 +641,26 @@ export async function recordDiagnosticUploads(dir, manifest, results) {
   manifest.uploadComplete = manifest.packComplete &&
     (manifest.parts.length === 0 || manifest.parts.every(part => part.uploaded === true));
   await saveDiagnosticIndex(dir, manifest);
-  if (!manifest.uploadComplete || manifest.errors.length) {
+  if (!manifest.uploadComplete || !manifest.packComplete || manifest.errors.length) {
     throw new Error(`Diagnostic evidence incomplete: ${diagnosticEvidenceStatus(manifest)}. ${manifest.errors.join("; ")}`);
   }
 }
 
-async function diagnosticPayloadStart(path, part, identity) {
+async function diagnosticPayloadStart(path, part, manifestIdentity) {
   const file = await open(path, "r");
   try {
-    const header = Buffer.alloc(Math.min(part.size, 4096));
+    const header = Buffer.alloc(Math.min(part.size, maxPartHeaderBytes));
     const { bytesRead } = await file.read(header, 0, header.length, 0);
     const end = header.subarray(0, bytesRead).indexOf(10);
-    if (end < 0) throw new Error(`Missing diagnostic payload header: ${part.name}`);
+    if (end < 0) throw new Error(`Missing or oversized diagnostic payload header (>${maxPartHeaderBytes} bytes): ${part.name}`);
     const parsed = JSON.parse(header.subarray(0, end).toString("utf8"));
+    const expectedHeaderIdentity = buildPartHeaderIdentity(manifestIdentity);
     if (parsed.schema !== diagnosticEvidenceSchema ||
         parsed.mode !== "diagnostic-only" ||
         parsed.acceptanceEligible !== false ||
         parsed.part !== part.name ||
         parsed.tier !== part.tier ||
-        !isDeepStrictEqual(parsed.identity, identity)) {
+        !isDeepStrictEqual(parsed.identity, expectedHeaderIdentity)) {
       throw new Error(`Diagnostic payload header mismatch: ${part.name}`);
     }
     return end + 1;
@@ -519,6 +697,15 @@ export async function restoreDiagnosticEvidence(indexPath, partsDir, output, exp
     if (!isDeepStrictEqual(manifest.identity?.[key], expected[key])) {
       throw new Error(`Diagnostic identity mismatch: ${key}`);
     }
+  }
+  if (computeSelectionDigest(manifest.identity?.selectedIds) !== computeSelectionDigest(expected.selectedIds)) {
+    throw new Error("Diagnostic identity mismatch: selectedIds");
+  }
+  if (expected.traceTier && manifest.identity?.traceTier && manifest.identity.traceTier !== expected.traceTier) {
+    throw new Error("Diagnostic identity mismatch: traceTier");
+  }
+  if (!requireUploadReceipts && manifest.identity?.localExecution !== true) {
+    throw new Error("Local unuploaded restore bypass is disallowed for non-local/CI evidence bundles");
   }
 
   const uniqueDiagnosticInventory = (items, key, label) => {
@@ -677,8 +864,9 @@ export async function restoreDiagnosticEvidence(indexPath, partsDir, output, exp
     omittedCount: (manifest.omitted ?? []).length,
     missingCount: (manifest.missing ?? []).length,
     truncated: Boolean(manifest.truncated),
-    zipWarnings: manifest.zipWarnings ?? [],
+    eocdWarnings: manifest.eocdWarnings ?? [],
     bundleStatus: {
+      executionVerdict: manifest.executionVerdict,
       packComplete: manifest.packComplete,
       testComplete: manifest.testComplete,
       uploadComplete: manifest.uploadComplete,
@@ -694,27 +882,76 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const [command, ...rest] = process.argv.slice(2);
   if (command === "pack") {
     const [source, dest, identityPath, ...opts] = rest;
-    if (!source || !dest || !identityPath) throw new Error("Usage: evidence.mjs pack SOURCE DEST IDENTITY_JSON [--policy tier1-only|tier1+bounded|all]");
+    if (!source || !dest || !identityPath) {
+      throw new Error("Usage: evidence.mjs pack SOURCE DEST IDENTITY_JSON [--policy tier1-only|tier1+bounded|all] [--trace-tier TIER] [--triage-total-limit BYTES] [--max-total-payload-bytes BYTES]");
+    }
     let policy = "tier1+bounded";
+    let traceTier;
+    let triageTotalLimit = triageTotalLimitDefault;
+    let maxTotalPayloadBytes = null;
     for (let i = 0; i < opts.length; i++) {
       if (opts[i] === "--policy" && opts[i + 1]) policy = opts[++i];
+      else if (opts[i] === "--trace-tier" && opts[i + 1]) traceTier = opts[++i];
+      else if (opts[i] === "--triage-total-limit" && opts[i + 1]) triageTotalLimit = Number(opts[++i]);
+      else if (opts[i] === "--max-total-payload-bytes" && opts[i + 1]) maxTotalPayloadBytes = Number(opts[++i]);
       else throw new Error(`Unknown pack option: ${opts[i]}`);
     }
     const identity = JSON.parse(await readFile(identityPath, "utf8"));
-    const manifest = await packDiagnosticEvidence(source, dest, identity, { policy });
+    const manifest = await packDiagnosticEvidence(source, dest, identity, {
+      policy,
+      traceTier,
+      triageTotalLimit,
+      maxTotalPayloadBytes,
+    });
+    if (process.env.GITHUB_OUTPUT) {
+      const outLines = manifest.parts.map((p, idx) => `part_${String(idx + 1).padStart(2, "0")}=${p.name}`);
+      outLines.push(`index=diag-${manifest.identity.scope}-${manifest.identity.runId}-${manifest.identity.runAttempt}-index`);
+      await appendFile(process.env.GITHUB_OUTPUT, outLines.join("\n") + "\n");
+    }
     console.log(JSON.stringify({
       diagnostic: true,
       acceptanceEligible: false,
       partial: manifest.partial,
       policy: manifest.policy,
+      executionVerdict: manifest.executionVerdict,
       packComplete: manifest.packComplete,
       truncated: manifest.truncated,
       totals: manifest.totals,
       tierSummary: manifest.tierSummary,
       parts: manifest.parts.map(p => ({ name: p.name, tier: p.tier, size: p.size })),
-      zipWarnings: manifest.zipWarnings,
+      eocdWarnings: manifest.eocdWarnings,
       errors: manifest.errors,
     }, null, 2));
+    if (!manifest.packComplete || manifest.errors.length > 0) process.exitCode = 1;
+  } else if (command === "finalize") {
+    const [dir] = rest;
+    if (!dir) throw new Error("Usage: evidence.mjs finalize PACK_DIR");
+    const manifestPath = resolve(dir, "manifest.json");
+    const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
+    const uploadResults = process.env.UPLOAD_RESULTS ? JSON.parse(process.env.UPLOAD_RESULTS) : {};
+    try {
+      await recordDiagnosticUploads(resolve(dir), manifest, uploadResults, {
+        browserOutcome: process.env.BROWSER_OUTCOME,
+      });
+    } finally {
+      const status = diagnosticEvidenceStatus(manifest);
+      console.log(`Diagnostic evidence status: ${status}`);
+      if (process.env.GITHUB_STEP_SUMMARY) {
+        const totals = manifest.totals ?? {};
+        const lines = [
+          `### Diagnostic Evidence: ${manifest.identity?.scope ?? "unknown"} (NOT Full Acceptance)`,
+          "",
+          status,
+          "",
+          `Files: packed ${totals.packedFiles ?? 0}/${totals.observedFiles ?? 0}, omitted ${totals.omittedFiles ?? 0}.`,
+          `Payload bytes: ${totals.payloadBytes ?? 0}, parts: ${(manifest.parts ?? []).length}, retention: 1 day.`,
+          "",
+          ...(manifest.errors ?? []).map(error => `- ${String(error).replaceAll("\n", " ")}`),
+          "",
+        ];
+        await appendFile(process.env.GITHUB_STEP_SUMMARY, lines.join("\n"));
+      }
+    }
   } else if (command === "restore") {
     const [index, partsDir, output, identityPath, ...opts] = rest;
     if (!index || !partsDir || !output || !identityPath) {
@@ -733,6 +970,6 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     const res = await restoreDiagnosticEvidence(index, partsDir, output, identity, { tiers, paths, requireUploadReceipts });
     console.log(JSON.stringify(res, null, 2));
   } else {
-    throw new Error("Usage: evidence.mjs <pack|restore> ...");
+    throw new Error("Usage: evidence.mjs <pack|finalize|restore> ...");
   }
 }
