@@ -74,7 +74,7 @@ reporter は期待集合と実結果を照合し、skip、retry、timeout、canc
 
 各 artifact は固定した短い安全な名前の一ファイルだけを、固定版 upload-artifact・compression-level 0 で輸送する。D2/D3 はこの条件で overhead の上界を説明・試験し、1 MiB 予約を正当化できなければ送信せず、profile を縮める。実 API サイズ・digest・全 ZIP CRC は M1 で独立確認する。予約を置くだけで remote 輸送を検証済みとは扱わない。
 
-packer の maxParts と upload slot を同じ値3にし、生成可能な全 part を一対一で送る。`*-01.bin` のような glob は禁止する（tier ごとに同じ suffix が存在し得る）。manifest に記録した exact path と artifact 名を outputs へ渡し、隣の tier、余分なファイル、未送信 part、重複を拒否する。
+packer の maxParts と upload slot を同じ値3にし、生成可能な全 part を一対一で送る。試作の番号は全 tier 共通の連番であり、現行の命名だけで tier 混載が起きるとは判断しない。本実装では追加の防御として `*-01.bin` のような glob を使わず、manifest に記録した exact path と artifact 名を outputs へ渡す。余分なファイル、命名変更による混載、未送信 part、重複を拒否する。
 
 容量不足は明示的な非成功とし、`omitted-by-policy` と `truncated-budget`、missing、capture error を区別する。identity と最小限の検証用 metadata の容量を先に確保する。収まる Tier-1 だけを救出する場合も、その partial manifest と upload の合計を事前に検査する。破損 identity を salvage の名目で信用しない。pack 後の制限だけで生成時 ENOSPC が解決したとは扱わない。
 
