@@ -119,7 +119,7 @@ node scripts/ci-e2e.mjs church
 
 ## 診断実行の厳密選択と同一性（CI D1）
 
-診断実行は局所的な再検証と失敗原因の切り分けのための機構であり、全群を選択した場合でも正式 Full CI や `scripts/ci-readiness.mjs` の受入へ昇格しない（`mode: "diagnostic-only"`、`acceptanceEligible: false`）。D1（[#147](https://github.com/5gmt/mind-forever-voyaging/issues/147)）では対象選択・共通 identity・reporter・local CLI runner を提供し、診断用 pack/restore（D2）と手動 remote workflow（D3）、実 runner 計測（M1）は後続段階として分離している。
+診断実行は局所的な再検証と失敗原因の切り分けのための機構であり、全群を選択した場合でも正式 Full CI や `scripts/ci-readiness.mjs` の受入へ昇格しない（`mode: "diagnostic-only"`、`acceptanceEligible: false`）。D1（[#147](https://github.com/5gmt/mind-forever-voyaging/issues/147)）では対象選択・共通 identity・reporter・local CLI runner を提供し、D2（[#148](https://github.com/5gmt/mind-forever-voyaging/issues/148)）で小容量 Tier-1 診断証拠の pack/finalize/restore を追加した。手動 remote workflow（D3）と実 runner 計測（M1）は後続段階として分離している。
 
 ```sh
 # 現行 Playwright inventory と群サマリーの一覧
@@ -128,14 +128,36 @@ node scripts/ci-diagnostic/runner.mjs --list-inventory
 node scripts/ci-diagnostic/runner.mjs --case 'player-startup.spec.ts::<title>::chromium' --allow-dirty --dry-run
 # 対象を指定したローカル診断実行（新しい --output 先を指定、traceTier=tier1/tier2-lite/tier2-screens）
 node scripts/ci-diagnostic/runner.mjs --group church --trace-tier tier1 --allow-dirty --output /tmp/amfv-diag-out
-# zero-dependency CI 制御試験と実 Playwright プロトコル確認
+# zero-dependency CI 制御試験と実 Playwright プロトコル / 失敗証拠確認
 node --test tests/ci/*.test.mjs
 node scripts/check-ci-diagnostic.mjs
+node scripts/check-ci-diagnostic-evidence.mjs
 ```
 
 - **厳密な対象選択**: `scripts/ci-diagnostic/selector.mjs` は実行時の `playwright test --list --reporter=json` から `${spec.id}:${projectName}` と `file::title::project`、既存群 `groups` を解決し、固定件数を前提にしない。未知、曖昧、空、重複、group/case の重複選択、前後空白・制御文字を拒否し、元 config と一時 wrapper config の双方で直前に同一 ID 集合を再照合する。引数は argv 配列で渡し、shell 展開や remote での任意 `--config`・CLI 由来値の上書き（`--run-id` / `--run-attempt` / `--repository` / `--workflow-ref` / `--workflow-path`、不一致 `--head`/`--base`）・`--group`・複数 `--case` を許さない。
 - **共通 identity と偽装防止**: `scripts/ci-diagnostic/identity.mjs` は 21 項目すべて（`schema: "ci-diagnostic-identity-v1"`、repository / head / base / actualCheckout / baseIncluded / worktreeDirty / dirtyOptIn / `executionType` / runId / runAttempt / workflowRef / workflowPath / selectorMode / `selectedIds` / `selectionCount` / `selectionDigest`（ソート済み ID 配列 JSON の UTF-8 SHA-256）/ `traceTier` / `packPolicy`）を厳格に型検証し、D2 向けに 2 KiB 上限の固定長ヘッダー射影（`buildPartHeaderIdentity`）を提供する。`traceTier` は単一入力で `packPolicy` を決定し（`tier1`→`tier1-only`、`tier2-lite` / `tier2-screens`→`tier1+bounded`）、独立 `--pack-policy` 指定は拒否する。remote 実行は信頼できる Actions 環境変数（`GITHUB_WORKFLOW_REF` / `GITHUB_REF` / `GITHUB_SHA` / `GITHUB_REPOSITORY` / `GITHUB_RUN_ID` / `GITHUB_RUN_ATTEMPT` / `REVIEWED_HEAD` / `REVIEWED_BASE`）と `origin` URL 一致へ厳格に束縛し、clean checkout・`actualCheckout === head === currentHead`・`currentBase === base`・`baseIncluded === true`・`workflow_dispatch`・通常 CI 以外の workflow path、さらに共通 identity / 2 KiB part header 双方での初期 remote profile（`tier1`・`selectorMode: "case"`・`selectionCount: 1`）を強制する。local の dirty 実行は `--allow-dirty` と provenance 記録を必須とし remote 偽装を許さない。復元・検証時の期待 identity はダウンロード済み artifact 外から独立に与える。
 - **診断 reporter と非昇格**: `scripts/ci-diagnostic/reporter.mjs` は `ci-diagnostic-report.json` と `ci-diagnostic-provenance.json` のみを厳格に読み込み、壊れた診断ファイルを旧 Full の `ci-test-report.json` / `ci-provenance.json` へ fallback しない。`expected` / `results` / `selectedIds` および各ケースの `id === formatCaseId(specId, project)`・`group === groupForFile(file)`・`expected`↔`results` メタデータの一致、`expectedStatus === "passed"`、`retry === 0`、errors 空を必須とし、skip・retry・timeout・cancel・expected failure・途中終了・JSON 型不正・確定済み `outcomes.test` / `verdict` の矛盾を失敗にする。また `reportPhase`（`provisional` / `finalized`）を区別し、`provisional` が `diagnostic-passed` を名乗ることを禁止したうえで、`outcomes` に `exitStatus` / `signal` / `refCheck` / `refCheckError` / `test` / `pack` / `upload` を分離記録して runner 終了後に確定状態と verdict を永続化し、正式 `completeReport`・`evaluateRun`・`restoreEvidence` とは互換にしない。
+
+## 小容量 Tier-1 診断証拠の pack / restore（CI D2）
+
+D2（[#148](https://github.com/5gmt/mind-forever-voyaging/issues/148)）は本番 `scripts/ci-evidence.mjs` と独立した zero-dependency の診断証拠モジュール群（`scripts/ci-diagnostic/evidence.mjs`・`zip.mjs`・`state-capture.mjs`）であり、正式 Full の証拠削減・生成中 ENOSPC 解消・remote 輸送の実検証済み主張は含まない（D3/M1 は後続段階）。
+
+```sh
+# 診断証拠の pack（D1 の expected identity JSON を指定、正確な part_01..03 / index path を出力）
+node scripts/ci-diagnostic/evidence.mjs pack SOURCE_DIR PACK_DIR expected-identity.json
+# upload receipts とブラウザ結果の確定（test/pack/upload 失敗時は非 zero 終了）
+node scripts/ci-diagnostic/evidence.mjs finalize PACK_DIR --expected-identity expected-identity.json --upload-results receipts.json --browser-outcome failure
+# remote 復元（独立 expected identity + 外部 API metadata + ZIP digest / 実 CRC-32 検証が必須）
+node scripts/ci-diagnostic/evidence.mjs restore --expected-identity expected-identity.json --zips-dir ZIPS_DIR --api-metadata api-artifacts.json --output NEW_OUT_DIR [--tier tier1-triage] [--path exact/path]
+# local 未アップロード復元（remote identity には使用不可）
+node scripts/ci-diagnostic/evidence.mjs restore --expected-identity local-expected-identity.json --index PACK_DIR/manifest.json --parts-dir PACK_DIR --allow-local-unuploaded --output NEW_OUT_DIR [--tier tier1-triage] [--path exact/path]
+```
+
+- **R4 producer 認識と 4-tier 分類**: `scripts/ci-diagnostic/evidence.mjs` は既存の `ci-diagnostic-provenance.json` / `ci-diagnostic-report.json`・`error-context.md`・`test-failed-*.{json,png,txt}`・失敗ケースの `*-runtime-observations.json`・`*-accessibility.txt`・関連 checkpoint・`diagnostic-state*.json` と Playwright の hashed attachment copy を内容 SHA-256 で重複排除し、元パスとコピー先の双方へ復元する。`.zip` / `.webm` は決して `tier1-triage` へ混載しない。`traceTier` の単一選択のみから packing policy を決定し、`tier1` は `tier1-only`、`tier2-lite` / `tier2-screens` は `tier1+bounded` に限る（`tier3-full` / `chunk` / `restart` / `all` / legacy Full import は対象外）。
+- **有界・best-effort 状態補助**: `scripts/ci-diagnostic/state-capture.mjs` は 256 KiB ハード上限とタイムアウト保護を持ち、欠損・trimmed・`omitted-budget`・`timeout` を `availability` / `omittedFields` に明記して元の assertion failure や timeout を決して上書きしない。既存 E2E 全体への hook は導入していない。
+- **初期 remote profile の予算・exact outputs**: payload は Tier-1 合計 16 MiB、全 payload 合計 44 MiB、最終 index 1 MiB（receipts・errors 込み）、最大 3 payload + 1 index とし、固定版 `upload-artifact`・`compression-level: 0`・単一短名ファイルの outer STORE ZIP 上界（1 artifact あたり 1 MiB 以内を `justifyOuterZipOverhead` で検査、最大 4 MiB 予約）を含めて予約総量 49 MiB 以下・実 ZIP 総量 50 MiB 未満を upload 前と receipt 追加後の双方で強制する。`buildDiagnosticUploadOutputs` は glob を使わない正確なファイル名・パスを出力する。超過時は `omitted-by-policy`・`truncated-budget`・`missing-on-disk`・`capture-error` を区別し、identity / 検証 metadata / Tier-1 救出情報を優先保持して明示的な非成功とする。
+- **Receipt、EOCD 対 CRC-32、復元境界**: index 自身は自己の receipt を埋め込まず（`receiptEmbedded: false`）、その ZIP は API metadata と実 CRC-32 で外部検証する。`scripts/ci-diagnostic/zip.mjs` の `screenZipEocd`（`screeningOnly: true, fullCrcVerified: false`）と `verifyZipCrc` / `verifyAndExtractSingleFileZip`（`zlib.crc32` による全 entry CRC-32 検証）を明確に区別する。remote 復元では `--allow-local-unuploaded` や `manifest.identity` 書き換えによる local bypass、artifact 配下の expected identity、path traversal / symlink、未参照・重複 byte range、別 run/attempt を拒否し、失敗時は新規作成先のみを削除して既存ディレクトリには `EEXIST` で触れない。後続 upload 失敗時も intact な Tier-1 単独復元は `partial: true`・`acceptanceEligible: false` で許可し、元失敗を隠さない。
+
 
 ## 受入証拠が必要な実行
 
