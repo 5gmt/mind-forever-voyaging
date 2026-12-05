@@ -117,6 +117,26 @@ node scripts/ci-e2e.mjs church
 # 従来の npm run test:e2e は全件を実行する。
 ```
 
+## 診断実行の厳密選択と同一性（CI D1）
+
+診断実行は局所的な再検証と失敗原因の切り分けのための機構であり、全群を選択した場合でも正式 Full CI や `scripts/ci-readiness.mjs` の受入へ昇格しない（`mode: "diagnostic-only"`、`acceptanceEligible: false`）。D1（[#147](https://github.com/5gmt/mind-forever-voyaging/issues/147)）では対象選択・共通 identity・reporter・local CLI runner を提供し、診断用 pack/restore（D2）と手動 remote workflow（D3）、実 runner 計測（M1）は後続段階として分離している。
+
+```sh
+# 現行 Playwright inventory と群サマリーの一覧
+node scripts/ci-diagnostic/runner.mjs --list-inventory
+# 対象選択と identity 解決の dry-run（dirty ローカル作業時は --allow-dirty が必須）
+node scripts/ci-diagnostic/runner.mjs --case 'player-startup.spec.ts::<title>::chromium' --allow-dirty --dry-run
+# 対象を指定したローカル診断実行（新しい --output 先を指定、traceTier=tier1/tier2-lite/tier2-screens）
+node scripts/ci-diagnostic/runner.mjs --group church --trace-tier tier1 --allow-dirty --output /tmp/amfv-diag-out
+# zero-dependency CI 制御試験と実 Playwright プロトコル確認
+node --test tests/ci/*.test.mjs
+node scripts/check-ci-diagnostic.mjs
+```
+
+- **厳密な対象選択**: `scripts/ci-diagnostic/selector.mjs` は実行時の `playwright test --list --reporter=json` から `${spec.id}:${projectName}` と `file::title::project`、既存群 `groups` を解決し、固定件数を前提にしない。未知、曖昧、空、重複、group/case の重複選択、前後空白・制御文字を拒否し、元 config と一時 wrapper config の双方で直前に同一 ID 集合を再照合する。引数は argv 配列で渡し、shell 展開や remote での任意 `--config` を許さない。
+- **共通 identity と偽装防止**: `scripts/ci-diagnostic/identity.mjs` は 21 項目すべて（`schema: "ci-diagnostic-identity-v1"`、repository / head / base / actualCheckout / baseIncluded / worktreeDirty / dirtyOptIn / `executionType` / runId / runAttempt / workflowRef / workflowPath / selectorMode / `selectedIds` / `selectionCount` / `selectionDigest`（ソート済み ID 配列 JSON の UTF-8 SHA-256）/ `traceTier` / `packPolicy`）を厳格に型検証し、D2 向けに 2 KiB 上限の固定長ヘッダー射影（`buildPartHeaderIdentity`）を提供する。`traceTier` は単一入力で `packPolicy` を決定し（`tier1`→`tier1-only`、`tier2-lite` / `tier2-screens`→`tier1+bounded`）、独立 `--pack-policy` 指定は拒否する。remote 実行は clean checkout・`actualCheckout === head === currentHead`・`currentBase === base`・`baseIncluded === true`・`workflow_dispatch`・通常 CI 以外の workflow path を要求し、local の dirty 実行は `--allow-dirty` と provenance 記録を必須とし remote 偽装を許さない。復元・検証時の期待 identity はダウンロード済み artifact 外から独立に与える。
+- **診断 reporter と非昇格**: `scripts/ci-diagnostic/reporter.mjs` は `ci-diagnostic-report.json` と `ci-diagnostic-provenance.json` のみを厳格に読み込み、壊れた診断ファイルを旧 Full の `ci-test-report.json` / `ci-provenance.json` へ fallback しない。`expected` / `results` / `selectedIds` の一致、`expectedStatus === "passed"`、`retry === 0`、errors 空を必須とし、skip・retry・timeout・cancel・expected failure・途中終了・JSON 型不正を失敗にする。また `outcomes` で `exitStatus` / `test` / `pack` / `upload` を分離して記録し、正式 `completeReport`・`evaluateRun`・`restoreEvidence` とは互換にしない。
+
 ## 受入証拠が必要な実行
 
 通常のPR /pushではbrowserを実行せず、artifactも保存しない。
