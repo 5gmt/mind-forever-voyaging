@@ -183,6 +183,104 @@ export function assertValidRemoteWorkflowPath(workflowPath, label = "workflowPat
   return workflowPath;
 }
 
+const githubWorkflowRefPattern = /^([\w.-]+\/[\w.-]+)\/(\.github\/workflows\/[A-Za-z0-9._-]+\.ya?ml)@(refs\/heads\/[^\s@]+)$/;
+
+export function parseGitHubWorkflowRef(workflowRefEnv) {
+  assertSafeToken(workflowRefEnv, "GITHUB_WORKFLOW_REF");
+  const match = githubWorkflowRefPattern.exec(workflowRefEnv);
+  if (!match) {
+    throw new Error(
+      `Invalid GITHUB_WORKFLOW_REF: expected <owner>/<repo>/.github/workflows/<file>.yml@refs/heads/<branch>, got ${workflowRefEnv}`,
+    );
+  }
+  const [, repository, workflowPath, workflowRef] = match;
+  if (!repositoryPattern.test(repository)) {
+    throw new Error(`Invalid repository in GITHUB_WORKFLOW_REF: ${repository}`);
+  }
+  assertValidRemoteWorkflowPath(workflowPath, "GITHUB_WORKFLOW_REF workflowPath");
+  assertValidWorkflowRef(workflowRef, "GITHUB_WORKFLOW_REF workflowRef");
+  return { repository, workflowPath, workflowRef };
+}
+
+export function extractGitHubActionsContext(env = process.env) {
+  if (env?.GITHUB_ACTIONS !== "true") {
+    throw new Error("Remote diagnostic context requires GITHUB_ACTIONS=true");
+  }
+  if (env.GITHUB_EVENT_NAME !== "workflow_dispatch") {
+    throw new Error(`Remote diagnostic context requires GITHUB_EVENT_NAME=workflow_dispatch (got ${String(env.GITHUB_EVENT_NAME)})`);
+  }
+  const repository = env.GITHUB_REPOSITORY;
+  if (typeof repository !== "string" || !repositoryPattern.test(repository)) {
+    throw new Error(`Invalid GITHUB_REPOSITORY in remote context: ${String(repository)}`);
+  }
+  const githubSha = env.GITHUB_SHA;
+  const reviewedHead = env.REVIEWED_HEAD;
+  const reviewedBase = env.REVIEWED_BASE;
+  assertStrictSha(githubSha, "GITHUB_SHA");
+  assertStrictSha(reviewedHead, "REVIEWED_HEAD");
+  assertStrictSha(reviewedBase, "REVIEWED_BASE");
+  if (reviewedHead !== githubSha) {
+    throw new Error(`REVIEWED_HEAD (${reviewedHead}) does not match GITHUB_SHA (${githubSha})`);
+  }
+  const workflowRef = assertValidWorkflowRef(env.GITHUB_REF, "GITHUB_REF");
+  const parsedWorkflowRef = parseGitHubWorkflowRef(env.GITHUB_WORKFLOW_REF);
+  if (parsedWorkflowRef.repository !== repository) {
+    throw new Error(
+      `GITHUB_WORKFLOW_REF repository (${parsedWorkflowRef.repository}) does not match GITHUB_REPOSITORY (${repository})`,
+    );
+  }
+  if (parsedWorkflowRef.workflowRef !== workflowRef) {
+    throw new Error(
+      `GITHUB_WORKFLOW_REF ref (${parsedWorkflowRef.workflowRef}) does not match GITHUB_REF (${workflowRef})`,
+    );
+  }
+  if (env.DIAGNOSTIC_WORKFLOW_PATH !== undefined && env.DIAGNOSTIC_WORKFLOW_PATH !== parsedWorkflowRef.workflowPath) {
+    throw new Error(
+      `DIAGNOSTIC_WORKFLOW_PATH (${String(env.DIAGNOSTIC_WORKFLOW_PATH)}) does not match GITHUB_WORKFLOW_REF (${parsedWorkflowRef.workflowPath})`,
+    );
+  }
+  const runId = env.GITHUB_RUN_ID;
+  const runAttempt = env.GITHUB_RUN_ATTEMPT;
+  if (typeof runId !== "string" || !remoteRunIdPattern.test(runId)) {
+    throw new Error(`Invalid GITHUB_RUN_ID in remote context: ${String(runId)}`);
+  }
+  if (typeof runAttempt !== "string" || !runAttemptPattern.test(runAttempt)) {
+    throw new Error(`Invalid GITHUB_RUN_ATTEMPT in remote context: ${String(runAttempt)}`);
+  }
+  return {
+    event: "workflow_dispatch",
+    repository,
+    githubSha,
+    reviewedHead,
+    reviewedBase,
+    workflowRef,
+    workflowPath: parsedWorkflowRef.workflowPath,
+    runId,
+    runAttempt,
+  };
+}
+
+export function assertOriginMatchesRepository(originUrl, repository, { allowLocalRemote = false } = {}) {
+  assertSafeToken(originUrl, "originUrl");
+  if (typeof repository !== "string" || !repositoryPattern.test(repository)) {
+    throw new Error(`Invalid repository for origin check: ${String(repository)}`);
+  }
+  const allowedRemoteUrls = new Set([
+    `https://github.com/${repository}`,
+    `https://github.com/${repository}.git`,
+    `git@github.com:${repository}.git`,
+    `ssh://git@github.com/${repository}.git`,
+  ]);
+  if (allowedRemoteUrls.has(originUrl)) {
+    return originUrl;
+  }
+  const hasNetworkOrScheme = /^(?:[a-z][a-z0-9+.-]*:\/\/|git@)/i.test(originUrl);
+  if (allowLocalRemote && !hasNetworkOrScheme) {
+    return originUrl;
+  }
+  throw new Error(`Git origin (${originUrl}) does not match expected repository ${repository}`);
+}
+
 function validateCommonIdentityFields(identity, label) {
   if (identity.schema !== diagnosticIdentitySchema) {
     throw new Error(`${label}.schema must equal ${diagnosticIdentitySchema}`);
@@ -233,6 +331,15 @@ function validateCommonIdentityFields(identity, label) {
     }
     if (identity.baseIncluded !== true) {
       throw new Error(`${label}: remote diagnostic execution requires baseIncluded=true`);
+    }
+    if (!tierSpec.remoteAllowed) {
+      throw new Error(`${label}: remote diagnostic execution initially allows only tier1 (got ${identity.traceTier})`);
+    }
+    if (identity.selectorMode !== "case") {
+      throw new Error(`${label}: remote diagnostic execution initially allows only single-case selectorMode (got ${identity.selectorMode})`);
+    }
+    if (identity.selectionCount !== 1) {
+      throw new Error(`${label}: remote diagnostic execution initially requires selectionCount=1 (got ${String(identity.selectionCount)})`);
     }
     if (typeof identity.runId !== "string" || !remoteRunIdPattern.test(identity.runId)) {
       throw new Error(`${label}.runId for remote execution must be a positive numeric string`);
@@ -491,35 +598,63 @@ export function assertDiagnosticRemoteRef({
   assertValidRemoteWorkflowPath(workflowPath, "workflowPath");
 }
 
-export function verifyRemoteGitRef({ env = process.env, cwd = process.cwd(), head, base, workflowRef, workflowPath } = {}) {
-  const effectiveHead = head ?? env.REVIEWED_HEAD ?? env.GITHUB_SHA;
-  const effectiveBase = base ?? env.REVIEWED_BASE;
-  const effectiveWorkflowRef = workflowRef ?? env.GITHUB_REF;
-  const effectiveWorkflowPath = workflowPath ?? env.DIAGNOSTIC_WORKFLOW_PATH;
-  assertStrictSha(effectiveHead, "head");
-  assertStrictSha(effectiveBase, "base");
-  assertValidWorkflowRef(effectiveWorkflowRef, "workflowRef");
-  assertValidRemoteWorkflowPath(effectiveWorkflowPath, "workflowPath");
+export function verifyRemoteGitRef({
+  env = process.env,
+  cwd = process.cwd(),
+  head,
+  base,
+  repository,
+  runId,
+  runAttempt,
+  workflowRef,
+  workflowPath,
+  allowLocalRemote = false,
+} = {}) {
+  const actions = extractGitHubActionsContext(env);
+  if (head !== undefined && head !== actions.reviewedHead) {
+    throw new Error(`Requested remote head (${String(head)}) does not match Actions context (${actions.reviewedHead})`);
+  }
+  if (base !== undefined && base !== actions.reviewedBase) {
+    throw new Error(`Requested remote base (${String(base)}) does not match Actions context (${actions.reviewedBase})`);
+  }
+  if (repository !== undefined && repository !== actions.repository) {
+    throw new Error(`Requested repository (${String(repository)}) does not match Actions context (${actions.repository})`);
+  }
+  if (runId !== undefined && String(runId) !== actions.runId) {
+    throw new Error(`Requested runId (${String(runId)}) does not match Actions context (${actions.runId})`);
+  }
+  if (runAttempt !== undefined && String(runAttempt) !== actions.runAttempt) {
+    throw new Error(`Requested runAttempt (${String(runAttempt)}) does not match Actions context (${actions.runAttempt})`);
+  }
+  if (workflowRef !== undefined && workflowRef !== actions.workflowRef) {
+    throw new Error(`Requested workflowRef (${String(workflowRef)}) does not match Actions context (${actions.workflowRef})`);
+  }
+  if (workflowPath !== undefined && workflowPath !== actions.workflowPath) {
+    throw new Error(`Requested workflowPath (${String(workflowPath)}) does not match Actions context (${actions.workflowPath})`);
+  }
 
   const git = (...args) =>
     execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+  const originUrl = git("remote", "get-url", "origin");
+  assertOriginMatchesRepository(originUrl, actions.repository, { allowLocalRemote });
+
   const remoteSha = ref => git("ls-remote", "--exit-code", "origin", ref).split(/\s+/)[0];
-  const gitState = inspectGitState({ cwd, requestedBase: effectiveBase });
+  const gitState = inspectGitState({ cwd, requestedBase: actions.reviewedBase });
 
   assertDiagnosticRemoteRef({
-    event: env.GITHUB_EVENT_NAME,
-    head: effectiveHead,
-    base: effectiveBase,
+    event: actions.event,
+    head: actions.reviewedHead,
+    base: actions.reviewedBase,
     actualCheckout: gitState.actualHead,
-    currentHead: remoteSha(effectiveWorkflowRef),
+    currentHead: remoteSha(actions.workflowRef),
     currentBase: remoteSha(`refs/heads/${targetBranch}`),
     baseIncluded: gitState.baseIncluded,
     worktreeDirty: gitState.worktreeDirty,
-    workflowRef: effectiveWorkflowRef,
-    workflowPath: effectiveWorkflowPath,
+    workflowRef: actions.workflowRef,
+    workflowPath: actions.workflowPath,
   });
 
-  return gitState;
+  return { ...gitState, actions };
 }
 
 export function generateLocalRunId() {

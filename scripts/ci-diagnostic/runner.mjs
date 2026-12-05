@@ -5,15 +5,17 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { isSha } from "../ci-reviewed-ref.mjs";
 import {
+  assertIdentityMatchesExpected,
   assertSafeToken,
-  assertValidRemoteWorkflowPath,
-  assertValidWorkflowRef,
   computeSelectionDigest,
   diagnosticMode,
   diagnosticProvenanceFileName,
   executionTypes,
+  extractGitHubActionsContext,
   generateLocalRunId,
+  hasControlChar,
   inspectGitState,
+  loadDiagnosticProvenance,
   resolveTraceTierSpec,
   validateDiagnosticIdentity,
   verifyRemoteGitRef,
@@ -28,6 +30,7 @@ import {
 import {
   diagnosticReportFileName,
   evaluateDiagnosticReport,
+  loadDiagnosticReport,
   verifyDiagnosticRunArtifacts,
 } from "./reporter.mjs";
 
@@ -36,6 +39,17 @@ const reporterModulePath = fileURLToPath(new URL("./reporter.mjs", import.meta.u
 
 export const defaultDiagnosticGlobalTimeoutMs = 10 * 60 * 1000;
 export const defaultRepository = "5gmt/mind-forever-voyaging";
+
+function sanitizeSingleLineError(error, fallback) {
+  const raw = String(error?.message ?? error ?? "");
+  let clean = "";
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    clean += hasControlChar(ch) ? " " : ch;
+  }
+  const trimmed = clean.replace(/\s+/g, " ").trim();
+  return trimmed || fallback;
+}
 
 export function parseRunnerArgs(argv, env = process.env) {
   const inGitHubActions = env.GITHUB_ACTIONS === "true";
@@ -52,13 +66,20 @@ export function parseRunnerArgs(argv, env = process.env) {
     traceTier: "tier1",
     configPath: "playwright.config.ts",
     configExplicit: false,
-    head: env.REVIEWED_HEAD ?? env.GITHUB_SHA,
-    base: env.REVIEWED_BASE,
-    runId: inGitHubActions ? env.GITHUB_RUN_ID : undefined,
-    runAttempt: env.GITHUB_RUN_ATTEMPT ?? "1",
-    repository: env.GITHUB_REPOSITORY ?? defaultRepository,
-    workflowRef: inGitHubActions ? env.GITHUB_REF : undefined,
-    workflowPath: inGitHubActions ? env.DIAGNOSTIC_WORKFLOW_PATH : undefined,
+    head: undefined,
+    base: undefined,
+    runId: undefined,
+    runAttempt: "1",
+    repository: defaultRepository,
+    workflowRef: undefined,
+    workflowPath: undefined,
+    headExplicit: false,
+    baseExplicit: false,
+    runIdExplicit: false,
+    runAttemptExplicit: false,
+    repositoryExplicit: false,
+    workflowRefExplicit: false,
+    workflowPathExplicit: false,
     globalTimeoutMs: defaultDiagnosticGlobalTimeoutMs,
   };
 
@@ -101,24 +122,31 @@ export function parseRunnerArgs(argv, env = process.env) {
       i++;
     } else if (arg === "--head") {
       opts.head = assertSafeToken(nextVal(arg, i), "--head");
+      opts.headExplicit = true;
       i++;
     } else if (arg === "--base") {
       opts.base = assertSafeToken(nextVal(arg, i), "--base");
+      opts.baseExplicit = true;
       i++;
     } else if (arg === "--run-id") {
       opts.runId = assertSafeToken(nextVal(arg, i), "--run-id");
+      opts.runIdExplicit = true;
       i++;
     } else if (arg === "--run-attempt") {
       opts.runAttempt = assertSafeToken(nextVal(arg, i), "--run-attempt");
+      opts.runAttemptExplicit = true;
       i++;
     } else if (arg === "--repository") {
       opts.repository = assertSafeToken(nextVal(arg, i), "--repository");
+      opts.repositoryExplicit = true;
       i++;
     } else if (arg === "--workflow-ref") {
       opts.workflowRef = assertSafeToken(nextVal(arg, i), "--workflow-ref");
+      opts.workflowRefExplicit = true;
       i++;
     } else if (arg === "--workflow-path") {
       opts.workflowPath = assertSafeToken(nextVal(arg, i), "--workflow-path");
+      opts.workflowPathExplicit = true;
       i++;
     } else if (arg === "--global-timeout-ms") {
       const rawTimeout = nextVal(arg, i);
@@ -156,35 +184,62 @@ export function parseRunnerArgs(argv, env = process.env) {
     if (!tierSpec.remoteAllowed) {
       throw new Error(`Trace tier ${opts.traceTier} is not permitted in remote diagnostic execution`);
     }
-    if (!opts.workflowRef) {
-      throw new Error("Remote diagnostic execution requires --workflow-ref or GITHUB_REF");
+    if (opts.runIdExplicit) {
+      throw new Error("Remote diagnostic execution forbids --run-id CLI override (bound to GITHUB_RUN_ID)");
     }
-    assertValidWorkflowRef(opts.workflowRef, "--workflow-ref");
-    if (!opts.workflowPath) {
-      throw new Error("Remote diagnostic execution requires --workflow-path or DIAGNOSTIC_WORKFLOW_PATH");
+    if (opts.runAttemptExplicit) {
+      throw new Error("Remote diagnostic execution forbids --run-attempt CLI override (bound to GITHUB_RUN_ATTEMPT)");
     }
-    assertValidRemoteWorkflowPath(opts.workflowPath, "--workflow-path");
-    if (!opts.runId) {
-      throw new Error("Remote diagnostic execution requires --run-id or GITHUB_RUN_ID");
+    if (opts.repositoryExplicit) {
+      throw new Error("Remote diagnostic execution forbids --repository CLI override (bound to GITHUB_REPOSITORY)");
     }
+    if (opts.workflowRefExplicit) {
+      throw new Error("Remote diagnostic execution forbids --workflow-ref CLI override (bound to GITHUB_REF)");
+    }
+    if (opts.workflowPathExplicit) {
+      throw new Error("Remote diagnostic execution forbids --workflow-path CLI override (bound to GITHUB_WORKFLOW_REF)");
+    }
+
+    const actions = extractGitHubActionsContext(env);
+    if (opts.headExplicit && opts.head !== actions.reviewedHead) {
+      throw new Error(`Requested --head (${opts.head}) does not match reviewed Actions head (${actions.reviewedHead})`);
+    }
+    if (opts.baseExplicit && opts.base !== actions.reviewedBase) {
+      throw new Error(`Requested --base (${opts.base}) does not match reviewed Actions base (${actions.reviewedBase})`);
+    }
+    opts.head = actions.reviewedHead;
+    opts.base = actions.reviewedBase;
+    opts.repository = actions.repository;
+    opts.runId = actions.runId;
+    opts.runAttempt = actions.runAttempt;
+    opts.workflowRef = actions.workflowRef;
+    opts.workflowPath = actions.workflowPath;
     opts.strictClean = true;
+
+    const listOnly = opts.listInventory && !opts.groups.length && !opts.cases.length;
+    if (!listOnly && (opts.groups.length > 0 || opts.cases.length !== 1)) {
+      throw new Error("Remote diagnostic execution initially requires exactly one --case and forbids --group");
+    }
   } else {
-    if (opts.workflowRef !== undefined) {
+    if (opts.workflowRefExplicit || opts.workflowRef !== undefined) {
       throw new Error("Local diagnostic execution forbids --workflow-ref");
     }
-    if (opts.workflowPath !== undefined) {
+    if (opts.workflowPathExplicit || opts.workflowPath !== undefined) {
       throw new Error("Local diagnostic execution forbids --workflow-path");
     }
     if (opts.strictClean && opts.allowDirty) {
       throw new Error("Cannot combine --strict-clean with --allow-dirty");
     }
+    if (!opts.headExplicit && env.REVIEWED_HEAD) opts.head = env.REVIEWED_HEAD;
+    if (!opts.baseExplicit && env.REVIEWED_BASE) opts.base = env.REVIEWED_BASE;
+    if (!opts.repositoryExplicit && env.GITHUB_REPOSITORY) opts.repository = env.GITHUB_REPOSITORY;
     opts.runId ??= generateLocalRunId();
   }
 
   return opts;
 }
 
-export function buildDiagnosticIdentity(opts, selection, { gitInfo, env = process.env } = {}) {
+export function buildDiagnosticIdentity(opts, selection, { gitInfo, env = process.env, cwd = process.cwd() } = {}) {
   const inGitHubActions = env.GITHUB_ACTIONS === "true";
   if (inGitHubActions && opts.executionType !== "remote") {
     throw new Error("Remote GitHub Actions runs cannot build local diagnostic identity");
@@ -193,10 +248,47 @@ export function buildDiagnosticIdentity(opts, selection, { gitInfo, env = proces
     throw new Error("Local runs cannot build remote diagnostic identity");
   }
 
-  const gitState = gitInfo ?? inspectGitState({ requestedBase: opts.base });
+  const gitState = gitInfo ?? inspectGitState({ cwd, requestedBase: opts.base });
   const actualCheckout = gitState.actualHead;
-  const head = opts.head ?? (opts.executionType === "local" ? actualCheckout : undefined);
-  const base = opts.base ?? (opts.executionType === "local" ? gitState.base : undefined);
+  let head = opts.head ?? (opts.executionType === "local" ? actualCheckout : undefined);
+  let base = opts.base ?? (opts.executionType === "local" ? gitState.base : undefined);
+  let repository = opts.repository;
+  let runId = String(opts.runId ?? "");
+  let runAttempt = String(opts.runAttempt ?? "");
+  let workflowRef = null;
+  let workflowPath = null;
+
+  if (opts.executionType === "remote") {
+    const actions = extractGitHubActionsContext(env);
+    if (opts.head !== undefined && opts.head !== actions.reviewedHead) {
+      throw new Error(`Remote identity head (${opts.head}) does not match Actions context (${actions.reviewedHead})`);
+    }
+    if (opts.base !== undefined && opts.base !== actions.reviewedBase) {
+      throw new Error(`Remote identity base (${opts.base}) does not match Actions context (${actions.reviewedBase})`);
+    }
+    if (opts.repository !== actions.repository) {
+      throw new Error(`Remote identity repository (${opts.repository}) does not match Actions context (${actions.repository})`);
+    }
+    if (String(opts.runId) !== actions.runId) {
+      throw new Error(`Remote identity runId (${opts.runId}) does not match Actions context (${actions.runId})`);
+    }
+    if (String(opts.runAttempt) !== actions.runAttempt) {
+      throw new Error(`Remote identity runAttempt (${opts.runAttempt}) does not match Actions context (${actions.runAttempt})`);
+    }
+    if (opts.workflowRef !== actions.workflowRef) {
+      throw new Error(`Remote identity workflowRef (${opts.workflowRef}) does not match Actions context (${actions.workflowRef})`);
+    }
+    if (opts.workflowPath !== actions.workflowPath) {
+      throw new Error(`Remote identity workflowPath (${opts.workflowPath}) does not match Actions context (${actions.workflowPath})`);
+    }
+    head = actions.reviewedHead;
+    base = actions.reviewedBase;
+    repository = actions.repository;
+    runId = actions.runId;
+    runAttempt = actions.runAttempt;
+    workflowRef = actions.workflowRef;
+    workflowPath = actions.workflowPath;
+  }
 
   if (typeof head !== "string" || !isSha(head) || typeof base !== "string" || !isSha(base)) {
     throw new Error("Diagnostic identity requires full 40-character lowercase head and base SHAs");
@@ -227,7 +319,7 @@ export function buildDiagnosticIdentity(opts, selection, { gitInfo, env = proces
     schema: "ci-diagnostic-identity-v1",
     mode: diagnosticMode,
     acceptanceEligible: false,
-    repository: opts.repository,
+    repository,
     head,
     base,
     actualCheckout,
@@ -235,10 +327,10 @@ export function buildDiagnosticIdentity(opts, selection, { gitInfo, env = proces
     worktreeDirty,
     dirtyOptIn: opts.executionType === "local" ? Boolean(opts.allowDirty) : false,
     executionType: opts.executionType,
-    runId: String(opts.runId),
-    runAttempt: String(opts.runAttempt),
-    workflowRef: opts.executionType === "remote" ? opts.workflowRef : null,
-    workflowPath: opts.executionType === "remote" ? opts.workflowPath : null,
+    runId,
+    runAttempt,
+    workflowRef,
+    workflowPath,
     selectorMode: selection.mode,
     selectedIds,
     selectionCount: selectedIds.length,
@@ -263,7 +355,10 @@ export function createWrapperConfig({
   const baseConfigDir = dirname(resolvedBaseConfig);
   const baseConfigUrl = pathToFileURL(resolvedBaseConfig).href;
 
-  const wrapperSource = `import baseConfig from ${JSON.stringify(baseConfigUrl)};
+  const wrapperSource = `import rawBaseConfig from ${JSON.stringify(baseConfigUrl)};
+const baseConfig = rawBaseConfig && typeof rawBaseConfig === "object" && rawBaseConfig.default && typeof rawBaseConfig.default === "object" && !("projects" in rawBaseConfig) && !("testDir" in rawBaseConfig) && !("use" in rawBaseConfig)
+  ? rawBaseConfig.default
+  : rawBaseConfig;
 const resolvedRootDir = ${JSON.stringify(rootDir)};
 const baseConfigDir = ${JSON.stringify(baseConfigDir)};
 const traceConfig = ${JSON.stringify(traceConfig)};
@@ -301,8 +396,8 @@ export default {
   return wrapperPath;
 }
 
-export async function runDiagnostic(opts, { env = process.env } = {}) {
-  const inventory = listInventory({ configPath: opts.configPath });
+export async function runDiagnostic(opts, { env = process.env, cwd = process.cwd(), allowLocalRemote = false } = {}) {
+  const inventory = listInventory({ cwd, configPath: opts.configPath });
   if (opts.listInventory && !opts.groups.length && !opts.cases.length) {
     return {
       diagnosticOnly: true,
@@ -314,23 +409,28 @@ export async function runDiagnostic(opts, { env = process.env } = {}) {
 
   const selection = resolveSelection(inventory, opts);
   const filterArgs = buildPlaywrightFilterArgs(selection.selectedTests, inventory.rootDir, inventory.tests);
-  const verifiedInventory = listInventory({ configPath: opts.configPath, filters: filterArgs });
+  const verifiedInventory = listInventory({ cwd, configPath: opts.configPath, filters: filterArgs });
   verifyExactExecutionPlan(selection.selectedTests, verifiedInventory);
 
   let gitInfo;
   if (opts.executionType === "remote") {
     gitInfo = verifyRemoteGitRef({
       env,
+      cwd,
       head: opts.head,
       base: opts.base,
+      repository: opts.repository,
+      runId: opts.runId,
+      runAttempt: opts.runAttempt,
       workflowRef: opts.workflowRef,
       workflowPath: opts.workflowPath,
+      allowLocalRemote,
     });
   } else {
-    gitInfo = inspectGitState({ requestedBase: opts.base });
+    gitInfo = inspectGitState({ cwd, requestedBase: opts.base });
   }
 
-  const identity = buildDiagnosticIdentity(opts, selection, { gitInfo, env });
+  const identity = buildDiagnosticIdentity(opts, selection, { gitInfo, env, cwd });
   const tierSpec = resolveTraceTierSpec(identity.traceTier);
 
   if (opts.dryRun) {
@@ -355,7 +455,7 @@ export async function runDiagnostic(opts, { env = process.env } = {}) {
   if (!opts.output) {
     throw new Error("Missing --output NEW_DIR (or pass --dry-run)");
   }
-  const outputDir = resolve(opts.output);
+  const outputDir = resolve(cwd, opts.output);
   mkdirSync(outputDir); // Fail closed if directory already exists.
 
   const provenancePath = join(outputDir, diagnosticProvenanceFileName);
@@ -363,17 +463,18 @@ export async function runDiagnostic(opts, { env = process.env } = {}) {
 
   const tempDir = mkdtempSync(join(tmpdir(), "amfv-diag-cfg-"));
   const wrapperConfig = createWrapperConfig({
-    baseConfigPath: opts.configPath,
+    baseConfigPath: resolve(cwd, opts.configPath),
     rootDir: inventory.rootDir,
     outputDir,
     traceConfig: tierSpec.playwrightTrace,
     tempDir,
   });
 
-  let exitStatus = 1;
+  let rawExitStatus = null;
+  let signal = null;
   try {
     // Re-verify exact selection on the generated wrapper config immediately before running Playwright.
-    const wrapperInventory = listInventory({ configPath: wrapperConfig, filters: filterArgs });
+    const wrapperInventory = listInventory({ cwd, configPath: wrapperConfig, filters: filterArgs });
     verifyExactExecutionPlan(selection.selectedTests, wrapperInventory);
 
     const childEnv = {
@@ -388,9 +489,10 @@ export async function runDiagnostic(opts, { env = process.env } = {}) {
       wrapperConfig,
       `--global-timeout=${opts.globalTimeoutMs}`,
       ...filterArgs,
-    ], { stdio: "inherit", env: childEnv });
+    ], { cwd, stdio: "inherit", env: childEnv });
     if (result.error) throw result.error;
-    exitStatus = result.status ?? 1;
+    signal = result.signal ?? null;
+    rawExitStatus = signal === null ? (result.status ?? 1) : null;
   } finally {
     rmSync(tempDir, { recursive: true, force: true });
     mkdirSync(outputDir, { recursive: true });
@@ -398,18 +500,26 @@ export async function runDiagnostic(opts, { env = process.env } = {}) {
     renameSync(`${provenancePath}.tmp`, provenancePath);
   }
 
-  let refError = null;
+  let refCheck = "not-applicable";
+  let refCheckError = null;
   if (opts.executionType === "remote") {
     try {
       verifyRemoteGitRef({
         env,
+        cwd,
         head: identity.head,
         base: identity.base,
+        repository: identity.repository,
+        runId: identity.runId,
+        runAttempt: identity.runAttempt,
         workflowRef: identity.workflowRef,
         workflowPath: identity.workflowPath,
+        allowLocalRemote,
       });
+      refCheck = "passed";
     } catch (error) {
-      refError = error.message;
+      refCheck = "failed";
+      refCheckError = sanitizeSingleLineError(error, "Remote ref verification failed");
     }
   }
 
@@ -417,28 +527,42 @@ export async function runDiagnostic(opts, { env = process.env } = {}) {
   let evaluation = null;
   let reportError = null;
   try {
-    const verified = verifyDiagnosticRunArtifacts(outputDir, identity, {
+    const provenance = loadDiagnosticProvenance(outputDir);
+    assertIdentityMatchesExpected(provenance, identity, { requiredExecutionType: opts.executionType });
+    report = loadDiagnosticReport(outputDir, {
+      expectedIdentity: identity,
       requiredExecutionType: opts.executionType,
+      verifyStoredVerdict: false,
     });
-    report = verified.report;
+    report.reportPhase = "finalized";
     report.outcomes = {
       ...report.outcomes,
-      exitStatus,
+      exitStatus: rawExitStatus,
+      signal,
+      refCheck,
+      refCheckError,
     };
     evaluation = evaluateDiagnosticReport(report, {
       expectedIdentity: identity,
       requiredExecutionType: opts.executionType,
+      verifyStoredVerdict: false,
     });
     report.outcomes.test = evaluation.testOutcome;
     report.verdict = evaluation.verdict;
     report.evaluationReasons = evaluation.reasons;
     writeFileSync(`${reportPath}.tmp`, JSON.stringify(report, null, 2) + "\n");
     renameSync(`${reportPath}.tmp`, reportPath);
+
+    const verified = verifyDiagnosticRunArtifacts(outputDir, identity, {
+      requiredExecutionType: opts.executionType,
+    });
+    evaluation = verified.evaluation;
   } catch (error) {
-    reportError = error.message;
+    reportError = sanitizeSingleLineError(error, "Diagnostic report finalization failed");
     evaluation = {
       verdict: "diagnostic-incomplete",
-      testOutcome: "incomplete",
+      testOutcome: report?.outcomes?.test ?? "incomplete",
+      finalized: false,
       acceptanceEligible: false,
       completeExecution: false,
       reasons: [reportError],
@@ -446,13 +570,19 @@ export async function runDiagnostic(opts, { env = process.env } = {}) {
   }
 
   const outcomes = {
-    exitStatus,
+    exitStatus: rawExitStatus,
+    signal,
+    refCheck: report?.outcomes?.refCheck ?? refCheck,
+    refCheckError: report?.outcomes?.refCheckError ?? refCheckError,
     test: evaluation.testOutcome,
     pack: report?.outcomes?.pack ?? "not-run",
     upload: report?.outcomes?.upload ?? "not-run",
   };
-  const executionOk = exitStatus === 0 && evaluation.verdict === "diagnostic-passed" && !refError && !reportError;
-  const finalExitStatus = executionOk ? 0 : (exitStatus !== 0 ? exitStatus : 1);
+  const executionOk = rawExitStatus === 0 &&
+    signal === null &&
+    evaluation.verdict === "diagnostic-passed" &&
+    !reportError;
+  const finalExitStatus = executionOk ? 0 : (rawExitStatus !== null && rawExitStatus !== 0 ? rawExitStatus : 1);
 
   return {
     ok: executionOk,
@@ -466,7 +596,7 @@ export async function runDiagnostic(opts, { env = process.env } = {}) {
     reportPath,
     outcomes,
     evaluation,
-    ...(refError ? { refError } : {}),
+    ...(refCheckError ? { refError: refCheckError } : {}),
     ...(reportError ? { reportError } : {}),
   };
 }

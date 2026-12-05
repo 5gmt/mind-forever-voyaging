@@ -20,7 +20,7 @@ import {
   loadDiagnosticReport,
   verifyDiagnosticRunArtifacts,
 } from "./ci-diagnostic/reporter.mjs";
-import { createWrapperConfig } from "./ci-diagnostic/runner.mjs";
+import { createWrapperConfig, parseRunnerArgs, runDiagnostic } from "./ci-diagnostic/runner.mjs";
 import {
   buildPlaywrightFilterArgs,
   listInventory,
@@ -162,10 +162,14 @@ try {
   );
   assert.equal(betaRun.status, 0, `${betaRun.stdout}\n${betaRun.stderr}`);
   const betaReport = loadDiagnosticReport(betaOut, { expectedIdentity: betaIdentity });
+  assert.equal(betaReport.reportPhase, "provisional");
   assert.deepEqual(betaReport.expected.map(item => item.id), [betaCase.id]);
   assert.deepEqual(betaReport.results.map(item => item.id), [betaCase.id]);
   assert.equal(betaReport.results[0].title, betaCase.title);
-  assert.equal(evaluateDiagnosticReport(betaReport).verdict, "diagnostic-passed");
+  const betaEval = evaluateDiagnosticReport(betaReport);
+  assert.equal(betaEval.testOutcome, "passed");
+  assert.equal(betaEval.verdict, "diagnostic-incomplete");
+  assert.equal(betaEval.finalized, false);
   console.log("Diagnostic selector + reporter: same-line generated test ID parity verified");
 
   // 3) Multi-project + nested describe + tags isolation and runtime reporter parity.
@@ -222,9 +226,14 @@ test.describe("suite", { tag: "@outer" }, () => {
   );
   assert.equal(alphaRun.status, 0, `${alphaRun.stdout}\n${alphaRun.stderr}`);
   const alphaReport = loadDiagnosticReport(alphaOut, { expectedIdentity: alphaIdentity });
+  assert.equal(alphaReport.reportPhase, "provisional");
   assert.deepEqual(alphaReport.results.map(item => item.id), [alphaDesktop.id]);
   assert.equal(alphaReport.results[0].title, "suite > alpha");
   assert.equal(alphaReport.results[0].project, "desktop");
+  const alphaEval = evaluateDiagnosticReport(alphaReport);
+  assert.equal(alphaEval.testOutcome, "passed");
+  assert.equal(alphaEval.verdict, "diagnostic-incomplete");
+  assert.equal(alphaEval.finalized, false);
   console.log("Diagnostic selector + reporter: multi-project nested tagged isolation verified");
 
   // 4) exactKey collision, grep-target collision leak catch, cross-file isolation, Playwright duplicate error, and 120/150 selection.
@@ -305,19 +314,20 @@ for (let i = 0; i < 150; i++) test(\`long-case-\${String(i).padStart(3, "0")}\`,
   assert.ok(Buffer.byteLength(JSON.stringify(longHeader), "utf8") <= maxPartHeaderIdentityBytes);
   console.log("Diagnostic selector: ambiguity rejection, leak prevention, and 120/150 selection verified");
 
-  // 5) Real Playwright reporter protocol across 7 outcomes (including retry-pass rejection).
+  // 5) Real Playwright reporter protocol across 7 outcomes (provisional observation, including retry-pass rejection).
   const repDir = join(dir, "outcomes");
   await mkdir(repDir);
   const repCfg = join(dir, "playwright.outcomes.config.mjs");
   const scenarios = {
-    passed: { code: "await new Promise(r => setTimeout(r, 15));", verdict: "diagnostic-passed", exit: 0 },
-    failed: { code: "throw new Error('intentional diag failure');", verdict: "diagnostic-failed", exit: 1 },
-    skipped: { code: "test.skip();", verdict: "diagnostic-failed", exit: 1 },
-    expectedFailure: { code: "test.fail(); throw new Error('xfail cannot pass');", verdict: "diagnostic-failed", exit: 1 },
-    testTimeout: { code: "test.setTimeout(150); await new Promise(r => setTimeout(r, 5000));", verdict: "diagnostic-timedout", exit: 1 },
-    globalTimeout: { code: "await new Promise(r => setTimeout(r, 5000));", verdict: "diagnostic-timedout", exit: 1 },
+    passed: { code: "await new Promise(r => setTimeout(r, 15));", testOutcome: "passed", verdict: "diagnostic-incomplete", exit: 0 },
+    failed: { code: "throw new Error('intentional diag failure');", testOutcome: "failed", verdict: "diagnostic-failed", exit: 1 },
+    skipped: { code: "test.skip();", testOutcome: "failed", verdict: "diagnostic-failed", exit: 1 },
+    expectedFailure: { code: "test.fail(); throw new Error('xfail cannot pass');", testOutcome: "failed", verdict: "diagnostic-failed", exit: 1 },
+    testTimeout: { code: "test.setTimeout(150); await new Promise(r => setTimeout(r, 5000));", testOutcome: "timedout", verdict: "diagnostic-timedout", exit: 1 },
+    globalTimeout: { code: "await new Promise(r => setTimeout(r, 5000));", testOutcome: "timedout", verdict: "diagnostic-timedout", exit: 1 },
     retry: {
       code: "if (testInfo.retry === 0) throw new Error('fail first attempt');",
+      testOutcome: "failed",
       verdict: "diagnostic-failed",
       exit: 1,
       retries: 1,
@@ -358,20 +368,23 @@ for (let i = 0; i < 150; i++) test(\`long-case-\${String(i).padStart(3, "0")}\`,
     });
     assert.equal(run.status, spec.exit, `${name}: ${run.stdout}\n${run.stderr}`);
     const report = loadDiagnosticReport(outDir, { expectedIdentity: repIdentity });
+    assert.equal(report.reportPhase, "provisional");
     assert.equal(report.acceptanceEligible, false);
     assert.equal(report.mode, "diagnostic-only");
     const evaluated = evaluateDiagnosticReport(report, { expectedIdentity: repIdentity });
+    assert.equal(evaluated.testOutcome, spec.testOutcome, `${name} testOutcome`);
     assert.equal(evaluated.verdict, spec.verdict, `${name} verdict`);
+    assert.equal(evaluated.finalized, false);
     assert.equal(evaluated.acceptanceEligible, false);
     if (name === "passed") {
       assert.equal(typeof report.results[0].beforeHooksMs, "number");
       assert.equal(typeof report.results[0].testBodyMs, "number");
       assert.equal(typeof report.results[0].afterHooksMs, "number");
     }
-    console.log(`Diagnostic reporter: ${name} -> ${evaluated.verdict} verified`);
+    console.log(`Diagnostic reporter (provisional): ${name} -> test=${evaluated.testOutcome} verdict=${evaluated.verdict} verified`);
   }
 
-  // 6) Real runner.mjs CLI (--list-inventory, --dry-run, real pass/fail execution, and negative rejections).
+  // 6) Real runner.mjs CLI (--list-inventory, --dry-run, local finalized pass/fail, remote finalized & moved-ref checks, and rejections).
   const listRun = spawnSync(process.execPath, [runnerScript, "--list-inventory"], { encoding: "utf8" });
   assert.equal(listRun.status, 0, listRun.stderr);
   const listed = JSON.parse(listRun.stdout);
@@ -392,7 +405,7 @@ for (let i = 0; i < 150; i++) test(\`long-case-\${String(i).padStart(3, "0")}\`,
     validateDiagnosticIdentity(parsed.identity);
   }
 
-  // Real runner execution on synthetic passing & failing specs.
+  // Real local runner finalized pass & fail executions.
   const cliSpecDir = join(dir, "cli-exec");
   await mkdir(cliSpecDir);
   const cliCfg = join(dir, "playwright.cli.config.mjs");
@@ -421,10 +434,15 @@ test("fails", async () => { throw new Error("cli probe failure"); });
   const passArtifacts = verifyDiagnosticRunArtifacts(cliPassOut, loadDiagnosticReport(cliPassOut).identity, {
     requiredExecutionType: "local",
   });
+  assert.equal(passArtifacts.report.reportPhase, "finalized");
   assert.equal(passArtifacts.report.outcomes.exitStatus, 0);
+  assert.equal(passArtifacts.report.outcomes.signal, null);
+  assert.equal(passArtifacts.report.outcomes.refCheck, "not-applicable");
+  assert.equal(passArtifacts.report.outcomes.refCheckError, null);
   assert.equal(passArtifacts.report.outcomes.test, "passed");
   assert.equal(passArtifacts.report.outcomes.pack, "not-run");
   assert.equal(passArtifacts.report.outcomes.upload, "not-run");
+  assert.equal(passArtifacts.evaluation.verdict, "diagnostic-passed");
 
   const cliFailOut = join(dir, "cli-fail-out");
   const cliFail = spawnSync(
@@ -436,9 +454,108 @@ test("fails", async () => { throw new Error("cli probe failure"); });
   const failArtifacts = verifyDiagnosticRunArtifacts(cliFailOut, loadDiagnosticReport(cliFailOut).identity, {
     requiredExecutionType: "local",
   });
+  assert.equal(failArtifacts.report.reportPhase, "finalized");
   assert.equal(failArtifacts.report.outcomes.exitStatus, 1);
+  assert.equal(failArtifacts.report.outcomes.signal, null);
+  assert.equal(failArtifacts.report.outcomes.refCheck, "not-applicable");
   assert.equal(failArtifacts.report.outcomes.test, "failed");
   assert.equal(failArtifacts.evaluation.verdict, "diagnostic-failed");
+
+  // Real remote finalized GREEN & mid-run moved-ref runner checks using temp git repo (no network / no Actions).
+  const remoteRepo = join(dir, "remote-repo");
+  const remoteBare = join(dir, "remote-origin.git");
+  await mkdir(join(remoteRepo, "tests/e2e"), { recursive: true });
+  const rGit = (...args) =>
+    execFileSync("git", args, { cwd: remoteRepo, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+  rGit("init", "--quiet", "--initial-branch=codex/modern-amfv");
+  rGit("config", "user.name", "CI test");
+  rGit("config", "user.email", "ci@example.invalid");
+  await writeFile(join(remoteRepo, "README.md"), "base\n");
+  rGit("add", ".");
+  rGit("commit", "--quiet", "-m", "base");
+  const remoteBase = rGit("rev-parse", "HEAD");
+
+  rGit("switch", "--quiet", "-c", "ci-diagnostic-test");
+  await writeFile(
+    join(remoteRepo, "playwright.config.ts"),
+    `export default { testDir: "./tests/e2e", projects: [{ name: "chromium" }] };\n`,
+  );
+  await writeFile(
+    join(remoteRepo, "tests/e2e/sample.spec.mjs"),
+    `import { execFileSync } from "node:child_process";
+import { test } from ${JSON.stringify(playwrightLib)};
+test("remote passes", async () => {});
+test("remote moves head", async () => {
+  execFileSync("git", ["--git-dir", ${JSON.stringify(remoteBare)}, "update-ref", "refs/heads/ci-diagnostic-test", ${JSON.stringify(remoteBase)}]);
+});
+`,
+  );
+  rGit("add", ".");
+  rGit("commit", "--quiet", "-m", "head");
+  const remoteHead = rGit("rev-parse", "HEAD");
+  rGit("clone", "--quiet", "--bare", ".", remoteBare);
+  rGit("remote", "add", "origin", remoteBare);
+
+  const remoteEnv = {
+    ...process.env,
+    GITHUB_ACTIONS: "true",
+    GITHUB_EVENT_NAME: "workflow_dispatch",
+    GITHUB_REPOSITORY: "5gmt/mind-forever-voyaging",
+    GITHUB_SHA: remoteHead,
+    REVIEWED_HEAD: remoteHead,
+    REVIEWED_BASE: remoteBase,
+    GITHUB_REF: "refs/heads/ci-diagnostic-test",
+    GITHUB_WORKFLOW_REF: "5gmt/mind-forever-voyaging/.github/workflows/ci-diagnostic.yml@refs/heads/ci-diagnostic-test",
+    DIAGNOSTIC_WORKFLOW_PATH: ".github/workflows/ci-diagnostic.yml",
+    GITHUB_RUN_ID: "777",
+    GITHUB_RUN_ATTEMPT: "1",
+  };
+  const remotePassOut = join(dir, "remote-pass-out");
+  const remotePassOpts = parseRunnerArgs(
+    ["--case", "sample.spec.mjs::remote passes::chromium", "--output", remotePassOut],
+    remoteEnv,
+  );
+  const remotePassSummary = await runDiagnostic(remotePassOpts, {
+    env: remoteEnv,
+    cwd: remoteRepo,
+    allowLocalRemote: true,
+  });
+  assert.equal(remotePassSummary.ok, true);
+  assert.equal(remotePassSummary.exitStatus, 0);
+  assert.equal(remotePassSummary.outcomes.refCheck, "passed");
+  assert.equal(remotePassSummary.outcomes.test, "passed");
+  assert.equal(remotePassSummary.evaluation.verdict, "diagnostic-passed");
+  const verifiedRemotePass = verifyDiagnosticRunArtifacts(remotePassOut, remotePassSummary.identity, {
+    requiredExecutionType: "remote",
+  });
+  assert.equal(verifiedRemotePass.report.reportPhase, "finalized");
+  assert.equal(verifiedRemotePass.report.outcomes.refCheck, "passed");
+  assert.equal(verifiedRemotePass.evaluation.verdict, "diagnostic-passed");
+
+  const remoteMovedOut = join(dir, "remote-moved-out");
+  const remoteMovedOpts = parseRunnerArgs(
+    ["--case", "sample.spec.mjs::remote moves head::chromium", "--output", remoteMovedOut],
+    remoteEnv,
+  );
+  const remoteMovedSummary = await runDiagnostic(remoteMovedOpts, {
+    env: remoteEnv,
+    cwd: remoteRepo,
+    allowLocalRemote: true,
+  });
+  assert.equal(remoteMovedSummary.ok, false);
+  assert.equal(remoteMovedSummary.exitStatus, 1);
+  assert.equal(remoteMovedSummary.outcomes.exitStatus, 0);
+  assert.equal(remoteMovedSummary.outcomes.test, "passed");
+  assert.equal(remoteMovedSummary.outcomes.refCheck, "failed");
+  assert.match(remoteMovedSummary.outcomes.refCheckError, /head changed/);
+  assert.equal(remoteMovedSummary.evaluation.verdict, "diagnostic-failed");
+  const verifiedRemoteMoved = verifyDiagnosticRunArtifacts(remoteMovedOut, remoteMovedSummary.identity, {
+    requiredExecutionType: "remote",
+  });
+  assert.equal(verifiedRemoteMoved.report.reportPhase, "finalized");
+  assert.equal(verifiedRemoteMoved.report.outcomes.refCheck, "failed");
+  assert.equal(verifiedRemoteMoved.report.outcomes.test, "passed");
+  assert.equal(verifiedRemoteMoved.evaluation.verdict, "diagnostic-failed");
 
   // Refusal of reusing existing output directory.
   const reuseOut = spawnSync(
@@ -460,7 +577,7 @@ test("fails", async () => { throw new Error("cli probe failure"); });
     const res = spawnSync(process.execPath, [runnerScript, ...badArgs], { encoding: "utf8" });
     assert.notEqual(res.status, 0, `Expected CLI rejection for ${badArgs.join(" ")}`);
   }
-  console.log("Diagnostic runner CLI: inventory, dry-runs, live executions, and rejections verified");
+  console.log("Diagnostic runner CLI: inventory, dry-runs, local & remote finalized executions, and rejections verified");
 } finally {
   await rm(dir, { recursive: true, force: true });
 }
