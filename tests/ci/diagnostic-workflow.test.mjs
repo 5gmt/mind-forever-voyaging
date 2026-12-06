@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   mkdirSync,
@@ -31,7 +31,9 @@ import {
 import { createSingleFileZip } from "../../scripts/ci-diagnostic/zip.mjs";
 import {
   buildDiagnosticSummary,
+  deriveDiagnosticStagePolicy,
   diagnosticBrowserStepTimeoutMinutes,
+  diagnosticEssentialTailReserveMs,
   diagnosticInstallChromiumTimeoutMinutes,
   diagnosticJobId,
   diagnosticJobTimeoutMinutes,
@@ -41,7 +43,9 @@ import {
   diagnosticOperationalJobBudgetMs,
   diagnosticPlaywrightGlobalTimeoutMs,
   diagnosticPostBrowserReserveMs,
+  diagnosticPrepareToBrowserReserveMs,
   diagnosticStagePolicy,
+  diagnosticStepTransitionReserveMs,
   diagnosticUnobservedMarginMs,
   diagnosticWorkflowName,
   diagnosticWorkflowPath,
@@ -378,7 +382,7 @@ test("diagnostic workflow enforces manual dispatch, 3 inputs, pinned SHAs, exact
     prevIdx = idx;
   }
 
-  // Post-browser step timeout caps and stage-gate wiring match shared diagnosticStagePolicy.
+  // Post-browser step timeout caps, GNU timeout enforcement, and stage-gate wiring match shared diagnosticStagePolicy.
   for (const [stepId, expectedTimeout] of Object.entries(diagnosticStagePolicy.stepTimeoutMinutes)) {
     assert.match(
       wf,
@@ -386,6 +390,22 @@ test("diagnostic workflow enforces manual dispatch, 3 inputs, pinned SHAs, exact
       `Post-browser step ${stepId} must declare timeout-minutes: ${expectedTimeout}`,
     );
   }
+  const expectedCommands = {
+    browser_gate: "node scripts/ci-diagnostic/workflow-action.mjs gate --stage browser",
+    pack: "node scripts/ci-diagnostic/workflow-action.mjs pack",
+    gate_part_02: "node scripts/ci-diagnostic/workflow-action.mjs gate --stage part_02",
+    gate_part_03: "node scripts/ci-diagnostic/workflow-action.mjs gate --stage part_03",
+    finalize: "node scripts/ci-diagnostic/workflow-action.mjs finalize",
+    end_ref: "node scripts/ci-diagnostic/workflow-action.mjs end-ref",
+    summary: "node scripts/ci-diagnostic/workflow-action.mjs summary",
+  };
+  for (const [key, cmd] of Object.entries(expectedCommands)) {
+    const spec = diagnosticStagePolicy.subprocessTimeout[key];
+    const timeoutPrefix = `timeout --signal=TERM --kill-after=${spec.killAfterSec}s ${spec.softSec}s ${cmd}`;
+    assert.ok(wf.includes(timeoutPrefix), `Workflow must wrap ${key} with exact timeout: ${timeoutPrefix}`);
+  }
+  assert.match(wf, /echo "browser_started=true" >> "\$GITHUB_OUTPUT"/);
+  assert.match(wf, /id: pack\n {8}if: \$\{\{[^\n]*steps\.browser\.outputs\.browser_started == 'true'/);
   assert.match(wf, /id: part_01\n {8}if: \$\{\{[^\n]*steps\.pack\.outputs\.part_01_allowed == 'true'/);
   assert.match(wf, /id: part_02\n {8}if: \$\{\{[^\n]*steps\.gate_part_02\.outputs\.allowed == 'true'/);
   assert.match(wf, /id: part_03\n {8}if: \$\{\{[^\n]*steps\.gate_part_03\.outputs\.allowed == 'true'/);
@@ -427,24 +447,46 @@ test("diagnostic workflow enforces manual dispatch, 3 inputs, pinned SHAs, exact
   assert.equal(classifyPaths(["tests/ci/diagnostic-workflow.test.mjs"]), "full");
   assert.equal(diagnosticWorkflowName, "CI diagnostic");
   assert.equal(diagnosticUnobservedMarginMs, 60_000);
+  assert.equal(diagnosticStepTransitionReserveMs, 5_000);
   assert.equal(diagnosticOperationalJobBudgetMs, 1_140_000);
-  assert.equal(diagnosticMaxSetupBudgetMs, 240_000);
-  assert.equal(diagnosticPostBrowserReserveMs, 180_000);
+  assert.equal(diagnosticPrepareToBrowserReserveMs, 5_000);
+  assert.equal(diagnosticEssentialTailReserveMs, 35_000);
+  assert.equal(diagnosticPostBrowserReserveMs, 220_000);
+  assert.equal(diagnosticMaxSetupBudgetMs, 195_000);
+  const derived = deriveDiagnosticStagePolicy();
+  assert.deepEqual(derived.requiredRemainingMs, diagnosticStagePolicy.requiredRemainingMs);
+  assert.equal(
+    derived.requiredRemainingMs.browser,
+    derived.enforcedCeilingMs.browser + derived.postBrowserReserveMs,
+  );
+  assert.equal(
+    derived.requiredRemainingMs.pack,
+    derived.enforcedCeilingMs.pack + derived.requiredRemainingMs.part_01,
+  );
+  assert.equal(
+    derived.requiredRemainingMs.finalize,
+    derived.enforcedCeilingMs.finalize + derived.requiredRemainingMs.upload_index,
+  );
+  assert.equal(
+    derived.requiredRemainingMs.end_ref,
+    derived.enforcedCeilingMs.end_ref + derived.stepTransitionReserveMs + derived.requiredRemainingMs.summary,
+  );
 });
 
 test("setup budget guard rejects slow cumulative setup as setup-incomplete and refuses unmeasured duration fabrication", t => {
-  const passBudget = evaluateSetupBudget({ jobStartMs: 1_000_000, nowMs: 1_240_000 });
+  const passBudget = evaluateSetupBudget({ jobStartMs: 1_000_000, nowMs: 1_195_000 });
   assert.equal(passBudget.allowed, true);
   assert.equal(passBudget.status, "complete");
   assert.equal(passBudget.headroomMs, 0);
   assert.equal(passBudget.clockBasis, "first-user-step-interval-excludes-runner-init");
   assert.equal(passBudget.operationalJobBudgetMs, 1_140_000);
+  assert.equal(passBudget.prepareToBrowserReserveMs, 5_000);
 
-  const failBudget = evaluateSetupBudget({ jobStartMs: 1_000_000, nowMs: 1_240_001 });
+  const failBudget = evaluateSetupBudget({ jobStartMs: 1_000_000, nowMs: 1_195_001 });
   assert.equal(failBudget.allowed, false);
   assert.equal(failBudget.status, "setup-incomplete");
   assert.equal(failBudget.headroomMs, -1);
-  assert.match(failBudget.reason, /below required 900000ms/);
+  assert.match(failBudget.reason, /below required 945000ms/);
 
   assert.throws(() => evaluateSetupBudget({ jobStartMs: 1_000_000, nowMs: 990_000 }), /precedes jobStartMs/);
   assert.throws(() => evaluateSetupBudget({ jobStartMs: 0, nowMs: 1_000_000 }), /positive integer/);
@@ -464,7 +506,7 @@ test("setup budget guard rejects slow cumulative setup as setup-incomplete and r
   });
   assert.equal(startRes.ok, true);
 
-  // Slow cumulative setup (e.g., npm ci 2m + chromium 2m -> 245s elapsed > 240s operational setup ceiling).
+  // Slow cumulative setup (e.g., npm ci 2m + chromium 2m -> 245s elapsed > 195s operational setup ceiling).
   markPhase({ diagRoot: fx.diagRoot, phase: "bootstrapNpm", edge: "start", nowMs: jobStartMs + 6_000 });
   markPhase({ diagRoot: fx.diagRoot, phase: "bootstrapNpm", edge: "end", exitCode: 0, nowMs: jobStartMs + 10_000 });
   markPhase({ diagRoot: fx.diagRoot, phase: "npmCi", edge: "start", nowMs: jobStartMs + 11_000 });
@@ -507,6 +549,7 @@ test("setup budget guard rejects slow cumulative setup as setup-incomplete and r
     env: fx.env,
     diagRoot: fx.diagRoot,
     jobStatus: "failure",
+    nowMs: jobStartMs + 250_000,
     stepsObj: {
       start_ref: { outcome: "success" },
       bootstrap_npm: { outcome: "success" },
@@ -553,6 +596,7 @@ test("setup budget guard rejects slow cumulative setup as setup-incomplete and r
     env: fxCrash.env,
     diagRoot: fxCrash.diagRoot,
     jobStatus: "failure",
+    nowMs: t0 + 25_000,
     stepsObj: {
       start_ref: { outcome: "success" },
       bootstrap_npm: { outcome: "success" },
@@ -932,11 +976,13 @@ test("end-to-end simulated remote pipeline preserves passing and failing verdict
       stepsObj: allSteps,
       jobStatus: scenario.passed ? "success" : "failure",
       caseSelector: sampleCaseExactKey,
+      nowMs: jobStartMs + 40_000,
     });
     assert.equal(summary.acceptanceEligible, false);
     assert.equal(summary.metadataVerification.ok, true, JSON.stringify(summary.metadataVerification));
     assert.equal(summary.metadataVerification.report.status, "verified-finalized");
-    assert.equal(summary.metadataVerification.manifest.status, "verified");
+    assert.equal(summary.metadataVerification.manifest.status, "verified-finalized");
+    assert.equal(summary.metadataVerification.manifest.phase, "finalized");
     assert.equal(summary.overallHealthy, scenario.passed);
     assert.equal(summary.outcomes.refStart, "passed");
     assert.equal(summary.outcomes.setup, "complete");
@@ -946,6 +992,8 @@ test("end-to-end simulated remote pipeline preserves passing and failing verdict
     assert.equal(summary.outcomes.payloadUpload, "complete");
     assert.equal(summary.outcomes.indexUpload, "success");
     assert.equal(summary.outcomes.refEnd, "passed");
+    assert.equal(summary.uploadSlots.parts[0].receiptMatched, true);
+    assert.equal(summary.uploadSlots.index.receiptValid, true);
     assert.equal(summary.uploadSlots.index.artifactId, "51999");
     assert.equal(summary.uploadSlots.index.digest, indexZip.zipSha256);
     assert.equal(summary.uploadSlots.index.receiptEmbedded, false);
@@ -1230,7 +1278,7 @@ test("partial upload failure preserves partial index and Tier-1 salvage while mi
 
   // Index upload failure fails closed even if jobStatus="success" is passed to summary CLI.
   const cliSummary = await runWorkflowActionCli(
-    ["summary", "--diag-root", fxMissingReceipt.diagRoot, "--job-status", "success"],
+    ["summary", "--diag-root", fxMissingReceipt.diagRoot, "--job-status", "success", "--now-ms", String(jobStartMs + 25_000)],
     {
       ...fxMissingReceipt.env,
       STEPS_JSON: JSON.stringify({
@@ -1298,6 +1346,7 @@ test("partial upload failure preserves partial index and Tier-1 salvage while mi
     env: fxCrashFin.env,
     diagRoot: fxCrashFin.diagRoot,
     jobStatus: "failure",
+    nowMs: jobStartMs + 20_000,
     stepsObj: {
       start_ref: { outcome: "success" },
       bootstrap_npm: { outcome: "success" },
@@ -1312,6 +1361,8 @@ test("partial upload failure preserves partial index and Tier-1 salvage while mi
       end_ref: { outcome: "success" },
     },
   });
+  assert.equal(cfSummary.metadataVerification.manifest.status, "verified-pre-upload");
+  assert.equal(cfSummary.metadataVerification.manifest.phase, "pre-upload");
   assert.equal(cfSummary.outcomes.payloadUpload, "failed");
   assert.equal(cfSummary.outcomes.finalize, "failed");
   assert.equal(cfSummary.overallHealthy, false);
@@ -1399,6 +1450,7 @@ test("ref movement at start or end, dirty worktree, and cancelled jobs are stric
     env: fxEndMove.env,
     diagRoot: fxEndMove.diagRoot,
     jobStatus: "failure",
+    nowMs: jobStartMs + 25_000,
     stepsObj: {
       start_ref: { outcome: "success" },
       bootstrap_npm: { outcome: "success" },
@@ -1442,6 +1494,7 @@ test("ref movement at start or end, dirty worktree, and cancelled jobs are stric
     env: fxCancel.env,
     diagRoot: fxCancel.diagRoot,
     jobStatus: "cancelled",
+    nowMs: jobStartMs + 25_000,
     stepsObj: {
       start_ref: { outcome: "success" },
       bootstrap_npm: { outcome: "success" },
@@ -1461,7 +1514,7 @@ test("ref movement at start or end, dirty worktree, and cancelled jobs are stric
   assert.equal(cancelSummary.timings.measured.browserStepWallMs, null);
   assert.equal(cancelSummary.overallHealthy, false);
   const cancelMd = renderDiagnosticSummaryMarkdown(cancelSummary);
-  assert.match(cancelMd, /Hard cancel or missing\/un-uploaded manifest\.json does not guarantee verified remote salvage/);
+  assert.match(cancelMd, /hard cancel, runner stalls beyond 60s margin, or missing manifest\.json does not guarantee verified remote salvage/i);
 
   // Verify exported schema constant unused check passes
   assert.equal(diagnosticEvidenceSchema, "ci-diagnostic-evidence-v1");
@@ -1470,10 +1523,11 @@ test("ref movement at start or end, dirty worktree, and cancelled jobs are stric
 
 test("operational post-browser deadline gates and preflight scratch guard enforce bounded salvage and fail closed cleanly", async t => {
   const jobStartMs = 1_700_000_600_000;
+  const opEndMs = jobStartMs + diagnosticOperationalJobBudgetMs;
 
-  // 1) Shared stage-budget boundary checks (exact cutoff vs 1ms below required reserve)
+  // 1) Shared stage-budget boundary checks (exact cutoff vs 1ms below required reserve) + GNU timeout kill check
   for (const [stage, requiredMs] of Object.entries(diagnosticStagePolicy.requiredRemainingMs)) {
-    const exactNow = jobStartMs + diagnosticOperationalJobBudgetMs - requiredMs;
+    const exactNow = opEndMs - requiredMs;
     const passDecision = evaluateStageBudget({ stage, jobStartMs, nowMs: exactNow });
     assert.equal(passDecision.allowed, true, `${stage} at exact threshold`);
     assert.equal(passDecision.status, "admitted");
@@ -1485,6 +1539,13 @@ test("operational post-browser deadline gates and preflight scratch guard enforc
     assert.equal(failDecision.headroomMs, -1);
     assert.match(failDecision.reason, /budget-incomplete/);
   }
+
+  const hangKill = spawnSync(
+    "timeout",
+    ["--signal=TERM", "--kill-after=1s", "1s", process.execPath, "-e", "setInterval(() => {}, 1000)"],
+    { encoding: "utf8" },
+  );
+  assert.equal(hangKill.status, 124);
 
   // 2) Browser finishes near deadline -> pack rejected as budget-incomplete, end_ref still admits & summary stays honest
   const fxNearPack = createTempRemoteRepo(t, { runId: "8930" });
@@ -1511,13 +1572,13 @@ test("operational post-browser deadline gates and preflight scratch guard enforc
   assert.equal(prepNearPack.ok, true);
   writeDiagnosticRunFixture(prepNearPack.resultsDir, prepNearPack.expectedIdentity, { passed: false });
 
-  // Remaining operational = 110_000ms (< 115_000ms required for pack) -> pack skipped as budget-incomplete.
+  // Remaining operational = 210_000ms (< 215_000ms required for pack) -> pack skipped as budget-incomplete.
   const nearPackRes = await runPack({
     env: fxNearPack.env,
     cwd: fxNearPack.repoDir,
     diagRoot: fxNearPack.diagRoot,
     jobStartMs,
-    nowMs: jobStartMs + diagnosticOperationalJobBudgetMs - 110_000,
+    nowMs: opEndMs - 210_000,
     resultsDir: prepNearPack.resultsDir,
     packDir: prepNearPack.packDir,
     expectedIdentityPath: prepNearPack.expectedIdentityPath,
@@ -1533,7 +1594,7 @@ test("operational post-browser deadline gates and preflight scratch guard enforc
     cwd: fxNearPack.repoDir,
     diagRoot: fxNearPack.diagRoot,
     jobStartMs,
-    nowMs: jobStartMs + diagnosticOperationalJobBudgetMs - 105_000,
+    nowMs: opEndMs - 205_000,
     uploadIndexOutcome: "skipped",
     allowLocalRemote: true,
   });
@@ -1543,6 +1604,7 @@ test("operational post-browser deadline gates and preflight scratch guard enforc
     env: fxNearPack.env,
     diagRoot: fxNearPack.diagRoot,
     jobStatus: "failure",
+    nowMs: opEndMs - 10_000,
     stepsObj: {
       start_ref: { outcome: "success" },
       prepare: { outcome: "success" },
@@ -1559,7 +1621,11 @@ test("operational post-browser deadline gates and preflight scratch guard enforc
   assert.equal(nearPackSummary.outcomes.pack, "budget-incomplete");
   assert.equal(nearPackSummary.outcomes.refEnd, "passed");
 
-  // 3) Slow part_01 -> gate_part_02 skips part_02 while part_01 receipt + partial index preserve Tier-1 salvage!
+  // 3) Worst-case permitted durations end-to-end:
+  //    prepare ends at R=945s -> 5s tr -> browser gate R=940s -> 720s browser + 5s tr -> pack R=215s runs 20s (R=195s)
+  //    -> part_01 admitted, runs 5s tr + full 60s upload + 5s tr (R=125s < 200s) -> gate_part_02 skips part_02
+  //    -> gate_part_02 takes 5s + 5s tr -> finalize R=115s runs 15s (R=100s) -> upload_index R=100s takes 5s tr + 60s + 5s tr
+  //    -> end_ref R=30s takes 15s + 5s tr -> summary R=10s succeeds inside 19m operational envelope!
   const fxMulti = createTempRemoteRepo(t, { runId: "8931" });
   writeFileSync(join(fxMulti.diagRoot, "state", "job-start.json"), JSON.stringify({ jobStartMs }) + "\n");
   runStartRef({
@@ -1577,10 +1643,22 @@ test("operational post-browser deadline gates and preflight scratch guard enforc
     diagRoot: fxMulti.diagRoot,
     jobStartMs,
     caseSelector: sampleCaseExactKey,
-    nowMs: jobStartMs + 10_000,
+    nowMs: opEndMs - 945_000,
     inventoryOverride: fxMulti.inventory,
     allowLocalRemote: true,
   });
+  assert.equal(prepMulti.ok, true);
+
+  const browserGatePass = runStageGate({
+    stage: "browser",
+    env: fxMulti.env,
+    diagRoot: fxMulti.diagRoot,
+    jobStartMs,
+    nowMs: opEndMs - 940_000,
+  });
+  assert.equal(browserGatePass.ok, true);
+  assert.equal(browserGatePass.decision.status, "admitted");
+
   const rawBlob = Buffer.concat(Array.from({ length: 80 }, (_, idx) => createHash("sha256").update(`p7-${idx}`).digest()));
   writeDiagnosticRunFixture(prepMulti.resultsDir, prepMulti.expectedIdentity, {
     passed: false,
@@ -1596,8 +1674,8 @@ test("operational post-browser deadline gates and preflight scratch guard enforc
     cwd: fxMulti.repoDir,
     diagRoot: fxMulti.diagRoot,
     jobStartMs,
-    nowMs: jobStartMs + diagnosticOperationalJobBudgetMs - 120_000,
-    postPackNowMs: jobStartMs + diagnosticOperationalJobBudgetMs - 92_000,
+    nowMs: opEndMs - 215_000,
+    postPackNowMs: opEndMs - 195_000,
     resultsDir: prepMulti.resultsDir,
     packDir: prepMulti.packDir,
     expectedIdentityPath: prepMulti.expectedIdentityPath,
@@ -1615,14 +1693,14 @@ test("operational post-browser deadline gates and preflight scratch guard enforc
     { method: 0 },
   );
 
-  // part_01 finishes leaving 87_000ms (< 90_000ms required by gate_part_02) -> skips part_02 cleanly!
+  // part_01 uses full 5s tr + 60s upload + 5s tr -> gate_part_02 at 125_000ms (< 200_000ms) skips part_02!
   const gate2Out = join(fxMulti.root, "gate2-out.txt");
   const gate2Res = runStageGate({
     stage: "part_02",
     env: fxMulti.env,
     diagRoot: fxMulti.diagRoot,
     jobStartMs,
-    nowMs: jobStartMs + diagnosticOperationalJobBudgetMs - 87_000,
+    nowMs: opEndMs - 125_000,
     githubOutputPath: gate2Out,
   });
   assert.equal(gate2Res.ok, false);
@@ -1642,13 +1720,13 @@ test("operational post-browser deadline gates and preflight scratch guard enforc
     part_03: { outcome: "skipped", outputs: {} },
   };
 
-  // Finalize still has 84_000ms >= 60_000ms, and upload_index has 80_000ms >= 45_000ms -> indexReady=true!
+  // gate_part_02 (5s) + 5s tr leaves 115_000ms -> finalize admitted, runs 15s -> 100_000ms leaves indexReady=true!
   const finSalvage = await runFinalize({
     env: fxMulti.env,
     diagRoot: fxMulti.diagRoot,
     jobStartMs,
-    nowMs: jobStartMs + diagnosticOperationalJobBudgetMs - 84_000,
-    postFinalizeNowMs: jobStartMs + diagnosticOperationalJobBudgetMs - 80_000,
+    nowMs: opEndMs - 115_000,
+    postFinalizeNowMs: opEndMs - 100_000,
     packDir: prepMulti.packDir,
     expectedIdentityPath: prepMulti.expectedIdentityPath,
     browserOutcome: "failure",
@@ -1666,20 +1744,23 @@ test("operational post-browser deadline gates and preflight scratch guard enforc
     "manifest.json",
     { method: 0 },
   );
-  runEndRef({
+  // upload_index uses 5s tr + 60s upload + 5s tr -> end_ref starts at 30_000ms (>= 30_000ms), takes 15s + 5s tr -> summary starts at 10_000ms!
+  const endSalvage = runEndRef({
     env: fxMulti.env,
     cwd: fxMulti.repoDir,
     diagRoot: fxMulti.diagRoot,
     jobStartMs,
-    nowMs: jobStartMs + diagnosticOperationalJobBudgetMs - 70_000,
+    nowMs: opEndMs - 30_000,
     uploadIndexOutcome: "success",
     allowLocalRemote: true,
   });
+  assert.equal(endSalvage.ok, true);
 
   const salvageSummary = buildDiagnosticSummary({
     env: fxMulti.env,
     diagRoot: fxMulti.diagRoot,
     jobStatus: "failure",
+    nowMs: opEndMs - 10_000,
     stepsObj: {
       ...multiSteps,
       finalize: { outcome: "failure" },
@@ -1689,6 +1770,9 @@ test("operational post-browser deadline gates and preflight scratch guard enforc
   });
   assert.equal(salvageSummary.overallHealthy, false);
   assert.equal(salvageSummary.metadataVerification.ok, true);
+  assert.equal(salvageSummary.metadataVerification.manifest.status, "verified-finalized");
+  assert.equal(salvageSummary.budget.browserGate.status, "admitted");
+  assert.equal(salvageSummary.budget.postBrowser.summary.status, "admitted");
   assert.equal(salvageSummary.outcomes.payloadUpload, "incomplete");
   assert.equal(salvageSummary.uploadSlots.parts[1].budgetStatus, "budget-incomplete");
   assert.equal(salvageSummary.uploadSlots.index.budgetStatus, "admitted");
@@ -1727,7 +1811,99 @@ test("operational post-browser deadline gates and preflight scratch guard enforc
   );
   assert.equal(restored.partial, true);
 
-  // 4) Exhausted budget before upload_index / finalize / end_ref -> fail closed, no silent success
+  // 3b) Admitted gate_part_02 with worst-case 59s upload + gate_part_03 rejection preserves full finalize/index/end_ref/summary tail
+  const fxPart2Env = createTempRemoteRepo(t, { runId: "8934" });
+  writeFileSync(join(fxPart2Env.diagRoot, "state", "job-start.json"), JSON.stringify({ jobStartMs }) + "\n");
+  runStartRef({
+    env: fxPart2Env.env,
+    cwd: fxPart2Env.repoDir,
+    diagRoot: fxPart2Env.diagRoot,
+    jobStartMs,
+    caseSelector: sampleCaseExactKey,
+    nowMs: jobStartMs + 2_000,
+    allowLocalRemote: true,
+  });
+  const prepP2Env = runPrepare({
+    env: fxPart2Env.env,
+    cwd: fxPart2Env.repoDir,
+    diagRoot: fxPart2Env.diagRoot,
+    jobStartMs,
+    caseSelector: sampleCaseExactKey,
+    nowMs: jobStartMs + 10_000,
+    inventoryOverride: fxPart2Env.inventory,
+    allowLocalRemote: true,
+  });
+  const smallBlobA = Buffer.concat(Array.from({ length: 35 }, (_, idx) => createHash("sha256").update(`p7a-${idx}`).digest()));
+  const smallBlobB = Buffer.concat(Array.from({ length: 35 }, (_, idx) => createHash("sha256").update(`p7b-${idx}`).digest()));
+  const p2Limits = { maxPartBytes: 2200, maxTier1PayloadBytes: 60_000, maxTotalPayloadBytes: 60_000 };
+  writeDiagnosticRunFixture(prepP2Env.resultsDir, prepP2Env.expectedIdentity, {
+    passed: false,
+    extraFiles: {
+      "case/error-context.md": "Tier-1 context for multi-part gate test\n",
+      "case/test-failed-1.png": smallBlobA,
+      "case/test-failed-2.png": smallBlobB,
+    },
+  });
+  const packP2Env = await runPack({
+    env: fxPart2Env.env,
+    cwd: fxPart2Env.repoDir,
+    diagRoot: fxPart2Env.diagRoot,
+    jobStartMs,
+    nowMs: opEndMs - 280_000,
+    postPackNowMs: opEndMs - 260_000,
+    resultsDir: prepP2Env.resultsDir,
+    packDir: prepP2Env.packDir,
+    expectedIdentityPath: prepP2Env.expectedIdentityPath,
+    limits: p2Limits,
+  });
+  assert.equal(packP2Env.ok, true);
+  assert.ok(packP2Env.manifest.parts.length >= 2);
+  // gate_part_02 at R=200_000 -> admitted -> 5s gate + 5s tr + 59s part_02 upload + 5s tr = 74s -> R=126_000 (< 190_000) -> gate_part_03 rejects
+  assert.equal(
+    runStageGate({ stage: "part_02", env: fxPart2Env.env, diagRoot: fxPart2Env.diagRoot, jobStartMs, nowMs: opEndMs - 200_000 }).ok,
+    true,
+  );
+  assert.equal(
+    runStageGate({ stage: "part_03", env: fxPart2Env.env, diagRoot: fxPart2Env.diagRoot, jobStartMs, nowMs: opEndMs - 126_000 }).ok,
+    false,
+  );
+  // gate_part_03 takes 5s + 5s tr -> finalize starts at R=116_000 >= 115_000!
+  const finP2Env = await runFinalize({
+    env: fxPart2Env.env,
+    diagRoot: fxPart2Env.diagRoot,
+    jobStartMs,
+    nowMs: opEndMs - 116_000,
+    postFinalizeNowMs: opEndMs - 101_000,
+    packDir: prepP2Env.packDir,
+    expectedIdentityPath: prepP2Env.expectedIdentityPath,
+    browserOutcome: "failure",
+    limits: p2Limits,
+    stepsObj: {
+      part_01: { outcome: "success", outputs: { "artifact-id": "72001", "artifact-digest": "1".repeat(64) } },
+      part_02: { outcome: "success", outputs: { "artifact-id": "72002", "artifact-digest": "2".repeat(64) } },
+      part_03: { outcome: "skipped", outputs: {} },
+    },
+  });
+  assert.equal(finP2Env.indexReady, true);
+  assert.equal(
+    runEndRef({
+      env: fxPart2Env.env,
+      cwd: fxPart2Env.repoDir,
+      diagRoot: fxPart2Env.diagRoot,
+      jobStartMs,
+      nowMs: opEndMs - 32_000,
+      uploadIndexOutcome: "success",
+      allowLocalRemote: true,
+    }).ok,
+    true,
+  );
+
+  // 4) Sol counterexamples & exhausted budget before upload_index / end_ref / summary -> fail closed cleanly
+  // Reject part_01 at 90s, upload_index at 45s, and end_ref at 25s; also reject slow prepare->browser transition & late summary.
+  assert.equal(evaluateStageBudget({ stage: "part_01", jobStartMs, nowMs: opEndMs - 90_000 }).allowed, false);
+  assert.equal(evaluateStageBudget({ stage: "upload_index", jobStartMs, nowMs: opEndMs - 45_000 }).allowed, false);
+  assert.equal(evaluateStageBudget({ stage: "end_ref", jobStartMs, nowMs: opEndMs - 25_000 }).allowed, false);
+
   const fxNoIdx = createTempRemoteRepo(t, { runId: "8932" });
   writeFileSync(join(fxNoIdx.diagRoot, "state", "job-start.json"), JSON.stringify({ jobStartMs }) + "\n");
   runStartRef({
@@ -1761,13 +1937,13 @@ test("operational post-browser deadline gates and preflight scratch guard enforc
     expectedIdentityPath: prepNoIdx.expectedIdentityPath,
   });
 
-  // Finalize starts at 62s remaining (>=60s), ends at 40s remaining (<45s required by upload_index)
+  // Finalize starts at 117s remaining (>=115s), ends at 45s remaining (<100s required by upload_index)
   const finNoIdx = await runFinalize({
     env: fxNoIdx.env,
     diagRoot: fxNoIdx.diagRoot,
     jobStartMs,
-    nowMs: jobStartMs + diagnosticOperationalJobBudgetMs - 62_000,
-    postFinalizeNowMs: jobStartMs + diagnosticOperationalJobBudgetMs - 40_000,
+    nowMs: opEndMs - 117_000,
+    postFinalizeNowMs: opEndMs - 45_000,
     packDir: prepNoIdx.packDir,
     expectedIdentityPath: prepNoIdx.expectedIdentityPath,
     browserOutcome: "success",
@@ -1777,13 +1953,13 @@ test("operational post-browser deadline gates and preflight scratch guard enforc
   assert.equal(finNoIdx.indexReady, false);
   assert.equal(finNoIdx.budgetStatus, "budget-incomplete");
 
-  // end_ref with only 20s remaining (< 25s) also fails closed as budget-incomplete
+  // end_ref with only 25s remaining (< 30s) also fails closed as budget-incomplete
   const endNoBudget = runEndRef({
     env: fxNoIdx.env,
     cwd: fxNoIdx.repoDir,
     diagRoot: fxNoIdx.diagRoot,
     jobStartMs,
-    nowMs: jobStartMs + diagnosticOperationalJobBudgetMs - 20_000,
+    nowMs: opEndMs - 25_000,
     uploadIndexOutcome: "skipped",
     allowLocalRemote: true,
   });
@@ -1791,7 +1967,7 @@ test("operational post-browser deadline gates and preflight scratch guard enforc
   assert.equal(endNoBudget.budgetStatus, "budget-incomplete");
 
   const cliNoIdx = await runWorkflowActionCli(
-    ["summary", "--diag-root", fxNoIdx.diagRoot, "--job-status", "success"],
+    ["summary", "--diag-root", fxNoIdx.diagRoot, "--job-status", "success", "--now-ms", String(opEndMs - 10_000)],
     {
       ...fxNoIdx.env,
       STEPS_JSON: JSON.stringify({
@@ -1810,6 +1986,96 @@ test("operational post-browser deadline gates and preflight scratch guard enforc
   assert.equal(cliNoIdx.payload.outcomes.finalize, "budget-incomplete");
   assert.equal(cliNoIdx.payload.outcomes.indexUpload, "budget-incomplete");
   assert.equal(cliNoIdx.payload.outcomes.refEnd, "budget-incomplete");
+
+  // Summary threshold evaluated (< 10_000ms remaining) -> marks budget.postBrowser.summary as budget-incomplete and exits 1
+  const cliLateSummary = await runWorkflowActionCli(
+    ["summary", "--diag-root", fxNoIdx.diagRoot, "--job-status", "success", "--now-ms", String(opEndMs - 9_999)],
+    {
+      ...fxNoIdx.env,
+      STEPS_JSON: JSON.stringify({
+        start_ref: { outcome: "success" },
+        prepare: { outcome: "success" },
+        browser: { outcome: "success" },
+        pack: { outcome: "success" },
+        part_01: { outcome: "skipped" },
+        finalize: { outcome: "failure" },
+        upload_index: { outcome: "skipped" },
+        end_ref: { outcome: "failure" },
+      }),
+    },
+  );
+  assert.equal(cliLateSummary.exitCode, 1);
+  assert.equal(cliLateSummary.payload.budget.postBrowser.summary.status, "budget-incomplete");
+  assert.equal(cliLateSummary.payload.overallHealthy, false);
+
+  // 4b) Slow prepare -> browser transition stops browserGate before runner.mjs starts and keeps summary coherent
+  const fxBrowserGateFail = createTempRemoteRepo(t, { runId: "8935" });
+  writeFileSync(join(fxBrowserGateFail.diagRoot, "state", "job-start.json"), JSON.stringify({ jobStartMs }) + "\n");
+  runStartRef({
+    env: fxBrowserGateFail.env,
+    cwd: fxBrowserGateFail.repoDir,
+    diagRoot: fxBrowserGateFail.diagRoot,
+    jobStartMs,
+    caseSelector: sampleCaseExactKey,
+    nowMs: jobStartMs + 2_000,
+    allowLocalRemote: true,
+  });
+  assert.equal(
+    runPrepare({
+      env: fxBrowserGateFail.env,
+      cwd: fxBrowserGateFail.repoDir,
+      diagRoot: fxBrowserGateFail.diagRoot,
+      jobStartMs,
+      caseSelector: sampleCaseExactKey,
+      nowMs: opEndMs - 945_000,
+      inventoryOverride: fxBrowserGateFail.inventory,
+      allowLocalRemote: true,
+    }).ok,
+    true,
+  );
+  // Delay between prepare and browser consumes >5s -> 939_999ms < 940_000ms -> rejected before runner.mjs
+  const browserGateFail = runStageGate({
+    stage: "browser",
+    env: fxBrowserGateFail.env,
+    diagRoot: fxBrowserGateFail.diagRoot,
+    jobStartMs,
+    nowMs: opEndMs - 939_999,
+  });
+  assert.equal(browserGateFail.ok, false);
+  assert.equal(browserGateFail.exitCode, 1);
+  assert.equal(browserGateFail.decision.status, "budget-incomplete");
+  assert.equal(
+    runEndRef({
+      env: fxBrowserGateFail.env,
+      cwd: fxBrowserGateFail.repoDir,
+      diagRoot: fxBrowserGateFail.diagRoot,
+      jobStartMs,
+      nowMs: opEndMs - 930_000,
+      uploadIndexOutcome: "skipped",
+      allowLocalRemote: true,
+    }).ok,
+    true,
+  );
+  const browserGateSummary = buildDiagnosticSummary({
+    env: fxBrowserGateFail.env,
+    diagRoot: fxBrowserGateFail.diagRoot,
+    jobStatus: "failure",
+    nowMs: opEndMs - 920_000,
+    stepsObj: {
+      start_ref: { outcome: "success" },
+      prepare: { outcome: "success" },
+      browser: { outcome: "failure" },
+      pack: { outcome: "skipped" },
+      part_01: { outcome: "skipped" },
+      finalize: { outcome: "skipped" },
+      upload_index: { outcome: "skipped" },
+      end_ref: { outcome: "success" },
+    },
+  });
+  assert.equal(browserGateSummary.metadataVerification.ok, true);
+  assert.equal(browserGateSummary.outcomes.browserStep, "budget-incomplete");
+  assert.equal(browserGateSummary.budget.browserGate.status, "budget-incomplete");
+  assert.equal(browserGateSummary.overallHealthy, false);
 
   // 5) Preflight scratch space guard rejects insufficient free disk and null disk sample before calling packer
   const fxDisk = createTempRemoteRepo(t, { runId: "8933" });
@@ -1961,18 +2227,22 @@ test("summary rejects corrupt, mismatched, contradictory, provisional, and stale
   // Baseline valid run -> summary CLI exits 0
   const baseRun = await buildHealthyRun("8940");
   const baseCli = await runWorkflowActionCli(
-    ["summary", "--diag-root", baseRun.fx.diagRoot, "--job-status", "success"],
+    ["summary", "--diag-root", baseRun.fx.diagRoot, "--job-status", "success", "--now-ms", String(jobStartMs + 25_000)],
     { ...baseRun.fx.env, STEPS_JSON: JSON.stringify(baseRun.stepsObj) },
   );
   assert.equal(baseCli.exitCode, 0);
   assert.equal(baseCli.payload.overallHealthy, true);
   assert.equal(baseCli.payload.metadataVerification.ok, true);
+  assert.equal(baseCli.payload.metadataVerification.manifest.status, "verified-finalized");
+  assert.equal(baseCli.payload.metadataVerification.manifest.phase, "finalized");
+  assert.equal(baseCli.payload.uploadSlots.parts[0].receiptMatched, true);
+  assert.equal(baseCli.payload.uploadSlots.index.receiptValid, true);
 
   // 1) Corrupt report JSON after otherwise successful pipeline -> no raw fallback, CLI exits 1
   const corruptRun = await buildHealthyRun("8941");
   writeFileSync(join(corruptRun.prep.resultsDir, diagnosticReportFileName), "{not valid json");
   const corruptCli = await runWorkflowActionCli(
-    ["summary", "--diag-root", corruptRun.fx.diagRoot, "--job-status", "success"],
+    ["summary", "--diag-root", corruptRun.fx.diagRoot, "--job-status", "success", "--now-ms", String(jobStartMs + 25_000)],
     { ...corruptRun.fx.env, STEPS_JSON: JSON.stringify(corruptRun.stepsObj) },
   );
   assert.equal(corruptCli.exitCode, 1);
@@ -1989,7 +2259,7 @@ test("summary rejects corrupt, mismatched, contradictory, provisional, and stale
   reportObj.identity.head = "0".repeat(40);
   writeFileSync(join(mismatchRun.prep.resultsDir, diagnosticReportFileName), JSON.stringify(reportObj, null, 2));
   const mismatchCli = await runWorkflowActionCli(
-    ["summary", "--diag-root", mismatchRun.fx.diagRoot, "--job-status", "success"],
+    ["summary", "--diag-root", mismatchRun.fx.diagRoot, "--job-status", "success", "--now-ms", String(jobStartMs + 25_000)],
     { ...mismatchRun.fx.env, STEPS_JSON: JSON.stringify(mismatchRun.stepsObj) },
   );
   assert.equal(mismatchCli.exitCode, 1);
@@ -2006,7 +2276,7 @@ test("summary rejects corrupt, mismatched, contradictory, provisional, and stale
   // Intentionally leave verdict="diagnostic-passed" and outcomes.test="passed"
   writeFileSync(join(contraRun.prep.resultsDir, diagnosticReportFileName), JSON.stringify(contraReport, null, 2));
   const contraCli = await runWorkflowActionCli(
-    ["summary", "--diag-root", contraRun.fx.diagRoot, "--job-status", "success"],
+    ["summary", "--diag-root", contraRun.fx.diagRoot, "--job-status", "success", "--now-ms", String(jobStartMs + 25_000)],
     { ...contraRun.fx.env, STEPS_JSON: JSON.stringify(contraRun.stepsObj) },
   );
   assert.equal(contraCli.exitCode, 1);
@@ -2057,6 +2327,7 @@ test("summary rejects corrupt, mismatched, contradictory, provisional, and stale
     env: fxProv.env,
     diagRoot: fxProv.diagRoot,
     jobStatus: "failure",
+    nowMs: jobStartMs + 25_000,
     stepsObj: {
       start_ref: { outcome: "success" },
       prepare: { outcome: "success" },
@@ -2076,7 +2347,7 @@ test("summary rejects corrupt, mismatched, contradictory, provisional, and stale
   const missingIdRun = await buildHealthyRun("8945");
   rmSync(missingIdRun.prep.expectedIdentityPath);
   const missingIdCli = await runWorkflowActionCli(
-    ["summary", "--diag-root", missingIdRun.fx.diagRoot, "--job-status", "success"],
+    ["summary", "--diag-root", missingIdRun.fx.diagRoot, "--job-status", "success", "--now-ms", String(jobStartMs + 25_000)],
     { ...missingIdRun.fx.env, STEPS_JSON: JSON.stringify(missingIdRun.stepsObj) },
   );
   assert.equal(missingIdCli.exitCode, 1);
@@ -2087,7 +2358,7 @@ test("summary rejects corrupt, mismatched, contradictory, provisional, and stale
   // 6) Failed step outcome with stale passed state metadata -> detected & step failure preserved
   const staleRun = await buildHealthyRun("8946");
   const staleCli = await runWorkflowActionCli(
-    ["summary", "--diag-root", staleRun.fx.diagRoot, "--job-status", "success"],
+    ["summary", "--diag-root", staleRun.fx.diagRoot, "--job-status", "success", "--now-ms", String(jobStartMs + 25_000)],
     {
       ...staleRun.fx.env,
       STEPS_JSON: JSON.stringify({
@@ -2115,7 +2386,7 @@ test("summary rejects corrupt, mismatched, contradictory, provisional, and stale
   writeFileSync(join(corruptStateRun.fx.diagRoot, "state", "timing.json"), "{broken");
   writeFileSync(join(corruptStateRun.prep.packDir, "manifest.json"), "{broken");
   const corruptStateCli = await runWorkflowActionCli(
-    ["summary", "--diag-root", corruptStateRun.fx.diagRoot, "--job-status", "success"],
+    ["summary", "--diag-root", corruptStateRun.fx.diagRoot, "--job-status", "success", "--now-ms", String(jobStartMs + 25_000)],
     { ...corruptStateRun.fx.env, STEPS_JSON: JSON.stringify(corruptStateRun.stepsObj) },
   );
   assert.equal(corruptStateCli.exitCode, 1);
@@ -2125,4 +2396,165 @@ test("summary rejects corrupt, mismatched, contradictory, provisional, and stale
   assert.equal(corruptStateCli.payload.bytes.observedBytes, null);
   assert.ok(corruptStateCli.payload.errors.some(e => /Corrupt timing\.json/.test(e)));
   assert.ok(corruptStateCli.payload.errors.some(e => /Corrupt manifest\.json/.test(e)));
+
+  // 8) Parseable tampered manifest.json (edited totals/entries/receipt without altering reportSummary hashes) -> unverified, null bytes
+  const tamperedManifestRun = await buildHealthyRun("8948");
+  const manifestPathTamper = join(tamperedManifestRun.prep.packDir, "manifest.json");
+  const tamperedManifest = JSON.parse(readFileSync(manifestPathTamper, "utf8"));
+  tamperedManifest.totals.observedBytes = 123_456_789;
+  tamperedManifest.entries = [];
+  tamperedManifest.parts[0].receipt.artifactId = "99999";
+  writeFileSync(manifestPathTamper, JSON.stringify(tamperedManifest, null, 2) + "\n");
+  const tamperedManifestCli = await runWorkflowActionCli(
+    ["summary", "--diag-root", tamperedManifestRun.fx.diagRoot, "--job-status", "success", "--now-ms", String(jobStartMs + 25_000)],
+    { ...tamperedManifestRun.fx.env, STEPS_JSON: JSON.stringify(tamperedManifestRun.stepsObj) },
+  );
+  assert.equal(tamperedManifestCli.exitCode, 1);
+  assert.equal(tamperedManifestCli.payload.metadataVerification.manifest.status, "unverified");
+  assert.equal(tamperedManifestCli.payload.metadataVerification.manifest.phase, "finalized");
+  assert.equal(tamperedManifestCli.payload.bytes.observedBytes, null);
+  assert.equal(tamperedManifestCli.payload.bytes.indexBytes, null);
+  assert.equal(tamperedManifestCli.payload.uploadSlots.index.bytes, null);
+  assert.equal(tamperedManifestCli.payload.overallHealthy, false);
+
+  // 9) Missing finalizeMeta.indexSha256 on finalized path with stale pre-upload manifest -> refuses packMeta hash fallback
+  const stalePreUploadRun = await buildHealthyRun("8949");
+  const preUploadSnapshot = await packDiagnosticEvidence(
+    stalePreUploadRun.prep.resultsDir,
+    join(stalePreUploadRun.fx.root, "preupload-pack"),
+    stalePreUploadRun.prep.expectedIdentity,
+  );
+  // Replace finalized manifest with a valid pre-upload-like manifest (not matching finalizeMeta.indexSha256)
+  // AND strip finalizeMeta.indexSha256 / indexBytes while keeping finalize: success.
+  writeFileSync(
+    join(stalePreUploadRun.prep.packDir, "manifest.json"),
+    readFileSync(preUploadSnapshot.indexPath),
+  );
+  const finMetaMissingHashPath = join(stalePreUploadRun.fx.diagRoot, "state", "finalize-meta.json");
+  const finMetaObj = JSON.parse(readFileSync(finMetaMissingHashPath, "utf8"));
+  delete finMetaObj.indexSha256;
+  delete finMetaObj.indexBytes;
+  writeFileSync(finMetaMissingHashPath, JSON.stringify(finMetaObj, null, 2) + "\n");
+  const missingFinHashCli = await runWorkflowActionCli(
+    ["summary", "--diag-root", stalePreUploadRun.fx.diagRoot, "--job-status", "success", "--now-ms", String(jobStartMs + 25_000)],
+    { ...stalePreUploadRun.fx.env, STEPS_JSON: JSON.stringify(stalePreUploadRun.stepsObj) },
+  );
+  assert.equal(missingFinHashCli.exitCode, 1);
+  assert.equal(missingFinHashCli.payload.metadataVerification.manifest.status, "unverified");
+  assert.equal(missingFinHashCli.payload.metadataVerification.manifest.checksumSource, "finalize-meta");
+  assert.equal(missingFinHashCli.payload.bytes.observedBytes, null);
+  assert.equal(missingFinHashCli.payload.overallHealthy, false);
+
+  // 10) Pre-upload-only manifest when finalize never ran -> explicitly labeled verified-pre-upload / not overallHealthy
+  const fxPreOnly = createTempRemoteRepo(t, { runId: "8950" });
+  writeFileSync(join(fxPreOnly.diagRoot, "state", "job-start.json"), JSON.stringify({ jobStartMs }) + "\n");
+  runStartRef({
+    env: fxPreOnly.env,
+    cwd: fxPreOnly.repoDir,
+    diagRoot: fxPreOnly.diagRoot,
+    jobStartMs,
+    caseSelector: sampleCaseExactKey,
+    nowMs: jobStartMs + 2_000,
+    allowLocalRemote: true,
+  });
+  const prepPreOnly = runPrepare({
+    env: fxPreOnly.env,
+    cwd: fxPreOnly.repoDir,
+    diagRoot: fxPreOnly.diagRoot,
+    jobStartMs,
+    caseSelector: sampleCaseExactKey,
+    nowMs: jobStartMs + 6_000,
+    inventoryOverride: fxPreOnly.inventory,
+    allowLocalRemote: true,
+  });
+  writeDiagnosticRunFixture(prepPreOnly.resultsDir, prepPreOnly.expectedIdentity, { passed: true });
+  await runPack({
+    env: fxPreOnly.env,
+    cwd: fxPreOnly.repoDir,
+    diagRoot: fxPreOnly.diagRoot,
+    jobStartMs,
+    nowMs: jobStartMs + 10_000,
+    resultsDir: prepPreOnly.resultsDir,
+    packDir: prepPreOnly.packDir,
+    expectedIdentityPath: prepPreOnly.expectedIdentityPath,
+  });
+  runEndRef({
+    env: fxPreOnly.env,
+    cwd: fxPreOnly.repoDir,
+    diagRoot: fxPreOnly.diagRoot,
+    jobStartMs,
+    nowMs: jobStartMs + 12_000,
+    uploadIndexOutcome: "skipped",
+    allowLocalRemote: true,
+  });
+  const preOnlyCli = await runWorkflowActionCli(
+    ["summary", "--diag-root", fxPreOnly.diagRoot, "--job-status", "success", "--now-ms", String(jobStartMs + 15_000)],
+    {
+      ...fxPreOnly.env,
+      STEPS_JSON: JSON.stringify({
+        start_ref: { outcome: "success" },
+        bootstrap_npm: { outcome: "success" },
+        npm_ci: { outcome: "success" },
+        install_chromium: { outcome: "success" },
+        prepare: { outcome: "success" },
+        browser: { outcome: "success" },
+        pack: { outcome: "success" },
+        part_01: { outcome: "skipped" },
+        finalize: { outcome: "skipped" },
+        upload_index: { outcome: "skipped" },
+        end_ref: { outcome: "success" },
+      }),
+    },
+  );
+  assert.equal(preOnlyCli.exitCode, 1);
+  assert.equal(preOnlyCli.payload.metadataVerification.manifest.status, "verified-pre-upload");
+  assert.equal(preOnlyCli.payload.metadataVerification.manifest.phase, "pre-upload");
+  assert.equal(preOnlyCli.payload.metadataVerification.manifest.checksumSource, "pack-meta");
+  assert.equal(preOnlyCli.payload.overallHealthy, false);
+
+  // 11) Mismatching steps.part_01 receipt vs finalized manifest receipt -> detected, no fake authoritative ID shown
+  const partMismatchRun = await buildHealthyRun("8951");
+  const partMismatchCli = await runWorkflowActionCli(
+    ["summary", "--diag-root", partMismatchRun.fx.diagRoot, "--job-status", "success", "--now-ms", String(jobStartMs + 25_000)],
+    {
+      ...partMismatchRun.fx.env,
+      STEPS_JSON: JSON.stringify({
+        ...partMismatchRun.stepsObj,
+        part_01: {
+          outcome: "success",
+          outputs: { "artifact-id": "81002", "artifact-digest": "b".repeat(64) },
+        },
+      }),
+    },
+  );
+  assert.equal(partMismatchCli.exitCode, 1);
+  assert.equal(partMismatchCli.payload.metadataVerification.crossCheck.ok, false);
+  assert.ok(partMismatchCli.payload.metadataVerification.crossCheck.reasons.some(r => /mismatches finalized manifest receipt/.test(r)));
+  assert.equal(partMismatchCli.payload.uploadSlots.parts[0].receiptMatched, false);
+  assert.equal(partMismatchCli.payload.uploadSlots.parts[0].stepArtifactId, "81002");
+  assert.equal(partMismatchCli.payload.uploadSlots.parts[0].manifestArtifactId, "81001");
+  assert.equal(partMismatchCli.payload.uploadSlots.parts[0].artifactId, null);
+  assert.equal(partMismatchCli.payload.uploadSlots.parts[0].digest, null);
+  assert.equal(partMismatchCli.payload.overallHealthy, false);
+
+  // 12) Missing or malformed external upload_index receipt on upload_index: success -> fails closed
+  const missingIdxReceiptRun = await buildHealthyRun("8952");
+  const missingIdxReceiptCli = await runWorkflowActionCli(
+    ["summary", "--diag-root", missingIdxReceiptRun.fx.diagRoot, "--job-status", "success", "--now-ms", String(jobStartMs + 25_000)],
+    {
+      ...missingIdxReceiptRun.fx.env,
+      STEPS_JSON: JSON.stringify({
+        ...missingIdxReceiptRun.stepsObj,
+        upload_index: { outcome: "success", outputs: { "artifact-id": "not-int", "artifact-digest": "short" } },
+      }),
+    },
+  );
+  assert.equal(missingIdxReceiptCli.exitCode, 1);
+  assert.equal(missingIdxReceiptCli.payload.metadataVerification.crossCheck.ok, false);
+  assert.ok(missingIdxReceiptCli.payload.metadataVerification.crossCheck.reasons.some(r => /upload_index step succeeded but output artifact-id/.test(r)));
+  assert.equal(missingIdxReceiptCli.payload.uploadSlots.index.receiptValid, false);
+  assert.equal(missingIdxReceiptCli.payload.uploadSlots.index.artifactId, null);
+  assert.equal(missingIdxReceiptCli.payload.uploadSlots.index.digest, null);
+  assert.equal(missingIdxReceiptCli.payload.uploadSlots.index.receiptEmbedded, false);
+  assert.equal(missingIdxReceiptCli.payload.overallHealthy, false);
 });

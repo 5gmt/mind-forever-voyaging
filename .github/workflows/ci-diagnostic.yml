@@ -129,6 +129,8 @@ jobs:
           DIAG_JOB_START_MS: ${{ steps.job_start.outputs.started_at_ms }}
           DIAG_RESULTS_DIR: ${{ steps.prepare.outputs.results_dir }}
         run: |
+          timeout --signal=TERM --kill-after=2s 3s node scripts/ci-diagnostic/workflow-action.mjs gate --stage browser
+          echo "browser_started=true" >> "$GITHUB_OUTPUT"
           node scripts/ci-diagnostic/workflow-action.mjs mark --phase browser --edge start
           rc=0
           node scripts/ci-diagnostic/runner.mjs \
@@ -141,7 +143,7 @@ jobs:
 
       - name: Pack bounded Tier-1 diagnostic evidence
         id: pack
-        if: ${{ !cancelled() && steps.prepare.outputs.browser_allowed == 'true' }}
+        if: ${{ !cancelled() && steps.prepare.outputs.browser_allowed == 'true' && steps.browser.outputs.browser_started == 'true' }}
         timeout-minutes: 1
         env:
           DIAG_ROOT: ${{ steps.job_start.outputs.diag_root }}
@@ -150,7 +152,7 @@ jobs:
           DIAG_PACK_DIR: ${{ steps.prepare.outputs.pack_dir }}
           DIAG_EXPECTED_IDENTITY: ${{ steps.prepare.outputs.expected_identity_path }}
         run: |
-          node scripts/ci-diagnostic/workflow-action.mjs pack \
+          timeout --signal=TERM --kill-after=2s 18s node scripts/ci-diagnostic/workflow-action.mjs pack \
             --results-dir "$DIAG_RESULTS_DIR" \
             --pack-dir "$DIAG_PACK_DIR" \
             --expected-identity "$DIAG_EXPECTED_IDENTITY"
@@ -174,7 +176,7 @@ jobs:
         env:
           DIAG_ROOT: ${{ steps.job_start.outputs.diag_root }}
           DIAG_JOB_START_MS: ${{ steps.job_start.outputs.started_at_ms }}
-        run: node scripts/ci-diagnostic/workflow-action.mjs gate --stage part_02
+        run: timeout --signal=TERM --kill-after=2s 3s node scripts/ci-diagnostic/workflow-action.mjs gate --stage part_02
 
       - name: Upload bounded payload 02 (Tier-1)
         id: part_02
@@ -195,7 +197,7 @@ jobs:
         env:
           DIAG_ROOT: ${{ steps.job_start.outputs.diag_root }}
           DIAG_JOB_START_MS: ${{ steps.job_start.outputs.started_at_ms }}
-        run: node scripts/ci-diagnostic/workflow-action.mjs gate --stage part_03
+        run: timeout --signal=TERM --kill-after=2s 3s node scripts/ci-diagnostic/workflow-action.mjs gate --stage part_03
 
       - name: Upload bounded payload 03 (Tier-1)
         id: part_03
@@ -221,7 +223,7 @@ jobs:
           BROWSER_OUTCOME: ${{ steps.browser.outcome }}
           STEPS_JSON: ${{ toJSON(steps) }}
         run: |
-          node scripts/ci-diagnostic/workflow-action.mjs finalize \
+          timeout --signal=TERM --kill-after=2s 13s node scripts/ci-diagnostic/workflow-action.mjs finalize \
             --pack-dir "$DIAG_PACK_DIR" \
             --expected-identity "$DIAG_EXPECTED_IDENTITY"
 
@@ -245,7 +247,7 @@ jobs:
           DIAG_ROOT: ${{ steps.job_start.outputs.diag_root }}
           DIAG_JOB_START_MS: ${{ steps.job_start.outputs.started_at_ms }}
           UPLOAD_INDEX_OUTCOME: ${{ steps.upload_index.outcome }}
-        run: node scripts/ci-diagnostic/workflow-action.mjs end-ref
+        run: timeout --signal=TERM --kill-after=2s 13s node scripts/ci-diagnostic/workflow-action.mjs end-ref
 
       - name: Publish diagnostic summary (measured vs estimated vs unmeasured)
         id: summary
@@ -256,4 +258,4 @@ jobs:
           DIAG_JOB_START_MS: ${{ steps.job_start.outputs.started_at_ms }}
           JOB_STATUS: ${{ job.status }}
           STEPS_JSON: ${{ toJSON(steps) }}
-        run: node scripts/ci-diagnostic/workflow-action.mjs summary
+        run: timeout --signal=TERM --kill-after=2s 8s node scripts/ci-diagnostic/workflow-action.mjs summary
