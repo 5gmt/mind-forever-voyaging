@@ -1,5 +1,7 @@
+import { createHash } from "node:crypto";
 import {
   appendFileSync,
+  createReadStream,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -12,14 +14,21 @@ import {
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
+  assertIdentityMatchesExpected,
   assertIndependentExpectedIdentityPath,
   assertSafeToken,
+  diagnosticProvenanceFileName,
   hasControlChar,
   isPlainObject,
+  loadDiagnosticProvenance,
   validateExpectedIdentity,
   verifyRemoteGitRef,
 } from "./identity.mjs";
-import { diagnosticReportFileName, loadDiagnosticReport } from "./reporter.mjs";
+import {
+  diagnosticReportFileName,
+  evaluateDiagnosticReport,
+  loadDiagnosticReport,
+} from "./reporter.mjs";
 import {
   buildDiagnosticIdentity,
   defaultDiagnosticGlobalTimeoutMs,
@@ -32,6 +41,7 @@ import {
   verifyExactExecutionPlan,
 } from "./selector.mjs";
 import {
+  diagnosticEvidenceSchema,
   finalizeDiagnosticUploads,
   packDiagnosticEvidence,
   remoteProfileLimits,
@@ -45,11 +55,50 @@ export const diagnosticInstallChromiumTimeoutMinutes = 5;
 export const diagnosticBrowserStepTimeoutMinutes = 12;
 export const diagnosticPlaywrightGlobalTimeoutMs = defaultDiagnosticGlobalTimeoutMs;
 export const diagnosticPostBrowserReserveMs = 3 * 60 * 1000;
+export const diagnosticUnobservedMarginMs = 60 * 1000;
+export const diagnosticOperationalJobBudgetMs =
+  diagnosticJobTimeoutMinutes * 60 * 1000 - diagnosticUnobservedMarginMs;
 export const diagnosticMaxSetupBudgetMs =
-  (diagnosticJobTimeoutMinutes - diagnosticBrowserStepTimeoutMinutes) * 60 * 1000 -
+  diagnosticOperationalJobBudgetMs -
+  diagnosticBrowserStepTimeoutMinutes * 60 * 1000 -
   diagnosticPostBrowserReserveMs;
+export const diagnosticMinFreeDiskMarginBytes = 128 * 1024 * 1024;
 export const diagnosticMaxUploadSlots = remoteProfileLimits.maxParts;
 export const diagnosticAllowedSlotKeys = Object.freeze(["part_01", "part_02", "part_03"]);
+export const diagnosticStagePolicy = Object.freeze({
+  stepTimeoutMinutes: Object.freeze({
+    pack: 1,
+    part_01: 1,
+    gate_part_02: 1,
+    part_02: 1,
+    gate_part_03: 1,
+    part_03: 1,
+    finalize: 1,
+    upload_index: 1,
+    end_ref: 1,
+    summary: 1,
+  }),
+  stageDurationReserveMs: Object.freeze({
+    pack: 25_000,
+    part_01: 30_000,
+    part_02: 30_000,
+    part_03: 30_000,
+    finalize: 15_000,
+    upload_index: 20_000,
+    end_ref: 15_000,
+    summary: 10_000,
+  }),
+  requiredRemainingMs: Object.freeze({
+    pack: 115_000,
+    part_01: 90_000,
+    part_02: 90_000,
+    part_03: 90_000,
+    finalize: 60_000,
+    upload_index: 45_000,
+    end_ref: 25_000,
+    summary: 10_000,
+  }),
+});
 
 const trackedPhases = new Set(["bootstrapNpm", "npmCi", "installChromium", "browser"]);
 const outputKeyPattern = /^[A-Za-z_][A-Za-z0-9_]*$/;
@@ -223,38 +272,81 @@ function loadOrInitTiming(diagRoot, jobStartMs = null) {
   };
 }
 
+function parseNonNegativeSafeInt(value, label) {
+  const num = typeof value === "string" && /^\d+$/.test(value.trim()) ? Number(value.trim()) : value;
+  if (typeof num !== "number" || !Number.isSafeInteger(num) || num < 0) {
+    throw new Error(`Invalid ${label}: must be a non-negative safe integer`);
+  }
+  return num;
+}
+
+function sha256FileStream(filePath) {
+  return new Promise((resolvePromise, rejectPromise) => {
+    const hash = createHash("sha256");
+    let size = 0;
+    const stream = createReadStream(filePath);
+    stream.on("data", chunk => {
+      size += chunk.length;
+      hash.update(chunk);
+    });
+    stream.on("error", rejectPromise);
+    stream.on("end", () => {
+      resolvePromise({ sha256: hash.digest("hex"), size });
+    });
+  });
+}
+
+function updateBudgetState(diagRoot, patchFn) {
+  const paths = statePaths(diagRoot);
+  const existing = readJsonIfExists(paths.budgetFile);
+  if (existing.error) {
+    return null;
+  }
+  const base = existing.data && isPlainObject(existing.data) ? existing.data : {};
+  const next = patchFn({
+    ...base,
+    postBrowser: isPlainObject(base.postBrowser) ? { ...base.postBrowser } : {},
+  });
+  writeJsonAtomic(paths.budgetFile, next);
+  return next;
+}
+
 export function evaluateSetupBudget({
   jobStartMs,
   nowMs = Date.now(),
   jobTimeoutMs = diagnosticJobTimeoutMinutes * 60 * 1000,
+  unobservedMarginMs = diagnosticUnobservedMarginMs,
   browserStepTimeoutMs = diagnosticBrowserStepTimeoutMinutes * 60 * 1000,
   postBrowserReserveMs = diagnosticPostBrowserReserveMs,
 } = {}) {
   const start = parsePositiveTimestampMs(jobStartMs, "jobStartMs");
   const now = parsePositiveTimestampMs(nowMs, "nowMs");
   const jobBudget = parsePositiveTimestampMs(jobTimeoutMs, "jobTimeoutMs");
+  const margin = parseNonNegativeSafeInt(unobservedMarginMs, "unobservedMarginMs");
   const browserBudget = parsePositiveTimestampMs(browserStepTimeoutMs, "browserStepTimeoutMs");
   const reserve = parsePositiveTimestampMs(postBrowserReserveMs, "postBrowserReserveMs");
 
+  const operationalJobBudgetMs = jobBudget - margin;
   const requiredRemainingMs = browserBudget + reserve;
-  if (jobBudget <= requiredRemainingMs) {
+  if (operationalJobBudgetMs <= requiredRemainingMs) {
     throw new Error(
-      `Invalid budget configuration: jobTimeoutMs (${jobBudget}) must exceed browserStepTimeoutMs + postBrowserReserveMs (${requiredRemainingMs})`,
+      `Invalid budget configuration: operationalJobBudgetMs (${operationalJobBudgetMs} = ${jobBudget} - ${margin}) must exceed browserStepTimeoutMs + postBrowserReserveMs (${requiredRemainingMs})`,
     );
   }
   if (now < start - 1000) {
     throw new Error(`Invalid clock reading: nowMs (${now}) precedes jobStartMs (${start})`);
   }
 
-  const setupElapsedMs = Math.max(0, now - start);
-  const maxSetupBudgetMs = jobBudget - requiredRemainingMs;
-  const remainingJobMs = Math.max(0, jobBudget - setupElapsedMs);
-  const headroomMs = remainingJobMs - requiredRemainingMs;
-  const allowed = remainingJobMs >= requiredRemainingMs;
+  const elapsedSinceJobStartMs = Math.max(0, now - start);
+  const maxSetupBudgetMs = operationalJobBudgetMs - requiredRemainingMs;
+  const remainingOperationalMs = Math.max(0, operationalJobBudgetMs - elapsedSinceJobStartMs);
+  const remainingRawJobMs = Math.max(0, jobBudget - elapsedSinceJobStartMs);
+  const headroomMs = remainingOperationalMs - requiredRemainingMs;
+  const allowed = remainingOperationalMs >= requiredRemainingMs;
   const status = allowed ? "complete" : "setup-incomplete";
   const reason = allowed
     ? null
-    : `Setup elapsed ${setupElapsedMs}ms leaves ${remainingJobMs}ms remaining in ${jobBudget}ms job budget, below required ${requiredRemainingMs}ms (${browserBudget}ms browser step + ${reserve}ms post-browser finalization reserve)`;
+    : `Elapsed ${elapsedSinceJobStartMs}ms since job_start leaves ${remainingOperationalMs}ms operational budget (after ${margin}ms unobserved init/transition margin from ${jobBudget}ms hard job limit), below required ${requiredRemainingMs}ms (${browserBudget}ms browser step + ${reserve}ms post-browser reserve)`;
 
   return {
     allowed,
@@ -262,13 +354,192 @@ export function evaluateSetupBudget({
     jobStartMs: start,
     nowMs: now,
     jobTimeoutMs: jobBudget,
+    unobservedMarginMs: margin,
+    operationalJobBudgetMs,
     browserStepTimeoutMs: browserBudget,
     postBrowserReserveMs: reserve,
     maxSetupBudgetMs,
     requiredRemainingMs,
-    setupElapsedMs,
-    remainingJobMs,
+    setupElapsedMs: elapsedSinceJobStartMs,
+    elapsedSinceJobStartMs,
+    remainingOperationalMs,
+    remainingRawJobMs,
+    remainingJobMs: remainingOperationalMs,
     headroomMs,
+    clockBasis: "first-user-step-interval-excludes-runner-init",
+    reason,
+  };
+}
+
+export function evaluateStageBudget({
+  stage,
+  jobStartMs,
+  nowMs = Date.now(),
+  jobTimeoutMs = diagnosticJobTimeoutMinutes * 60 * 1000,
+  unobservedMarginMs = diagnosticUnobservedMarginMs,
+  stagePolicy = diagnosticStagePolicy,
+} = {}) {
+  const requiredMap = stagePolicy?.requiredRemainingMs;
+  if (!isPlainObject(requiredMap) || !Object.hasOwn(requiredMap, stage)) {
+    throw new Error(`Unknown diagnostic stage for budget evaluation: ${String(stage)}`);
+  }
+  const start = parsePositiveTimestampMs(jobStartMs, "jobStartMs");
+  const now = parsePositiveTimestampMs(nowMs, "nowMs");
+  const jobBudget = parsePositiveTimestampMs(jobTimeoutMs, "jobTimeoutMs");
+  const margin = parseNonNegativeSafeInt(unobservedMarginMs, "unobservedMarginMs");
+  const operationalJobBudgetMs = jobBudget - margin;
+  if (operationalJobBudgetMs <= 0) {
+    throw new Error(`Invalid operationalJobBudgetMs (${operationalJobBudgetMs})`);
+  }
+  if (now < start - 1000) {
+    throw new Error(`Invalid clock reading: nowMs (${now}) precedes jobStartMs (${start})`);
+  }
+
+  const requiredRemainingMs = parseNonNegativeSafeInt(requiredMap[stage], `stagePolicy.requiredRemainingMs.${stage}`);
+  const stepTimeoutMinutes = stagePolicy?.stepTimeoutMinutes?.[stage] ?? null;
+  const elapsedSinceJobStartMs = Math.max(0, now - start);
+  const remainingOperationalMs = Math.max(0, operationalJobBudgetMs - elapsedSinceJobStartMs);
+  const remainingRawJobMs = Math.max(0, jobBudget - elapsedSinceJobStartMs);
+  const headroomMs = remainingOperationalMs - requiredRemainingMs;
+  const allowed = remainingOperationalMs >= requiredRemainingMs;
+  const status = allowed ? "admitted" : "budget-incomplete";
+  const reason = allowed
+    ? null
+    : `Stage ${stage} skipped (budget-incomplete): elapsed ${elapsedSinceJobStartMs}ms since job_start leaves ${remainingOperationalMs}ms operational budget (after ${margin}ms margin from ${jobBudget}ms hard limit), below required ${requiredRemainingMs}ms`;
+
+  return {
+    stage,
+    allowed,
+    status,
+    jobStartMs: start,
+    nowMs: now,
+    jobTimeoutMs: jobBudget,
+    unobservedMarginMs: margin,
+    operationalJobBudgetMs,
+    stepTimeoutMinutes,
+    elapsedSinceJobStartMs,
+    remainingOperationalMs,
+    remainingRawJobMs,
+    requiredRemainingMs,
+    headroomMs,
+    clockBasis: "first-user-step-interval-excludes-runner-init",
+    reason,
+  };
+}
+
+export function measureDirectorySourceBytes(dirPath) {
+  const resolved = resolve(dirPath);
+  if (!existsSync(resolved)) {
+    return { path: resolved, exists: false, totalBytes: 0, fileCount: 0, symlinkSkippedCount: 0 };
+  }
+  const rootStat = lstatSync(resolved);
+  if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+    return {
+      path: resolved,
+      exists: true,
+      totalBytes: rootStat.isFile() ? rootStat.size : 0,
+      fileCount: rootStat.isFile() ? 1 : 0,
+      symlinkSkippedCount: rootStat.isSymbolicLink() ? 1 : 0,
+    };
+  }
+  let totalBytes = 0;
+  let fileCount = 0;
+  let symlinkSkippedCount = 0;
+  const stack = [resolved];
+  while (stack.length > 0) {
+    const current = stack.pop();
+    for (const entry of readdirSync(current, { withFileTypes: true })) {
+      const fullPath = join(current, entry.name);
+      const stat = lstatSync(fullPath);
+      if (stat.isSymbolicLink()) {
+        symlinkSkippedCount++;
+        continue;
+      }
+      if (stat.isDirectory()) {
+        stack.push(fullPath);
+      } else if (stat.isFile()) {
+        fileCount++;
+        totalBytes += stat.size;
+      }
+    }
+  }
+  return { path: resolved, exists: true, totalBytes, fileCount, symlinkSkippedCount };
+}
+
+function deepestExistingSampleTarget(targetPath) {
+  let cursor = resolve(targetPath);
+  while (!existsSync(cursor)) {
+    const parent = dirname(cursor);
+    if (parent === cursor) break;
+    cursor = parent;
+  }
+  return cursor;
+}
+
+export function evaluatePackScratchSpace({
+  resultsDir,
+  packTargetPath,
+  limits = remoteProfileLimits,
+  minFreeDiskMarginBytes = diagnosticMinFreeDiskMarginBytes,
+  diskSampleOverride,
+} = {}) {
+  const margin = parseNonNegativeSafeInt(minFreeDiskMarginBytes, "minFreeDiskMarginBytes");
+  const maxTotalPayload = parsePositiveTimestampMs(
+    limits?.maxTotalPayloadBytes ?? remoteProfileLimits.maxTotalPayloadBytes,
+    "limits.maxTotalPayloadBytes",
+  );
+  const maxFinalIndex = parsePositiveTimestampMs(
+    limits?.maxFinalIndexBytes ?? remoteProfileLimits.maxFinalIndexBytes,
+    "limits.maxFinalIndexBytes",
+  );
+
+  const source = measureDirectorySourceBytes(resultsDir);
+  const estimatedScratchBytes = Math.min(source.totalBytes, maxTotalPayload) * 2 + maxFinalIndex * 2;
+  const requiredAvailableBytes = estimatedScratchBytes + margin;
+
+  const sample =
+    diskSampleOverride !== undefined
+      ? diskSampleOverride
+      : sampleFilesystemDisk(deepestExistingSampleTarget(packTargetPath));
+  const validSample =
+    isPlainObject(sample) &&
+    typeof sample.availableBytes === "number" &&
+    Number.isFinite(sample.availableBytes) &&
+    sample.availableBytes >= 0;
+
+  const note = "point-in-time preflight filesystem sample; NOT OS-wide peak disk and NOT an ENOSPC solution";
+
+  if (!validSample) {
+    return {
+      allowed: false,
+      status: "scratch-check-unavailable",
+      source,
+      estimatedScratchBytes,
+      minFreeDiskMarginBytes: margin,
+      requiredAvailableBytes,
+      availableBytes: null,
+      diskSample: null,
+      note,
+      reason: "Preflight pack scratch disk sample unavailable (failing closed)",
+    };
+  }
+
+  const allowed = sample.availableBytes >= requiredAvailableBytes;
+  const status = allowed ? "ok" : "insufficient-disk";
+  const reason = allowed
+    ? null
+    : `Preflight pack scratch check failed: available ${sample.availableBytes} B < required ${requiredAvailableBytes} B (estimatedScratch=${estimatedScratchBytes} B + safetyMargin=${margin} B)`;
+
+  return {
+    allowed,
+    status,
+    source,
+    estimatedScratchBytes,
+    minFreeDiskMarginBytes: margin,
+    requiredAvailableBytes,
+    availableBytes: sample.availableBytes,
+    diskSample: sample,
+    note,
     reason,
   };
 }
@@ -301,7 +572,7 @@ export function extractDiagnosticUploadResults(stepsObj) {
   return uploadResults;
 }
 
-export function verifyExactUploadSlots(packDir, manifest, outputs, { cwd = process.cwd() } = {}) {
+export async function verifyExactUploadSlots(packDir, manifest, outputs, { cwd = process.cwd() } = {}) {
   if (!isPlainObject(manifest)) {
     throw new Error("Diagnostic manifest must be a plain object");
   }
@@ -410,6 +681,12 @@ export function verifyExactUploadSlots(packDir, manifest, outputs, { cwd = proce
     const stat = lstatSync(resolvedPartPath);
     if (!stat.isFile() || stat.size !== part.size) {
       throw new Error(`Upload slot ${key} target is not a matching regular file: ${resolvedPartPath}`);
+    }
+    const actualDigest = await sha256FileStream(resolvedPartPath);
+    if (actualDigest.size !== part.size || actualDigest.sha256 !== part.sha256) {
+      throw new Error(
+        `Upload slot ${key} file digest mismatch on disk (${actualDigest.sha256} vs ${part.sha256})`,
+      );
     }
     seenNames.add(outName);
     seenFiles.add(outFile);
@@ -576,6 +853,7 @@ export function runPrepare({
   githubOutputPath,
   inventoryOverride,
   jobTimeoutMs = diagnosticJobTimeoutMinutes * 60 * 1000,
+  unobservedMarginMs = diagnosticUnobservedMarginMs,
   browserStepTimeoutMs = diagnosticBrowserStepTimeoutMinutes * 60 * 1000,
   postBrowserReserveMs = diagnosticPostBrowserReserveMs,
 } = {}) {
@@ -600,6 +878,8 @@ export function runPrepare({
     const budgetRecord = {
       ...budget,
       browserAllowed: false,
+      postBrowser: {},
+      scratchGuard: null,
       error: errorMsg ?? budget.reason,
     };
     writeJsonAtomic(paths.budgetFile, budgetRecord);
@@ -619,6 +899,7 @@ export function runPrepare({
     jobStartMs: resolvedJobStartMs,
     nowMs: startedAtMs,
     jobTimeoutMs,
+    unobservedMarginMs,
     browserStepTimeoutMs,
     postBrowserReserveMs,
   });
@@ -671,6 +952,7 @@ export function runPrepare({
       jobStartMs: resolvedJobStartMs,
       nowMs: postNowMs,
       jobTimeoutMs,
+      unobservedMarginMs,
       browserStepTimeoutMs,
       postBrowserReserveMs,
     });
@@ -689,7 +971,13 @@ export function runPrepare({
     if (disk) timing.diskSamples.prepare = disk;
     writeJsonAtomic(paths.timingFile, timing);
 
-    const budgetRecord = { ...postBudget, browserAllowed: true, error: null };
+    const budgetRecord = {
+      ...postBudget,
+      browserAllowed: true,
+      postBrowser: {},
+      scratchGuard: null,
+      error: null,
+    };
     writeJsonAtomic(paths.budgetFile, budgetRecord);
 
     writeGithubOutputs(githubOutputPath, {
@@ -718,6 +1006,7 @@ export function runPrepare({
       jobStartMs: resolvedJobStartMs,
       nowMs: errNowMs,
       jobTimeoutMs,
+      unobservedMarginMs,
       browserStepTimeoutMs,
       postBrowserReserveMs,
     });
@@ -738,6 +1027,8 @@ function emptyPackOutputs() {
   }
   outputs.part_count = "0";
   outputs.upload_allowed = "false";
+  outputs.part_01_allowed = "false";
+  outputs.part_01_budget_status = "not-evaluated";
   outputs.index_name = "";
   outputs.index_file = "";
   outputs.index_path = "";
@@ -753,8 +1044,16 @@ export async function runPack({
   expectedIdentityPath,
   githubOutputPath,
   limits,
+  jobStartMs,
+  nowMs,
+  postPackNowMs,
+  jobTimeoutMs = diagnosticJobTimeoutMinutes * 60 * 1000,
+  unobservedMarginMs = diagnosticUnobservedMarginMs,
+  stagePolicy = diagnosticStagePolicy,
+  minFreeDiskMarginBytes = diagnosticMinFreeDiskMarginBytes,
+  diskSampleOverride,
 } = {}) {
-  const startedAtMs = Date.now();
+  const startedAtMs = parsePositiveTimestampMs(nowMs ?? Date.now(), "nowMs");
   const root = resolveDiagRoot(diagRoot, env);
   const paths = statePaths(root);
   const resolvedResults = resolve(resultsDir ?? paths.resultsDir);
@@ -765,6 +1064,115 @@ export async function runPack({
   timing.phases.pack.startedAtMs = startedAtMs;
 
   try {
+    const resolvedJobStartMs = resolveJobStartMs(root, jobStartMs, env);
+    if (timing.jobStartMs === null) {
+      timing.jobStartMs = resolvedJobStartMs;
+    }
+
+    const packBudget = evaluateStageBudget({
+      stage: "pack",
+      jobStartMs: resolvedJobStartMs,
+      nowMs: startedAtMs,
+      jobTimeoutMs,
+      unobservedMarginMs,
+      stagePolicy,
+    });
+    updateBudgetState(root, prev => ({
+      ...prev,
+      postBrowser: {
+        ...prev.postBrowser,
+        pack: packBudget,
+      },
+    }));
+
+    if (!packBudget.allowed) {
+      const endedAtMs = nowMs !== undefined ? startedAtMs : Math.max(startedAtMs, Date.now());
+      timing.phases.pack.endedAtMs = endedAtMs;
+      timing.phases.pack.durationMs = Math.max(0, endedAtMs - startedAtMs);
+      timing.phases.pack.exitCode = 1;
+      const disk = sampleFilesystemDisk(root);
+      if (disk) timing.diskSamples.pack = disk;
+      writeJsonAtomic(paths.timingFile, timing);
+
+      const fallbackOutputs = {
+        ...emptyPackOutputs(),
+        part_01_allowed: "false",
+        part_01_budget_status: "budget-incomplete",
+      };
+      writeJsonAtomic(paths.packMetaFile, {
+        packStatus: "budget-incomplete",
+        packComplete: false,
+        uploadAllowed: false,
+        part01Allowed: false,
+        part01BudgetStatus: "budget-incomplete",
+        outputs: fallbackOutputs,
+        errors: [packBudget.reason],
+      });
+      writeGithubOutputs(githubOutputPath, {
+        ...fallbackOutputs,
+        pack_complete: "false",
+        pack_status: "budget-incomplete",
+      });
+      return {
+        ok: false,
+        exitCode: 1,
+        budgetStatus: "budget-incomplete",
+        error: packBudget.reason,
+        outputs: fallbackOutputs,
+      };
+    }
+
+    const scratchGuard = evaluatePackScratchSpace({
+      resultsDir: resolvedResults,
+      packTargetPath: resolvedPack,
+      limits: limits ?? remoteProfileLimits,
+      minFreeDiskMarginBytes,
+      diskSampleOverride,
+    });
+    updateBudgetState(root, prev => ({
+      ...prev,
+      scratchGuard,
+    }));
+    if (scratchGuard.diskSample) {
+      timing.diskSamples.pack = scratchGuard.diskSample;
+    } else {
+      const disk = sampleFilesystemDisk(root);
+      if (disk) timing.diskSamples.pack = disk;
+    }
+
+    if (!scratchGuard.allowed) {
+      const endedAtMs = nowMs !== undefined ? startedAtMs : Math.max(startedAtMs, Date.now());
+      timing.phases.pack.endedAtMs = endedAtMs;
+      timing.phases.pack.durationMs = Math.max(0, endedAtMs - startedAtMs);
+      timing.phases.pack.exitCode = 1;
+      writeJsonAtomic(paths.timingFile, timing);
+
+      const fallbackOutputs = emptyPackOutputs();
+      writeJsonAtomic(paths.packMetaFile, {
+        packStatus: scratchGuard.status,
+        packComplete: false,
+        uploadAllowed: false,
+        part01Allowed: false,
+        part01BudgetStatus: "not-evaluated",
+        scratchGuard,
+        outputs: fallbackOutputs,
+        errors: [scratchGuard.reason],
+      });
+      writeGithubOutputs(githubOutputPath, {
+        ...fallbackOutputs,
+        pack_complete: "false",
+        pack_status: scratchGuard.status,
+      });
+      return {
+        ok: false,
+        exitCode: 1,
+        budgetStatus: scratchGuard.status,
+        scratchGuard,
+        error: scratchGuard.reason,
+        outputs: fallbackOutputs,
+      };
+    }
+
     assertIndependentExpectedIdentityPath(resolvedExpectedPath, resolvedResults);
     assertIndependentExpectedIdentityPath(resolvedExpectedPath, resolvedPack);
     const expectedIdentity = validateExpectedIdentity(
@@ -773,32 +1181,79 @@ export async function runPack({
     );
 
     const packed = await packDiagnosticEvidence(resolvedResults, resolvedPack, expectedIdentity, { limits });
-    const slotCheck = verifyExactUploadSlots(resolvedPack, packed.manifest, packed.outputs, { cwd });
-    const endedAtMs = Math.max(startedAtMs, Date.now());
+    const slotCheck = await verifyExactUploadSlots(resolvedPack, packed.manifest, packed.outputs, { cwd });
+    const endedAtMs =
+      postPackNowMs !== undefined
+        ? parsePositiveTimestampMs(postPackNowMs, "postPackNowMs")
+        : nowMs !== undefined
+          ? startedAtMs
+          : Math.max(startedAtMs, Date.now());
+
+    const part01Budget = evaluateStageBudget({
+      stage: "part_01",
+      jobStartMs: resolvedJobStartMs,
+      nowMs: endedAtMs,
+      jobTimeoutMs,
+      unobservedMarginMs,
+      stagePolicy,
+    });
+    updateBudgetState(root, prev => ({
+      ...prev,
+      postBrowser: {
+        ...prev.postBrowser,
+        part_01: part01Budget,
+      },
+    }));
+
+    const part01Allowed = packed.manifest.uploadAllowed === true && part01Budget.allowed === true;
+    const packErrors = [...packed.manifest.errors];
+    if (packed.manifest.uploadAllowed === true && !part01Budget.allowed && part01Budget.reason) {
+      packErrors.push(part01Budget.reason);
+    }
+    const uniquePackedOriginalBytes = Array.isArray(packed.manifest.objects)
+      ? packed.manifest.objects.reduce(
+          (sum, obj) => sum + (typeof obj?.size === "number" && Number.isFinite(obj.size) ? obj.size : 0),
+          0,
+        )
+      : null;
 
     timing.phases.pack.endedAtMs = endedAtMs;
     timing.phases.pack.durationMs = Math.max(0, endedAtMs - startedAtMs);
-    const packOk = packed.manifest.packComplete === true && packed.manifest.errors.length === 0;
+    const packOk =
+      packed.manifest.packComplete === true &&
+      packErrors.length === 0 &&
+      (!packed.manifest.uploadAllowed || part01Allowed);
     timing.phases.pack.exitCode = packOk ? 0 : 1;
-    const disk = sampleFilesystemDisk(root);
-    if (disk) timing.diskSamples.pack = disk;
+    const postDisk = sampleFilesystemDisk(root);
+    if (postDisk) timing.diskSamples.pack = postDisk;
     writeJsonAtomic(paths.timingFile, timing);
+
+    const stepOutputs = {
+      ...packed.outputs,
+      part_01_allowed: String(part01Allowed),
+      part_01_budget_status: part01Budget.status,
+    };
 
     const meta = {
       packStatus: packed.manifest.outcomes.pack,
       packComplete: packed.manifest.packComplete,
       uploadAllowed: packed.manifest.uploadAllowed,
+      part01Allowed,
+      part01BudgetStatus: part01Budget.status,
       indexBytes: packed.indexBytes,
       indexSha256: packed.indexSha256,
-      totals: packed.manifest.totals,
-      outputs: packed.outputs,
+      totals: {
+        ...packed.manifest.totals,
+        uniquePackedOriginalBytes,
+      },
+      outputs: stepOutputs,
       slotCheck,
-      errors: packed.manifest.errors,
+      errors: packErrors,
     };
     writeJsonAtomic(paths.packMetaFile, meta);
 
     writeGithubOutputs(githubOutputPath, {
-      ...packed.outputs,
+      ...stepOutputs,
       pack_complete: String(packed.manifest.packComplete),
       pack_status: packed.manifest.outcomes.pack,
     });
@@ -806,15 +1261,23 @@ export async function runPack({
     return {
       ok: packOk,
       exitCode: packOk ? 0 : 1,
+      budgetStatus: part01Budget.status,
+      part01Allowed,
+      scratchGuard,
       manifest: packed.manifest,
-      outputs: packed.outputs,
+      outputs: stepOutputs,
       indexPath: packed.indexPath,
       indexBytes: packed.indexBytes,
       indexSha256: packed.indexSha256,
     };
   } catch (error) {
     const msg = sanitizeSingleLineError(error, "Diagnostic evidence pack failed");
-    const endedAtMs = Math.max(startedAtMs, Date.now());
+    const endedAtMs =
+      postPackNowMs !== undefined
+        ? parsePositiveTimestampMs(postPackNowMs, "postPackNowMs")
+        : nowMs !== undefined
+          ? startedAtMs
+          : Math.max(startedAtMs, Date.now());
     timing.phases.pack.endedAtMs = endedAtMs;
     timing.phases.pack.durationMs = Math.max(0, endedAtMs - startedAtMs);
     timing.phases.pack.exitCode = 1;
@@ -827,6 +1290,8 @@ export async function runPack({
       packStatus: "failed",
       packComplete: false,
       uploadAllowed: false,
+      part01Allowed: false,
+      part01BudgetStatus: "not-evaluated",
       outputs: fallbackOutputs,
       errors: [msg],
     });
@@ -840,6 +1305,70 @@ export async function runPack({
   }
 }
 
+export function runStageGate({
+  stage,
+  env = process.env,
+  diagRoot,
+  jobStartMs,
+  nowMs = Date.now(),
+  githubOutputPath,
+  jobTimeoutMs = diagnosticJobTimeoutMinutes * 60 * 1000,
+  unobservedMarginMs = diagnosticUnobservedMarginMs,
+  stagePolicy = diagnosticStagePolicy,
+} = {}) {
+  if (stage !== "part_02" && stage !== "part_03") {
+    throw new Error(`Stage gate supports only 'part_02' or 'part_03' (got ${String(stage)})`);
+  }
+  const root = resolveDiagRoot(diagRoot, env);
+  try {
+    const resolvedJobStartMs = resolveJobStartMs(root, jobStartMs, env);
+    const decision = evaluateStageBudget({
+      stage,
+      jobStartMs: resolvedJobStartMs,
+      nowMs,
+      jobTimeoutMs,
+      unobservedMarginMs,
+      stagePolicy,
+    });
+    updateBudgetState(root, prev => ({
+      ...prev,
+      postBrowser: {
+        ...prev.postBrowser,
+        [stage]: decision,
+      },
+    }));
+    writeGithubOutputs(githubOutputPath, {
+      allowed: String(decision.allowed),
+      status: decision.status,
+      remaining_operational_ms: String(decision.remainingOperationalMs),
+      required_remaining_ms: String(decision.requiredRemainingMs),
+    });
+    return { ok: decision.allowed, exitCode: decision.allowed ? 0 : 1, decision };
+  } catch (error) {
+    const msg = sanitizeSingleLineError(error, `Stage gate ${stage} failed`);
+    const failedDecision = {
+      stage,
+      allowed: false,
+      status: "failed",
+      reason: msg,
+    };
+    updateBudgetState(root, prev => ({
+      ...prev,
+      postBrowser: {
+        ...prev.postBrowser,
+        [stage]: failedDecision,
+      },
+    }));
+    writeGithubOutputs(githubOutputPath, {
+      allowed: "false",
+      status: "failed",
+      remaining_operational_ms: "",
+      required_remaining_ms: "",
+    });
+    return { ok: false, exitCode: 1, decision: failedDecision, error: msg };
+  }
+}
+
 export async function runFinalize({
   env = process.env,
   diagRoot,
@@ -849,8 +1378,14 @@ export async function runFinalize({
   stepsObj,
   githubOutputPath,
   limits,
+  jobStartMs,
+  nowMs,
+  postFinalizeNowMs,
+  jobTimeoutMs = diagnosticJobTimeoutMinutes * 60 * 1000,
+  unobservedMarginMs = diagnosticUnobservedMarginMs,
+  stagePolicy = diagnosticStagePolicy,
 } = {}) {
-  const startedAtMs = Date.now();
+  const startedAtMs = parsePositiveTimestampMs(nowMs ?? Date.now(), "nowMs");
   const root = resolveDiagRoot(diagRoot, env);
   const paths = statePaths(root);
   const resolvedPack = resolve(packDir ?? paths.packDir);
@@ -860,6 +1395,76 @@ export async function runFinalize({
   timing.phases.finalize.startedAtMs = startedAtMs;
 
   try {
+    const resolvedJobStartMs = resolveJobStartMs(root, jobStartMs, env);
+    if (timing.jobStartMs === null) {
+      timing.jobStartMs = resolvedJobStartMs;
+    }
+
+    const finalizeBudget = evaluateStageBudget({
+      stage: "finalize",
+      jobStartMs: resolvedJobStartMs,
+      nowMs: startedAtMs,
+      jobTimeoutMs,
+      unobservedMarginMs,
+      stagePolicy,
+    });
+    updateBudgetState(root, prev => ({
+      ...prev,
+      postBrowser: {
+        ...prev.postBrowser,
+        finalize: finalizeBudget,
+      },
+    }));
+
+    if (!finalizeBudget.allowed) {
+      const skippedIndexBudget = evaluateStageBudget({
+        stage: "upload_index",
+        jobStartMs: resolvedJobStartMs,
+        nowMs: startedAtMs,
+        jobTimeoutMs,
+        unobservedMarginMs,
+        stagePolicy,
+      });
+      updateBudgetState(root, prev => ({
+        ...prev,
+        postBrowser: {
+          ...prev.postBrowser,
+          upload_index: { ...skippedIndexBudget, allowed: false, status: "budget-incomplete" },
+        },
+      }));
+
+      const endedAtMs = nowMs !== undefined ? startedAtMs : Math.max(startedAtMs, Date.now());
+      timing.phases.finalize.endedAtMs = endedAtMs;
+      timing.phases.finalize.durationMs = Math.max(0, endedAtMs - startedAtMs);
+      timing.phases.finalize.exitCode = 1;
+      const disk = sampleFilesystemDisk(root);
+      if (disk) timing.diskSamples.finalize = disk;
+      writeJsonAtomic(paths.timingFile, timing);
+
+      writeJsonAtomic(paths.finalizeMetaFile, {
+        status: "budget-incomplete",
+        ok: false,
+        indexReady: false,
+        indexUploadBudgetStatus: "budget-incomplete",
+        errors: [finalizeBudget.reason],
+      });
+      writeGithubOutputs(githubOutputPath, {
+        index_ready: "false",
+        finalize_ok: "false",
+        upload_complete: "false",
+        test_complete: "false",
+        pack_complete: "false",
+        index_upload_budget_status: "budget-incomplete",
+      });
+      return {
+        ok: false,
+        exitCode: 1,
+        indexReady: false,
+        budgetStatus: "budget-incomplete",
+        error: finalizeBudget.reason,
+      };
+    }
+
     assertIndependentExpectedIdentityPath(resolvedExpectedPath, resolvedPack);
     const expectedIdentity = validateExpectedIdentity(
       JSON.parse(readFileSync(resolvedExpectedPath, "utf8")),
@@ -888,18 +1493,83 @@ export async function runFinalize({
       throw new Error(`Finalized manifest.json missing or exceeds ${result.manifest.limits.maxFinalIndexBytes} bytes`);
     }
 
-    const endedAtMs = Math.max(startedAtMs, Date.now());
+    const endedAtMs =
+      postFinalizeNowMs !== undefined
+        ? parsePositiveTimestampMs(postFinalizeNowMs, "postFinalizeNowMs")
+        : nowMs !== undefined
+          ? startedAtMs
+          : Math.max(startedAtMs, Date.now());
+
+    const indexBudget = evaluateStageBudget({
+      stage: "upload_index",
+      jobStartMs: resolvedJobStartMs,
+      nowMs: endedAtMs,
+      jobTimeoutMs,
+      unobservedMarginMs,
+      stagePolicy,
+    });
+    updateBudgetState(root, prev => ({
+      ...prev,
+      postBrowser: {
+        ...prev.postBrowser,
+        upload_index: indexBudget,
+      },
+    }));
+
     timing.phases.finalize.endedAtMs = endedAtMs;
     timing.phases.finalize.durationMs = Math.max(0, endedAtMs - startedAtMs);
-    timing.phases.finalize.exitCode = result.ok ? 0 : 1;
     const disk = sampleFilesystemDisk(root);
     if (disk) timing.diskSamples.finalize = disk;
+
+    if (!indexBudget.allowed) {
+      timing.phases.finalize.exitCode = 1;
+      writeJsonAtomic(paths.timingFile, timing);
+
+      const combinedErrors = [...result.manifest.errors];
+      if (indexBudget.reason && !combinedErrors.includes(indexBudget.reason)) {
+        combinedErrors.push(indexBudget.reason);
+      }
+      const finalizeMeta = {
+        status: "budget-incomplete",
+        ok: false,
+        indexReady: false,
+        indexUploadBudgetStatus: "budget-incomplete",
+        statusSummary: result.statusSummary,
+        indexBytes: result.indexBytes,
+        indexSha256: result.indexSha256,
+        outcomes: result.manifest.outcomes,
+        testComplete: result.manifest.testComplete,
+        packComplete: result.manifest.packComplete,
+        uploadComplete: result.manifest.uploadComplete,
+        errors: combinedErrors,
+      };
+      writeJsonAtomic(paths.finalizeMetaFile, finalizeMeta);
+      writeGithubOutputs(githubOutputPath, {
+        index_ready: "false",
+        finalize_ok: "false",
+        upload_complete: String(result.manifest.uploadComplete),
+        test_complete: String(result.manifest.testComplete),
+        pack_complete: String(result.manifest.packComplete),
+        index_upload_budget_status: "budget-incomplete",
+      });
+      return {
+        ok: false,
+        exitCode: 1,
+        indexReady: false,
+        budgetStatus: "budget-incomplete",
+        error: indexBudget.reason,
+        result,
+      };
+    }
+
+    timing.phases.finalize.exitCode = result.ok ? 0 : 1;
     writeJsonAtomic(paths.timingFile, timing);
 
     const finalizeMeta = {
       status: result.ok ? "success" : "failed",
       ok: result.ok,
       indexReady: true,
+      indexUploadBudgetStatus: "admitted",
       statusSummary: result.statusSummary,
       indexBytes: result.indexBytes,
       indexSha256: result.indexSha256,
@@ -917,6 +1587,7 @@ export async function runFinalize({
       upload_complete: String(result.manifest.uploadComplete),
       test_complete: String(result.manifest.testComplete),
       pack_complete: String(result.manifest.packComplete),
+      index_upload_budget_status: "admitted",
     });
 
     return {
@@ -927,7 +1598,12 @@ export async function runFinalize({
     };
   } catch (error) {
     const msg = sanitizeSingleLineError(error, "Diagnostic finalize failed");
-    const endedAtMs = Math.max(startedAtMs, Date.now());
+    const endedAtMs =
+      postFinalizeNowMs !== undefined
+        ? parsePositiveTimestampMs(postFinalizeNowMs, "postFinalizeNowMs")
+        : nowMs !== undefined
+          ? startedAtMs
+          : Math.max(startedAtMs, Date.now());
     timing.phases.finalize.endedAtMs = endedAtMs;
     timing.phases.finalize.durationMs = Math.max(0, endedAtMs - startedAtMs);
     timing.phases.finalize.exitCode = 1;
@@ -939,6 +1615,7 @@ export async function runFinalize({
       status: "failed",
       ok: false,
       indexReady: false,
+      indexUploadBudgetStatus: "not-evaluated",
       errors: [msg],
     });
     writeGithubOutputs(githubOutputPath, {
@@ -947,6 +1624,7 @@ export async function runFinalize({
       upload_complete: "false",
       test_complete: "false",
       pack_complete: "false",
+      index_upload_budget_status: "not-evaluated",
     });
 
     return { ok: false, exitCode: 1, indexReady: false, error: msg };
@@ -959,8 +1637,14 @@ export function runEndRef({
   diagRoot,
   uploadIndexOutcome,
   allowLocalRemote = false,
+  jobStartMs,
+  nowMs,
+  jobTimeoutMs = diagnosticJobTimeoutMinutes * 60 * 1000,
+  unobservedMarginMs = diagnosticUnobservedMarginMs,
+  stagePolicy = diagnosticStagePolicy,
 } = {}) {
-  const startedAtMs = Date.now();
+  const hasExplicitNow = nowMs !== undefined;
+  const startedAtMs = parsePositiveTimestampMs(nowMs ?? Date.now(), "nowMs");
   const root = resolveDiagRoot(diagRoot, env);
   const paths = statePaths(root);
   const timing = loadOrInitTiming(root);
@@ -977,13 +1661,53 @@ export function runEndRef({
   if (disk) timing.diskSamples.endRef = disk;
 
   try {
+    const resolvedJobStartMs = resolveJobStartMs(root, jobStartMs, env);
+    if (timing.jobStartMs === null) {
+      timing.jobStartMs = resolvedJobStartMs;
+    }
+
+    const endRefBudget = evaluateStageBudget({
+      stage: "end_ref",
+      jobStartMs: resolvedJobStartMs,
+      nowMs: startedAtMs,
+      jobTimeoutMs,
+      unobservedMarginMs,
+      stagePolicy,
+    });
+    updateBudgetState(root, prev => ({
+      ...prev,
+      postBrowser: {
+        ...prev.postBrowser,
+        end_ref: endRefBudget,
+      },
+    }));
+
+    if (!endRefBudget.allowed) {
+      const endedAtMs = hasExplicitNow ? startedAtMs : Math.max(startedAtMs, Date.now());
+      timing.endRef = {
+        status: "budget-incomplete",
+        startedAtMs,
+        endedAtMs,
+        durationMs: Math.max(0, endedAtMs - startedAtMs),
+        error: endRefBudget.reason,
+      };
+      writeJsonAtomic(paths.timingFile, timing);
+      return {
+        ok: false,
+        exitCode: 1,
+        budgetStatus: "budget-incomplete",
+        timing,
+        error: endRefBudget.reason,
+      };
+    }
+
     verifyRemoteGitRef({
       env,
       cwd,
       workflowPath: diagnosticWorkflowPath,
       allowLocalRemote,
     });
-    const endedAtMs = Math.max(startedAtMs, Date.now());
+    const endedAtMs = hasExplicitNow ? startedAtMs : Math.max(startedAtMs, Date.now());
     timing.endRef = {
       status: "passed",
       startedAtMs,
@@ -995,7 +1719,7 @@ export function runEndRef({
     return { ok: true, exitCode: 0, timing };
   } catch (error) {
     const msg = sanitizeSingleLineError(error, "Remote ref end verification failed");
-    const endedAtMs = Math.max(startedAtMs, Date.now());
+    const endedAtMs = hasExplicitNow ? startedAtMs : Math.max(startedAtMs, Date.now());
     timing.endRef = {
       status: "failed",
       startedAtMs,
@@ -1021,50 +1745,446 @@ export function buildDiagnosticSummary({
   const resolvedJobStatus = jobStatus ?? env.JOB_STATUS ?? "unknown";
   const resolvedCaseSelector = caseSelector ?? env.DIAGNOSTIC_CASE_SELECTOR ?? null;
 
-  const timing = readJsonIfExists(paths.timingFile).data;
-  const budget = readJsonIfExists(paths.budgetFile).data;
-  const expectedIdentity = readJsonIfExists(paths.expectedIdentityFile).data;
-  const packMeta = readJsonIfExists(paths.packMetaFile).data;
-  const finalizeMeta = readJsonIfExists(paths.finalizeMetaFile).data;
-  const manifest = readJsonIfExists(join(paths.packDir, "manifest.json")).data;
+  const timingRes = readJsonIfExists(paths.timingFile);
+  const budgetRes = readJsonIfExists(paths.budgetFile);
+  const expectedIdentityRes = readJsonIfExists(paths.expectedIdentityFile);
+  const packMetaRes = readJsonIfExists(paths.packMetaFile);
+  const finalizeMetaRes = readJsonIfExists(paths.finalizeMetaFile);
+  const manifestFilePath = join(paths.packDir, "manifest.json");
+  const manifestRes = readJsonIfExists(manifestFilePath);
 
-  let report = null;
-  if (existsSync(join(paths.resultsDir, diagnosticReportFileName))) {
-    try {
-      report = loadDiagnosticReport(paths.resultsDir, {
-        expectedIdentity: expectedIdentity ?? undefined,
-        requiredExecutionType: "remote",
-        verifyStoredVerdict: false,
-      });
-    } catch {
-      report = readJsonIfExists(join(paths.resultsDir, diagnosticReportFileName)).data;
+  const timing = timingRes.data && isPlainObject(timingRes.data) ? timingRes.data : null;
+  const budget = budgetRes.data && isPlainObject(budgetRes.data) ? budgetRes.data : null;
+  const packMeta = packMetaRes.data && isPlainObject(packMetaRes.data) ? packMetaRes.data : null;
+  const finalizeMeta = finalizeMetaRes.data && isPlainObject(finalizeMetaRes.data) ? finalizeMetaRes.data : null;
+
+  const errors = [];
+  const pushError = msg => {
+    if (typeof msg === "string" && msg && !errors.includes(msg)) {
+      errors.push(msg);
     }
+  };
+
+  const checkStateFile = (res, name) => {
+    if (res.error) {
+      const msg = `Corrupt ${name} state file: ${res.error}`;
+      pushError(msg);
+      return { status: "corrupt", error: msg };
+    }
+    if (res.exists && !isPlainObject(res.data)) {
+      const msg = `Invalid ${name} state file: must be a plain JSON object`;
+      pushError(msg);
+      return { status: "invalid", error: msg };
+    }
+    return { status: res.exists ? "present" : "missing", error: null };
+  };
+
+  const timingState = checkStateFile(timingRes, "timing.json");
+  const budgetState = checkStateFile(budgetRes, "budget.json");
+  const expectedIdentityState = checkStateFile(expectedIdentityRes, "expected-identity.json");
+  const packMetaState = checkStateFile(packMetaRes, "pack-meta.json");
+  const finalizeMetaState = checkStateFile(finalizeMetaRes, "finalize-meta.json");
+  const manifestState = checkStateFile(manifestRes, "manifest.json");
+
+  const reportFilePath = join(paths.resultsDir, diagnosticReportFileName);
+  const provenanceFilePath = join(paths.resultsDir, diagnosticProvenanceFileName);
+  const reportExists = existsSync(reportFilePath);
+  const provenanceExists = existsSync(provenanceFilePath);
+  const manifestExists = existsSync(manifestFilePath);
+
+  const prepareSucceeded = steps.prepare?.outcome === "success";
+  const browserAttempted = Boolean(steps.browser && !["skipped", "not-run"].includes(steps.browser.outcome));
+  const packAttempted = Boolean(steps.pack && !["skipped", "not-run"].includes(steps.pack.outcome));
+  const finalizeAttempted = Boolean(steps.finalize && !["skipped", "not-run"].includes(steps.finalize.outcome));
+
+  const expectedIdentityNeeded =
+    prepareSucceeded ||
+    browserAttempted ||
+    packAttempted ||
+    finalizeAttempted ||
+    reportExists ||
+    provenanceExists ||
+    manifestExists ||
+    expectedIdentityRes.exists;
+
+  let validExpectedIdentity = null;
+  let expectedIdentityVerif = { status: "not-applicable", verified: false, reason: null };
+  if (expectedIdentityNeeded) {
+    if (expectedIdentityRes.error || (expectedIdentityRes.exists && !isPlainObject(expectedIdentityRes.data))) {
+      expectedIdentityVerif = {
+        status: expectedIdentityRes.error ? "corrupt" : "invalid",
+        verified: false,
+        reason: expectedIdentityState.error,
+      };
+    } else if (!expectedIdentityRes.exists) {
+      const reason = "Missing independent expected-identity.json for executed diagnostic workflow";
+      expectedIdentityVerif = { status: "missing", verified: false, reason };
+      pushError(reason);
+    } else {
+      try {
+        validExpectedIdentity = validateExpectedIdentity(expectedIdentityRes.data, {
+          requiredExecutionType: "remote",
+        });
+        expectedIdentityVerif = { status: "verified", verified: true, reason: null };
+      } catch (error) {
+        const reason = sanitizeSingleLineError(error, "Invalid expected-identity.json");
+        expectedIdentityVerif = { status: "invalid", verified: false, reason };
+        pushError(`Invalid expected-identity.json: ${reason}`);
+      }
+    }
+  }
+
+  const reportNeeded = browserAttempted || reportExists || provenanceExists;
+  let trustedReport = null;
+  let trustedEvaluation = null;
+  let actualProvenanceSha256 = null;
+  let actualReportSha256 = null;
+  let reportVerif = {
+    status: "not-applicable",
+    verified: false,
+    reportPhase: null,
+    reason: null,
+    rawObserved: null,
+  };
+
+  if (reportNeeded) {
+    const rawReportRead = readJsonIfExists(reportFilePath);
+    let rawObserved = null;
+    if (rawReportRead.exists) {
+      if (isPlainObject(rawReportRead.data)) {
+        rawObserved = {
+          trusted: false,
+          reportPhase: typeof rawReportRead.data.reportPhase === "string" ? rawReportRead.data.reportPhase : null,
+          verdict: typeof rawReportRead.data.verdict === "string" ? rawReportRead.data.verdict : null,
+          testOutcome:
+            typeof rawReportRead.data.outcomes?.test === "string" ? rawReportRead.data.outcomes.test : null,
+          playwrightStatus:
+            typeof rawReportRead.data.playwrightStatus === "string" ? rawReportRead.data.playwrightStatus : null,
+        };
+      } else if (rawReportRead.error) {
+        rawObserved = { trusted: false, parseError: rawReportRead.error };
+      }
+    }
+
+    if (!validExpectedIdentity) {
+      const status = reportExists || provenanceExists ? "unverified" : "unavailable";
+      const reason = "Cannot verify diagnostic report without valid independent expected-identity.json";
+      reportVerif = { status, verified: false, reportPhase: null, reason, rawObserved };
+      pushError(reason);
+    } else if (!reportExists) {
+      const reason = "Diagnostic report ci-diagnostic-report.json is missing";
+      reportVerif = { status: "unavailable", verified: false, reportPhase: null, reason, rawObserved: null };
+      pushError(reason);
+    } else if (!provenanceExists) {
+      const reason = "Diagnostic provenance ci-diagnostic-provenance.json is missing";
+      reportVerif = { status: "unverified", verified: false, reportPhase: null, reason, rawObserved };
+      pushError(reason);
+    } else {
+      try {
+        const prov = loadDiagnosticProvenance(paths.resultsDir);
+        assertIdentityMatchesExpected(prov, validExpectedIdentity, { requiredExecutionType: "remote" });
+        const loaded = loadDiagnosticReport(paths.resultsDir, {
+          expectedIdentity: validExpectedIdentity,
+          requiredExecutionType: "remote",
+          verifyStoredVerdict: true,
+        });
+        assertIdentityMatchesExpected(loaded.identity, prov, { requiredExecutionType: "remote" });
+        const evaluation = evaluateDiagnosticReport(loaded, {
+          expectedIdentity: validExpectedIdentity,
+          requiredExecutionType: "remote",
+          verifyStoredVerdict: loaded.reportPhase === "finalized",
+        });
+        trustedReport = loaded;
+        trustedEvaluation = evaluation;
+        actualProvenanceSha256 = createHash("sha256").update(readFileSync(provenanceFilePath)).digest("hex");
+        actualReportSha256 = createHash("sha256").update(readFileSync(reportFilePath)).digest("hex");
+        reportVerif = {
+          status: loaded.reportPhase === "finalized" ? "verified-finalized" : "verified-provisional",
+          verified: true,
+          reportPhase: loaded.reportPhase,
+          reason:
+            loaded.reportPhase === "provisional"
+              ? "Report is provisional (runner did not finalize)"
+              : null,
+          rawObserved: null,
+        };
+      } catch (error) {
+        const reason = sanitizeSingleLineError(error, "Diagnostic report verification failed");
+        reportVerif = {
+          status: "unverified",
+          verified: false,
+          reportPhase: null,
+          reason,
+          rawObserved,
+        };
+        pushError(`Diagnostic report unverified: ${reason}`);
+      }
+    }
+  }
+
+  const manifestNeeded = manifestExists || packAttempted || finalizeAttempted;
+  let verifiedManifest = null;
+  let manifestVerif = { status: "not-applicable", verified: false, reason: null };
+
+  if (manifestNeeded) {
+    if (!validExpectedIdentity) {
+      const status = manifestExists ? "unverified" : "unavailable";
+      const reason = "Cannot verify diagnostic manifest without valid independent expected-identity.json";
+      manifestVerif = { status, verified: false, reason };
+      if (manifestExists) {
+        pushError(reason);
+      }
+    } else if (manifestRes.error || (manifestRes.exists && !isPlainObject(manifestRes.data))) {
+      manifestVerif = {
+        status: "unverified",
+        verified: false,
+        reason: manifestState.error ?? "Diagnostic manifest.json malformed",
+      };
+    } else if (!manifestRes.exists) {
+      const reason = "Diagnostic manifest.json is missing";
+      manifestVerif = { status: "unavailable", verified: false, reason };
+      if (steps.pack?.outcome === "success" || steps.finalize?.outcome === "success") {
+        pushError(reason);
+      }
+    } else {
+      try {
+        const m = manifestRes.data;
+        if (
+          m.schema !== diagnosticEvidenceSchema ||
+          m.mode !== "diagnostic-only" ||
+          m.acceptanceEligible !== false ||
+          m.traceTier !== "tier1" ||
+          m.policy !== "tier1-only"
+        ) {
+          throw new Error("manifest schema, mode, acceptanceEligible, traceTier, or policy mismatch");
+        }
+        assertIdentityMatchesExpected(m.identity, validExpectedIdentity, { requiredExecutionType: "remote" });
+        if (
+          !isPlainObject(m.totals) ||
+          !isPlainObject(m.limits) ||
+          !isPlainObject(m.reportSummary) ||
+          !isPlainObject(m.outcomes) ||
+          !Array.isArray(m.parts) ||
+          !Array.isArray(m.objects) ||
+          typeof m.packComplete !== "boolean" ||
+          typeof m.testComplete !== "boolean" ||
+          typeof m.uploadComplete !== "boolean" ||
+          !isPlainObject(m.indexArtifact) ||
+          m.indexArtifact.receiptEmbedded !== false
+        ) {
+          throw new Error("manifest missing required structural fields or self-embeds receipt");
+        }
+        verifiedManifest = m;
+        manifestVerif = { status: "verified", verified: true, reason: null };
+      } catch (error) {
+        const reason = sanitizeSingleLineError(error, "Diagnostic manifest verification failed");
+        manifestVerif = { status: "unverified", verified: false, reason };
+        pushError(`Diagnostic manifest unverified: ${reason}`);
+      }
+    }
+  }
+
+  const crossCheckReasons = [];
+  const pushCrossCheck = reason => {
+    if (!crossCheckReasons.includes(reason)) {
+      crossCheckReasons.push(reason);
+    }
+    pushError(reason);
+  };
+
+  if (trustedReport && trustedEvaluation && verifiedManifest) {
+    const rs = verifiedManifest.reportSummary;
+    const mo = verifiedManifest.outcomes;
+    if (rs.reportPhase !== trustedReport.reportPhase || mo.reportPhase !== trustedReport.reportPhase) {
+      pushCrossCheck(
+        `Manifest reportPhase (${String(rs.reportPhase)}/${String(mo.reportPhase)}) contradicts verified report (${trustedReport.reportPhase})`,
+      );
+    }
+    if (rs.verdict !== trustedEvaluation.verdict || mo.verdict !== trustedEvaluation.verdict) {
+      pushCrossCheck(
+        `Manifest verdict (${String(rs.verdict)}/${String(mo.verdict)}) contradicts verified report (${trustedEvaluation.verdict})`,
+      );
+    }
+    if (rs.testOutcome !== trustedEvaluation.testOutcome || mo.test !== trustedEvaluation.testOutcome) {
+      pushCrossCheck(
+        `Manifest testOutcome (${String(rs.testOutcome)}/${String(mo.test)}) contradicts verified report (${trustedEvaluation.testOutcome})`,
+      );
+    }
+    if (rs.refCheck !== trustedReport.outcomes.refCheck || mo.refCheck !== trustedReport.outcomes.refCheck) {
+      pushCrossCheck(
+        `Manifest refCheck (${String(rs.refCheck)}/${String(mo.refCheck)}) contradicts verified report (${trustedReport.outcomes.refCheck})`,
+      );
+    }
+    if (actualProvenanceSha256 && rs.provenanceSha256 !== actualProvenanceSha256) {
+      pushCrossCheck("Manifest reportSummary.provenanceSha256 mismatches verified on-disk provenance");
+    }
+    if (actualReportSha256 && rs.reportSha256 !== actualReportSha256) {
+      pushCrossCheck("Manifest reportSummary.reportSha256 mismatches verified on-disk report");
+    }
+  } else if (!trustedReport && verifiedManifest) {
+    pushCrossCheck("Manifest reportSummary cannot be trusted while on-disk report is unverified");
+  }
+
+  const browserStepOutcome = steps.browser?.outcome;
+  if (browserStepOutcome === "success") {
+    if (reportVerif.status !== "verified-finalized") {
+      pushCrossCheck(`Browser step succeeded but report verification status is ${reportVerif.status}`);
+    } else if (trustedEvaluation?.verdict !== "diagnostic-passed") {
+      pushCrossCheck(`Browser step succeeded but verified report verdict is ${String(trustedEvaluation?.verdict)}`);
+    }
+    if (typeof timing?.phases?.browser?.exitCode === "number" && timing.phases.browser.exitCode !== 0) {
+      pushCrossCheck(
+        `browser step outcome (success) contradicts stale timing.phases.browser.exitCode=${timing.phases.browser.exitCode}`,
+      );
+    }
+  } else if (browserStepOutcome === "failure") {
+    if (trustedEvaluation?.verdict === "diagnostic-passed") {
+      pushCrossCheck("Browser step failed while verified report claimed diagnostic-passed");
+    }
+    if (timing?.phases?.browser?.exitCode === 0) {
+      pushCrossCheck("browser step outcome (failure) contradicts stale timing.phases.browser.exitCode=0");
+    }
+  }
+  if (
+    verifiedManifest?.outcomes?.browserOutcome !== undefined &&
+    browserStepOutcome &&
+    browserStepOutcome !== "not-run" &&
+    verifiedManifest.outcomes.browserOutcome !== browserStepOutcome
+  ) {
+    pushCrossCheck(
+      `Manifest outcomes.browserOutcome (${verifiedManifest.outcomes.browserOutcome}) contradicts steps.browser.outcome (${browserStepOutcome})`,
+    );
+  }
+
+  for (let slotIdx = 0; slotIdx < diagnosticAllowedSlotKeys.length; slotIdx++) {
+    const slotKey = diagnosticAllowedSlotKeys[slotIdx];
+    const slotOutcome = steps[slotKey]?.outcome;
+    if (
+      (slotOutcome === "failure" || slotOutcome === "cancelled" || slotOutcome === "skipped") &&
+      verifiedManifest?.parts?.[slotIdx]?.uploaded === true
+    ) {
+      pushCrossCheck(`${slotKey} step outcome (${slotOutcome}) contradicts stale manifest part uploaded=true`);
+    }
+  }
+
+  if (steps.start_ref?.outcome === "success") {
+    if (timing?.startRef?.status !== "passed") {
+      pushCrossCheck(
+        `start_ref step succeeded but state timing.startRef.status is ${String(timing?.startRef?.status ?? "missing")}`,
+      );
+    }
+  } else if (
+    (steps.start_ref?.outcome === "failure" ||
+      steps.start_ref?.outcome === "cancelled" ||
+      steps.start_ref?.outcome === "skipped") &&
+    timing?.startRef?.status === "passed"
+  ) {
+    pushCrossCheck(`start_ref step outcome (${steps.start_ref.outcome}) contradicts stale timing.startRef.status=passed`);
+  }
+
+  if (steps.prepare?.outcome === "success") {
+    if (!validExpectedIdentity || budget?.status !== "complete" || budget?.browserAllowed !== true) {
+      pushCrossCheck("prepare step succeeded but expected-identity or budget state is missing or incomplete");
+    }
+  } else if (
+    (steps.prepare?.outcome === "failure" ||
+      steps.prepare?.outcome === "cancelled" ||
+      steps.prepare?.outcome === "skipped") &&
+    budget?.status === "complete"
+  ) {
+    pushCrossCheck(`prepare step outcome (${steps.prepare.outcome}) contradicts stale budget.status=complete`);
+  }
+
+  if (steps.pack?.outcome === "success") {
+    if (!verifiedManifest || packMeta?.packComplete !== true || verifiedManifest.packComplete !== true) {
+      pushCrossCheck("pack step succeeded but verified pack/manifest state is incomplete or missing");
+    }
+    if (budget?.postBrowser?.part_01?.allowed === false) {
+      pushCrossCheck("pack step succeeded while postBrowser.part_01 budget gate rejected upload");
+    }
+  } else if (
+    steps.pack?.outcome === "failure" ||
+    steps.pack?.outcome === "cancelled" ||
+    steps.pack?.outcome === "skipped"
+  ) {
+    const validPart01Block =
+      steps.pack?.outcome === "failure" &&
+      (budget?.postBrowser?.part_01?.status === "budget-incomplete" ||
+        packMeta?.part01BudgetStatus === "budget-incomplete");
+    if ((packMeta?.packComplete === true || verifiedManifest?.packComplete === true) && !validPart01Block) {
+      pushCrossCheck(`pack step outcome (${steps.pack.outcome}) contradicts stale packComplete=true`);
+    }
+  }
+
+  if (steps.finalize?.outcome === "success") {
+    if (
+      finalizeMeta?.status !== "success" ||
+      finalizeMeta?.indexReady !== true ||
+      verifiedManifest?.uploadComplete !== true
+    ) {
+      pushCrossCheck("finalize step succeeded but finalize-meta or verified manifest uploadComplete is missing/false");
+    }
+  } else if (
+    (steps.finalize?.outcome === "failure" ||
+      steps.finalize?.outcome === "cancelled" ||
+      steps.finalize?.outcome === "skipped") &&
+    (finalizeMeta?.status === "success" || finalizeMeta?.ok === true)
+  ) {
+    pushCrossCheck(`finalize step outcome (${steps.finalize.outcome}) contradicts stale finalize-meta status=success`);
+  }
+
+  if (steps.upload_index?.outcome === "success" && finalizeMeta?.indexReady !== true) {
+    pushCrossCheck("upload_index step succeeded but finalize-meta indexReady is not true");
+  }
+
+  if (steps.end_ref?.outcome === "success") {
+    if (timing?.endRef?.status !== "passed") {
+      pushCrossCheck(
+        `end_ref step succeeded but state timing.endRef.status is ${String(timing?.endRef?.status ?? "missing")}`,
+      );
+    }
+  } else if (
+    (steps.end_ref?.outcome === "failure" ||
+      steps.end_ref?.outcome === "cancelled" ||
+      steps.end_ref?.outcome === "skipped") &&
+    timing?.endRef?.status === "passed"
+  ) {
+    pushCrossCheck(`end_ref step outcome (${steps.end_ref.outcome}) contradicts stale timing.endRef.status=passed`);
   }
 
   const cancelled =
     resolvedJobStatus === "cancelled" ||
     Object.values(steps).some(step => isPlainObject(step) && step.outcome === "cancelled");
 
-  const refStart =
-    steps.start_ref?.outcome === "cancelled"
-      ? "cancelled"
-      : timing?.startRef?.status && timing.startRef.status !== "not-run"
-        ? timing.startRef.status
-        : steps.start_ref?.outcome === "success"
-          ? "passed"
-          : steps.start_ref?.outcome === "failure"
-            ? "failed"
-            : "not-run";
+  let refStart = "not-run";
+  if (steps.start_ref?.outcome === "cancelled") {
+    refStart = "cancelled";
+  } else if (steps.start_ref?.outcome === "failure") {
+    refStart = "failed";
+  } else if (steps.start_ref?.outcome === "skipped") {
+    refStart = "skipped";
+  } else if (steps.start_ref?.outcome === "success") {
+    refStart = timing?.startRef?.status === "passed" ? "passed" : timing?.startRef?.status ?? "unavailable";
+  } else if (timing?.startRef?.status && timing.startRef.status !== "not-run") {
+    refStart = timing.startRef.status;
+  }
 
   const setupSteps = [steps.bootstrap_npm, steps.npm_ci, steps.install_chromium, steps.prepare].filter(Boolean);
   let setup = "not-run";
-  if (budget?.status === "setup-incomplete") {
-    setup = "setup-incomplete";
-  } else if (setupSteps.some(step => step.outcome === "cancelled")) {
+  if (setupSteps.some(step => step.outcome === "cancelled")) {
     setup = "cancelled";
+  } else if (budget?.status === "setup-incomplete") {
+    setup = "setup-incomplete";
   } else if (setupSteps.some(step => step.outcome === "failure") || budget?.status === "failed") {
     setup = "failed";
-  } else if (budget?.status === "complete" && (steps.prepare?.outcome === "success" || !steps.prepare)) {
+  } else if (setupSteps.length > 0 && setupSteps.every(step => step.outcome === "skipped")) {
+    setup = "skipped";
+  } else if (steps.prepare?.outcome === "success") {
+    setup =
+      budget?.status === "complete" && validExpectedIdentity && !budgetState.error && !timingState.error
+        ? "complete"
+        : "unverified";
+  } else if (!steps.prepare && budget?.status === "complete" && validExpectedIdentity) {
     setup = "complete";
   }
 
@@ -1076,53 +2196,125 @@ export function buildDiagnosticSummary({
         ? "failure"
         : "not-run");
 
-  const reportPhase = report?.reportPhase ?? manifest?.reportSummary?.reportPhase ?? null;
-  const reportVerdict = report?.verdict ?? manifest?.reportSummary?.verdict ?? null;
-  const testOutcome = report?.outcomes?.test ?? manifest?.outcomes?.test ?? null;
-  const runnerRefCheck = report?.outcomes?.refCheck ?? manifest?.outcomes?.refCheck ?? null;
+  const reportPhase = trustedReport ? trustedReport.reportPhase : null;
+  const reportVerdict = trustedEvaluation
+    ? trustedEvaluation.verdict
+    : reportNeeded
+      ? reportVerif.status
+      : null;
+  const testOutcome = trustedEvaluation
+    ? trustedEvaluation.testOutcome
+    : reportNeeded
+      ? reportVerif.status
+      : null;
+  const runnerRefCheck = trustedReport
+    ? trustedReport.outcomes.refCheck
+    : reportNeeded
+      ? reportVerif.status
+      : null;
 
-  const pack =
-    steps.pack?.outcome === "cancelled"
-      ? "cancelled"
-      : manifest?.outcomes?.pack ??
-        packMeta?.packStatus ??
-        (steps.pack?.outcome === "failure"
-          ? "failed"
-          : steps.pack?.outcome === "success"
-            ? "complete"
-            : steps.pack?.outcome ?? "not-run");
+  let pack = "not-run";
+  if (steps.pack?.outcome === "cancelled") {
+    pack = "cancelled";
+  } else if (steps.pack?.outcome === "skipped") {
+    pack = "skipped";
+  } else if (
+    budget?.postBrowser?.pack?.status === "budget-incomplete" ||
+    packMeta?.packStatus === "budget-incomplete"
+  ) {
+    pack = "budget-incomplete";
+  } else if (
+    packMeta?.packStatus === "insufficient-disk" ||
+    packMeta?.packStatus === "scratch-check-unavailable"
+  ) {
+    pack = packMeta.packStatus;
+  } else if (steps.pack?.outcome === "failure") {
+    pack =
+      verifiedManifest?.packComplete === true && packMeta?.part01BudgetStatus === "budget-incomplete"
+        ? verifiedManifest.outcomes.pack
+        : "failed";
+  } else if (steps.pack?.outcome === "success") {
+    pack = verifiedManifest?.outcomes?.pack ?? (manifestVerif.status === "unverified" ? "unverified" : "unavailable");
+  } else if (verifiedManifest?.outcomes?.pack) {
+    pack = verifiedManifest.outcomes.pack;
+  }
 
   const slotSteps = diagnosticAllowedSlotKeys.map(k => steps[k]).filter(Boolean);
   let payloadUpload = "not-run";
   if (slotSteps.some(step => step.outcome === "cancelled")) {
     payloadUpload = "cancelled";
-  } else if (finalizeMeta?.indexReady === true && finalizeMeta?.outcomes?.upload) {
-    payloadUpload = finalizeMeta.outcomes.upload;
-  } else if (manifest?.outcomes?.upload && manifest.outcomes.upload !== "not-run") {
-    payloadUpload = manifest.outcomes.upload;
   } else if (slotSteps.some(step => step.outcome === "failure")) {
-    payloadUpload = slotSteps.some(step => step.outcome === "success") ? "incomplete" : "failed";
+    const hasConfirmedUploadedPart =
+      slotSteps.some(step => step.outcome === "success") ||
+      (verifiedManifest?.parts?.some((p, idx) => {
+        if (p.uploaded !== true) {
+          return false;
+        }
+        const slotOutcome = steps[diagnosticAllowedSlotKeys[idx]]?.outcome;
+        return slotOutcome !== "failure" && slotOutcome !== "cancelled" && slotOutcome !== "skipped";
+      }) ??
+        false);
+    payloadUpload = hasConfirmedUploadedPart ? "incomplete" : "failed";
+  } else if (
+    budget?.postBrowser?.part_01?.status === "budget-incomplete" &&
+    slotSteps.every(step => step.outcome === "skipped")
+  ) {
+    payloadUpload = "budget-incomplete";
+  } else if (
+    finalizeMeta?.indexReady === true &&
+    finalizeMeta?.status === "success" &&
+    verifiedManifest?.outcomes?.upload
+  ) {
+    payloadUpload = verifiedManifest.outcomes.upload;
+  } else if (verifiedManifest?.outcomes?.upload && verifiedManifest.outcomes.upload !== "not-run") {
+    payloadUpload = verifiedManifest.outcomes.upload;
   } else if (slotSteps.some(step => step.outcome === "success")) {
     payloadUpload = "incomplete";
   } else if (steps.part_01?.outcome === "skipped" && packMeta?.outputs?.upload_allowed === "false") {
     payloadUpload = "not-run";
   }
 
-  const finalize =
-    steps.finalize?.outcome === "cancelled"
-      ? "cancelled"
-      : finalizeMeta?.status ?? steps.finalize?.outcome ?? "not-run";
+  let finalize = "not-run";
+  if (steps.finalize?.outcome === "cancelled") {
+    finalize = "cancelled";
+  } else if (steps.finalize?.outcome === "skipped") {
+    finalize = "skipped";
+  } else if (finalizeMeta?.status === "budget-incomplete") {
+    finalize = "budget-incomplete";
+  } else if (steps.finalize?.outcome === "failure") {
+    finalize = "failed";
+  } else if (steps.finalize?.outcome === "success") {
+    finalize =
+      finalizeMeta?.status === "success" && finalizeMeta?.indexReady === true && verifiedManifest
+        ? "success"
+        : "unverified";
+  } else if (finalizeMeta?.status) {
+    finalize = finalizeMeta.status;
+  }
 
-  const indexUpload = steps.upload_index?.outcome ?? "not-run";
+  let indexUpload = steps.upload_index?.outcome ?? "not-run";
+  if (
+    indexUpload === "skipped" &&
+    (budget?.postBrowser?.upload_index?.status === "budget-incomplete" ||
+      finalizeMeta?.status === "budget-incomplete")
+  ) {
+    indexUpload = "budget-incomplete";
+  }
 
-  const refEnd =
-    steps.end_ref?.outcome === "cancelled"
-      ? "cancelled"
-      : timing?.endRef?.status && timing.endRef.status !== "not-run"
-        ? timing.endRef.status
-        : steps.end_ref?.outcome === "failure"
-          ? "failed"
-          : steps.end_ref?.outcome ?? "not-run";
+  let refEnd = "not-run";
+  if (steps.end_ref?.outcome === "cancelled") {
+    refEnd = "cancelled";
+  } else if (steps.end_ref?.outcome === "skipped") {
+    refEnd = "skipped";
+  } else if (timing?.endRef?.status === "budget-incomplete") {
+    refEnd = "budget-incomplete";
+  } else if (steps.end_ref?.outcome === "failure") {
+    refEnd = "failed";
+  } else if (steps.end_ref?.outcome === "success") {
+    refEnd = timing?.endRef?.status === "passed" ? "passed" : timing?.endRef?.status ?? "unavailable";
+  } else if (timing?.endRef?.status && timing.endRef.status !== "not-run") {
+    refEnd = timing.endRef.status;
+  }
 
   const outcomes = {
     refStart,
@@ -1141,7 +2333,7 @@ export function buildDiagnosticSummary({
 
   const uploadSlots = {
     parts: diagnosticAllowedSlotKeys.map((slotKey, idx) => {
-      const part = manifest?.parts?.[idx] ?? null;
+      const part = verifiedManifest?.parts?.[idx] ?? null;
       const step = steps[slotKey] ?? null;
       return {
         slot: slotKey,
@@ -1149,20 +2341,29 @@ export function buildDiagnosticSummary({
         tier: part?.tier ?? (packMeta?.outputs?.[`${slotKey}_tier`] || null),
         sizeBytes: part?.size ?? null,
         stepOutcome: step?.outcome ?? "not-run",
+        budgetStatus: budget?.postBrowser?.[slotKey]?.status ?? null,
         uploadStatus: part?.uploadStatus ?? "not-uploaded",
         artifactId: part?.receipt?.artifactId ?? step?.outputs?.["artifact-id"] ?? null,
         digest: part?.receipt?.digest ?? step?.outputs?.["artifact-digest"] ?? null,
       };
     }),
     index: {
-      name: manifest?.indexArtifact?.name ?? (packMeta?.outputs?.index_name || null),
-      bytes: finalizeMeta?.indexBytes ?? packMeta?.indexBytes ?? null,
+      name: verifiedManifest?.indexArtifact?.name ?? (packMeta?.outputs?.index_name || null),
+      bytes: verifiedManifest ? (finalizeMeta?.indexBytes ?? packMeta?.indexBytes ?? null) : null,
       stepOutcome: indexUpload,
+      budgetStatus:
+        budget?.postBrowser?.upload_index?.status ?? finalizeMeta?.indexUploadBudgetStatus ?? null,
+      artifactId: steps.upload_index?.outputs?.["artifact-id"] ?? null,
+      digest: steps.upload_index?.outputs?.["artifact-digest"] ?? null,
       receiptEmbedded: false,
+      note: "External workflow step output only (NOT embedded in manifest.json); M1 verifies independently via GitHub API",
     },
   };
 
-  const firstResult = Array.isArray(report?.results) && report.results.length > 0 ? report.results[0] : null;
+  const firstResult =
+    trustedReport && Array.isArray(trustedReport.results) && trustedReport.results.length > 0
+      ? trustedReport.results[0]
+      : null;
   const startRefMs = timing?.startRef?.durationMs ?? null;
   const bootstrapNpmMs = timing?.phases?.bootstrapNpm?.durationMs ?? null;
   const npmCiMs = timing?.phases?.npmCi?.durationMs ?? null;
@@ -1172,8 +2373,22 @@ export function buildDiagnosticSummary({
   const setupMeasuredTotalMs = setupPhaseDurations.every(v => typeof v === "number")
     ? setupPhaseDurations.reduce((a, b) => a + b, 0)
     : null;
+  const firstUserStepToPrepareEndMs =
+    typeof budget?.elapsedSinceJobStartMs === "number"
+      ? budget.elapsedSinceJobStartMs
+      : typeof budget?.setupElapsedMs === "number"
+        ? budget.setupElapsedMs
+        : null;
+  const checkoutAndNodeMs = timing?.checkoutAndNodeEstimatedMs ?? null;
+  const setupInterStepGapsMs =
+    typeof firstUserStepToPrepareEndMs === "number" &&
+    typeof checkoutAndNodeMs === "number" &&
+    typeof setupMeasuredTotalMs === "number"
+      ? Math.max(0, firstUserStepToPrepareEndMs - checkoutAndNodeMs - setupMeasuredTotalMs)
+      : null;
+
   const browserStepWallMs = timing?.phases?.browser?.durationMs ?? null;
-  const playwrightRunMs = report?.durationMs ?? null;
+  const playwrightRunMs = trustedReport?.durationMs ?? null;
   const browserWrapperOverheadMs =
     typeof browserStepWallMs === "number" && typeof playwrightRunMs === "number"
       ? Math.max(0, Math.round(browserStepWallMs - playwrightRunMs))
@@ -1181,12 +2396,13 @@ export function buildDiagnosticSummary({
 
   const timings = {
     measured: {
-      startRefMs: timing?.startRef?.durationMs ?? null,
+      startRefMs,
       bootstrapNpmMs,
       npmCiMs,
       installChromiumMs,
       prepareMs,
       setupMeasuredTotalMs,
+      firstUserStepToPrepareEndMs,
       browserStepWallMs,
       playwrightRunMs,
       caseDurationMs: firstResult?.durationMs ?? null,
@@ -1199,8 +2415,8 @@ export function buildDiagnosticSummary({
       endRefMs: timing?.endRef?.durationMs ?? null,
     },
     estimatedBySubtraction: {
-      checkoutAndNodeMs: timing?.checkoutAndNodeEstimatedMs ?? null,
-      setupElapsedSinceJobStartMs: budget?.setupElapsedMs ?? null,
+      checkoutAndNodeMs,
+      setupInterStepGapsMs,
       testBodyMs: firstResult?.testBodyMs ?? null,
       browserWrapperOverheadMs,
       payloadUploadWindowMs: timing?.payloadUploadEstimatedMs ?? null,
@@ -1208,6 +2424,7 @@ export function buildDiagnosticSummary({
     },
     unmeasured: {
       runnerJobInitMs: null,
+      wholeJobElapsedMs: null,
       aptVsChromiumDownloadSplitMs: null,
       downloadMs: null,
       restoreMs: null,
@@ -1218,37 +2435,76 @@ export function buildDiagnosticSummary({
     },
   };
 
+  const uniquePackedOriginalBytes = verifiedManifest
+    ? verifiedManifest.objects.reduce(
+        (sum, obj) => sum + (typeof obj?.size === "number" && Number.isFinite(obj.size) ? obj.size : 0),
+        0,
+      )
+    : null;
+
   const bytes = {
-    observedBytes: manifest?.totals?.observedBytes ?? packMeta?.totals?.observedBytes ?? null,
-    packedOriginalBytes: manifest?.totals?.packedOriginalBytes ?? packMeta?.totals?.packedOriginalBytes ?? null,
-    tier1PayloadBytes: manifest?.totals?.tier1PayloadBytes ?? packMeta?.totals?.tier1PayloadBytes ?? null,
-    payloadBytes: manifest?.totals?.payloadBytes ?? packMeta?.totals?.payloadBytes ?? null,
-    indexBytes: finalizeMeta?.indexBytes ?? packMeta?.indexBytes ?? null,
-    reservedTransportBytes:
-      manifest?.totals?.reservedTransportBytes ?? packMeta?.totals?.reservedTransportBytes ?? null,
+    observedFiles: verifiedManifest?.totals?.observedFiles ?? null,
+    observedBytes: verifiedManifest?.totals?.observedBytes ?? null,
+    packedFiles: verifiedManifest?.totals?.packedFiles ?? null,
+    uniquePackedFiles: verifiedManifest?.totals?.uniquePackedFiles ?? null,
+    packedOriginalBytes: verifiedManifest?.totals?.packedOriginalBytes ?? null,
+    uniquePackedOriginalBytes,
+    tier1PayloadBytes: verifiedManifest?.totals?.tier1PayloadBytes ?? null,
+    payloadBytes: verifiedManifest?.totals?.payloadBytes ?? null,
+    indexBytes: verifiedManifest ? (finalizeMeta?.indexBytes ?? packMeta?.indexBytes ?? null) : null,
+    reservedTransportBytes: verifiedManifest?.totals?.reservedTransportBytes ?? null,
     maxActualZipTotalBytes:
-      manifest?.totals?.maxActualZipTotalBytes ?? remoteProfileLimits.maxActualZipTotalBytes,
+      verifiedManifest?.totals?.maxActualZipTotalBytes ?? remoteProfileLimits.maxActualZipTotalBytes,
     actualZipBytes: null,
   };
 
-  const errors = [];
   for (const src of [
     timing?.startRef?.error,
     budget?.error,
-    ...(packMeta?.errors ?? []),
-    ...(finalizeMeta?.errors ?? []),
-    ...(manifest?.errors ?? []),
-    report?.outcomes?.refCheckError,
+    ...(Array.isArray(packMeta?.errors) ? packMeta.errors : []),
+    ...(Array.isArray(finalizeMeta?.errors) ? finalizeMeta.errors : []),
+    ...(Array.isArray(verifiedManifest?.errors) ? verifiedManifest.errors : []),
+    trustedReport?.outcomes?.refCheckError,
     timing?.endRef?.error,
   ]) {
-    if (typeof src === "string" && src && !errors.includes(src)) {
-      errors.push(src);
-    }
+    pushError(src);
   }
+
+  const metadataVerification = {
+    ok:
+      (expectedIdentityVerif.status === "verified" || expectedIdentityVerif.status === "not-applicable") &&
+      (reportVerif.status === "verified-finalized" ||
+        reportVerif.status === "verified-provisional" ||
+        reportVerif.status === "not-applicable") &&
+      (manifestVerif.status === "verified" || manifestVerif.status === "not-applicable") &&
+      crossCheckReasons.length === 0 &&
+      !timingState.error &&
+      !budgetState.error &&
+      !packMetaState.error &&
+      !finalizeMetaState.error &&
+      !manifestState.error &&
+      !expectedIdentityState.error,
+    expectedIdentity: expectedIdentityVerif,
+    report: reportVerif,
+    manifest: manifestVerif,
+    crossCheck: {
+      ok: crossCheckReasons.length === 0,
+      reasons: crossCheckReasons,
+    },
+    stateFiles: {
+      timing: timingState.status,
+      budget: budgetState.status,
+      expectedIdentity: expectedIdentityState.status,
+      packMeta: packMetaState.status,
+      finalizeMeta: finalizeMetaState.status,
+      manifest: manifestState.status,
+    },
+  };
 
   const notes = [
     "Diagnostic run only (acceptanceEligible=false); never promotes to Full CI or ci-readiness.",
-    "Subtraction estimates are marked explicitly; download/restore/actualZipBytes/OS peak disk/billing remain unmeasured here.",
+    "Elapsed times from job_start exclude unobserved runner initialization and inter-step overhead (wholeJobElapsedMs=null).",
+    "Download/restore/actualZipBytes/OS peak disk/billing remain unmeasured here; index receipt is external workflow output (receiptEmbedded=false).",
     "Hard cancel or missing/un-uploaded manifest.json does not guarantee verified remote salvage.",
   ];
 
@@ -1256,6 +2512,9 @@ export function buildDiagnosticSummary({
     !cancelled &&
     resolvedJobStatus !== "failure" &&
     resolvedJobStatus !== "cancelled" &&
+    metadataVerification.ok &&
+    reportVerif.status === "verified-finalized" &&
+    manifestVerif.verified === true &&
     outcomes.refStart === "passed" &&
     outcomes.setup === "complete" &&
     outcomes.browserStep === "success" &&
@@ -1268,12 +2527,12 @@ export function buildDiagnosticSummary({
     outcomes.finalize === "success" &&
     outcomes.indexUpload === "success" &&
     outcomes.refEnd === "passed" &&
-    manifest?.uploadComplete === true &&
-    manifest?.testComplete === true &&
-    manifest?.packComplete === true &&
-    !manifest?.budgetExceeded &&
-    !manifest?.indexTruncated &&
-    !manifest?.indexOverflow &&
+    verifiedManifest?.uploadComplete === true &&
+    verifiedManifest?.testComplete === true &&
+    verifiedManifest?.packComplete === true &&
+    !verifiedManifest?.budgetExceeded &&
+    !verifiedManifest?.indexTruncated &&
+    !verifiedManifest?.indexOverflow &&
     errors.length === 0;
 
   return {
@@ -1284,22 +2543,41 @@ export function buildDiagnosticSummary({
     cancelled,
     overallHealthy,
     caseSelector: resolvedCaseSelector,
-    selectedId: expectedIdentity?.selectedIds?.[0] ?? null,
-    selectionDigest: expectedIdentity?.selectionDigest ?? null,
-    head: expectedIdentity?.head ?? env.REVIEWED_HEAD ?? null,
-    base: expectedIdentity?.base ?? env.REVIEWED_BASE ?? null,
-    runId: expectedIdentity?.runId ?? env.GITHUB_RUN_ID ?? null,
-    runAttempt: expectedIdentity?.runAttempt ?? env.GITHUB_RUN_ATTEMPT ?? null,
+    selectedId: validExpectedIdentity?.selectedIds?.[0] ?? null,
+    selectionDigest: validExpectedIdentity?.selectionDigest ?? null,
+    head: validExpectedIdentity?.head ?? env.REVIEWED_HEAD ?? null,
+    base: validExpectedIdentity?.base ?? env.REVIEWED_BASE ?? null,
+    runId: validExpectedIdentity?.runId ?? env.GITHUB_RUN_ID ?? null,
+    runAttempt: validExpectedIdentity?.runAttempt ?? env.GITHUB_RUN_ATTEMPT ?? null,
+    metadataVerification,
     outcomes,
     budget: budget
       ? {
-          status: budget.status,
-          browserAllowed: budget.browserAllowed,
-          setupElapsedMs: budget.setupElapsedMs,
-          remainingJobMs: budget.remainingJobMs,
-          requiredRemainingMs: budget.requiredRemainingMs,
-          headroomMs: budget.headroomMs,
-          reason: budget.reason,
+          status: budget.status ?? null,
+          browserAllowed: budget.browserAllowed ?? null,
+          setupElapsedMs: budget.setupElapsedMs ?? null,
+          remainingJobMs: budget.remainingJobMs ?? null,
+          requiredRemainingMs: budget.requiredRemainingMs ?? null,
+          headroomMs: budget.headroomMs ?? null,
+          reason: budget.reason ?? null,
+          setup:
+            budget.status !== undefined
+              ? {
+                  status: budget.status,
+                  browserAllowed: budget.browserAllowed ?? null,
+                  elapsedSinceJobStartMs: budget.elapsedSinceJobStartMs ?? budget.setupElapsedMs ?? null,
+                  maxSetupBudgetMs: budget.maxSetupBudgetMs ?? null,
+                  unobservedMarginMs: budget.unobservedMarginMs ?? null,
+                  operationalJobBudgetMs: budget.operationalJobBudgetMs ?? null,
+                  remainingOperationalMs: budget.remainingOperationalMs ?? budget.remainingJobMs ?? null,
+                  requiredRemainingMs: budget.requiredRemainingMs ?? null,
+                  headroomMs: budget.headroomMs ?? null,
+                  clockBasis: budget.clockBasis ?? null,
+                  reason: budget.reason ?? null,
+                }
+              : null,
+          postBrowser: isPlainObject(budget.postBrowser) ? budget.postBrowser : {},
+          scratchGuard: isPlainObject(budget.scratchGuard) ? budget.scratchGuard : null,
         }
       : null,
     uploadSlots,
@@ -1321,6 +2599,7 @@ function fmtBytes(value) {
 
 export function renderDiagnosticSummaryMarkdown(summary) {
   const o = summary.outcomes;
+  const mv = summary.metadataVerification;
   const m = summary.timings.measured;
   const est = summary.timings.estimatedBySubtraction;
   const lines = [
@@ -1329,6 +2608,9 @@ export function renderDiagnosticSummaryMarkdown(summary) {
     `- Job status: \`${summary.jobStatus}\` | Cancelled: \`${summary.cancelled}\` | Overall healthy: \`${summary.overallHealthy}\``,
     `- Case: \`${summary.caseSelector ?? "unknown"}\` | Selected ID: \`${summary.selectedId ?? "unresolved"}\``,
     `- Head / Base: \`${summary.head ?? "unknown"}\` / \`${summary.base ?? "unknown"}\``,
+    "",
+    "### Metadata Verification",
+    `- Verified overall: \`${mv.ok}\` | expectedIdentity: \`${mv.expectedIdentity.status}\` | report: \`${mv.report.status}\` | manifest: \`${mv.manifest.status}\` | crossCheck: \`${mv.crossCheck.ok}\``,
     "",
     "### Phase Outcomes",
     "| Ref start | Setup | Browser step | Report verdict | Test | Runner ref | Pack | Payload upload | Finalize | Index upload | Ref end |",
@@ -1343,24 +2625,37 @@ export function renderDiagnosticSummaryMarkdown(summary) {
     `| Measured | npm ci | ${fmtMs(m.npmCiMs)} |`,
     `| Measured | install chromium+deps | ${fmtMs(m.installChromiumMs)} |`,
     `| Measured | prepare | ${fmtMs(m.prepareMs)} |`,
-    `| Measured | setup phases total | ${fmtMs(m.setupMeasuredTotalMs)} |`,
+    `| Measured | setup phases total (bracketed) | ${fmtMs(m.setupMeasuredTotalMs)} |`,
+    `| Measured | first-user-step to prepare end (excludes unobserved runner init) | ${fmtMs(m.firstUserStepToPrepareEndMs)} |`,
     `| Measured | browser step wall | ${fmtMs(m.browserStepWallMs)} |`,
     `| Measured | Playwright total | ${fmtMs(m.playwrightRunMs)} |`,
     `| Measured | case total / beforeHooks / afterHooks / workerCleanup | ${fmtMs(m.caseDurationMs)} / ${fmtMs(m.beforeHooksMs)} / ${fmtMs(m.afterHooksMs)} / ${fmtMs(m.workerCleanupMs)} |`,
     `| Measured | pack / finalize / end-ref | ${fmtMs(m.packMs)} / ${fmtMs(m.finalizeMs)} / ${fmtMs(m.endRefMs)} |`,
     `| Est (subtraction) | checkout + node init | ${fmtMs(est.checkoutAndNodeMs)} |`,
-    `| Est (subtraction) | setup elapsed since job start | ${fmtMs(est.setupElapsedSinceJobStartMs)} |`,
+    `| Est (subtraction) | setup inter-step gaps | ${fmtMs(est.setupInterStepGapsMs)} |`,
     `| Est (subtraction) | test body (total - before - after) | ${fmtMs(est.testBodyMs)} |`,
     `| Est (subtraction) | wrapper overhead (browser wall - Playwright) | ${fmtMs(est.browserWrapperOverheadMs)} |`,
     `| Est (subtraction) | payload upload window / index upload window | ${fmtMs(est.payloadUploadWindowMs)} / ${fmtMs(est.indexUploadWindowMs)} |`,
-    "| Unmeasured | runner init / apt-vs-browser split / download / restore / actual ZIP / OS peak disk / billing / quota | `null` (external or uninstrumented) |",
+    "| Unmeasured | runner init / wholeJobElapsed / apt-vs-browser split / download / restore / actual ZIP / OS peak disk / billing / quota | `null` (external or uninstrumented) |",
+    "",
+    "### Post-Browser Budget & Scratch Guard",
+    `- Setup clock basis: \`${summary.budget?.setup?.clockBasis ?? "unrecorded"}\` | Post-browser gates: ${
+      Object.keys(summary.budget?.postBrowser ?? {}).length > 0
+        ? Object.entries(summary.budget.postBrowser)
+            .map(([k, v]) => `\`${k}=${v?.status ?? "unknown"}\``)
+            .join(", ")
+        : "`none`"
+    }`,
+    `- Preflight scratch guard: \`${summary.budget?.scratchGuard?.status ?? "not-evaluated"}\`${
+      summary.budget?.scratchGuard?.note ? ` (${summary.budget.scratchGuard.note})` : ""
+    }`,
     "",
     "### Bounded Upload & Bytes",
-    `- Observed: ${fmtBytes(summary.bytes.observedBytes)} | Packed original: ${fmtBytes(summary.bytes.packedOriginalBytes)} | Tier-1 payload: ${fmtBytes(summary.bytes.tier1PayloadBytes)} | Index: ${fmtBytes(summary.bytes.indexBytes)} | Reserved transport: ${fmtBytes(summary.bytes.reservedTransportBytes)} / limit < ${fmtBytes(summary.bytes.maxActualZipTotalBytes)} | Actual remote ZIP total: ${fmtBytes(summary.bytes.actualZipBytes)}`,
+    `- Observed: ${fmtBytes(summary.bytes.observedBytes)} | Packed original: ${fmtBytes(summary.bytes.packedOriginalBytes)} | Unique packed original: ${fmtBytes(summary.bytes.uniquePackedOriginalBytes)} | Unique packed files: ${summary.bytes.uniquePackedFiles ?? "null"} | Tier-1 payload: ${fmtBytes(summary.bytes.tier1PayloadBytes)} | Index: ${fmtBytes(summary.bytes.indexBytes)} | Reserved transport: ${fmtBytes(summary.bytes.reservedTransportBytes)} / limit < ${fmtBytes(summary.bytes.maxActualZipTotalBytes)} | Actual remote ZIP total: ${fmtBytes(summary.bytes.actualZipBytes)}`,
     ...summary.uploadSlots.parts.map(
-      p => `- ${p.slot}: name=\`${p.name ?? ""}\`, step=\`${p.stepOutcome}\`, status=\`${p.uploadStatus}\`, size=${fmtBytes(p.sizeBytes)}, id=\`${p.artifactId ?? ""}\``,
+      p => `- ${p.slot}: name=\`${p.name ?? ""}\`, step=\`${p.stepOutcome}\`, budget=\`${p.budgetStatus ?? "not-evaluated"}\`, status=\`${p.uploadStatus}\`, size=${fmtBytes(p.sizeBytes)}, id=\`${p.artifactId ?? ""}\``,
     ),
-    `- index: name=\`${summary.uploadSlots.index.name ?? ""}\`, step=\`${summary.uploadSlots.index.stepOutcome}\`, bytes=${fmtBytes(summary.uploadSlots.index.bytes)}, receiptEmbedded=false`,
+    `- index: name=\`${summary.uploadSlots.index.name ?? ""}\`, step=\`${summary.uploadSlots.index.stepOutcome}\`, budget=\`${summary.uploadSlots.index.budgetStatus ?? "not-evaluated"}\`, bytes=${fmtBytes(summary.uploadSlots.index.bytes)}, id=\`${summary.uploadSlots.index.artifactId ?? ""}\`, digest=\`${summary.uploadSlots.index.digest ?? ""}\`, receiptEmbedded=false`,
   ];
   if (summary.errors.length > 0) {
     lines.push("", "### Errors", ...summary.errors.map(err => `- ${err}`));
@@ -1382,6 +2677,7 @@ function parseCliOpts(args) {
     if (flag === "--diag-root") opts.diagRoot = take();
     else if (flag === "--job-start-ms") opts.jobStartMs = take();
     else if (flag === "--case") opts.caseSelector = take();
+    else if (flag === "--stage") opts.stage = take();
     else if (flag === "--phase") opts.phase = take();
     else if (flag === "--edge") opts.edge = take();
     else if (flag === "--exit-code") opts.exitCode = take();
@@ -1435,6 +2731,7 @@ export async function runWorkflowActionCli(argv, env = process.env) {
     const res = await runPack({
       env,
       diagRoot: opts.diagRoot,
+      jobStartMs: opts.jobStartMs,
       resultsDir: opts.resultsDir,
       packDir: opts.packDir,
       expectedIdentityPath: opts.expectedIdentityPath,
@@ -1442,10 +2739,21 @@ export async function runWorkflowActionCli(argv, env = process.env) {
     });
     return { exitCode: res.exitCode, payload: { ok: res.ok, outputs: res.outputs, error: res.error ?? null } };
   }
+  if (command === "gate") {
+    const res = runStageGate({
+      stage: opts.stage,
+      env,
+      diagRoot: opts.diagRoot,
+      jobStartMs: opts.jobStartMs,
+      githubOutputPath,
+    });
+    return { exitCode: res.exitCode, payload: { ok: res.ok, decision: res.decision, error: res.error ?? null } };
+  }
   if (command === "finalize") {
     const res = await runFinalize({
       env,
       diagRoot: opts.diagRoot,
+      jobStartMs: opts.jobStartMs,
       packDir: opts.packDir,
       expectedIdentityPath: opts.expectedIdentityPath,
       browserOutcome: opts.browserOutcome,
@@ -1460,6 +2768,7 @@ export async function runWorkflowActionCli(argv, env = process.env) {
     const res = runEndRef({
       env,
       diagRoot: opts.diagRoot,
+      jobStartMs: opts.jobStartMs,
       uploadIndexOutcome: opts.uploadIndexOutcome,
     });
     return { exitCode: res.exitCode, payload: { ok: res.ok, endRef: res.timing.endRef } };
@@ -1478,7 +2787,7 @@ export async function runWorkflowActionCli(argv, env = process.env) {
     return { exitCode: failClosed ? 1 : 0, payload: summary };
   }
 
-  throw new Error("Usage: workflow-action.mjs <start-ref|mark|prepare|pack|finalize|end-ref|summary> ...");
+  throw new Error("Usage: workflow-action.mjs <start-ref|mark|prepare|pack|gate|finalize|end-ref|summary> ...");
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

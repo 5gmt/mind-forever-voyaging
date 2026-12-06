@@ -142,9 +142,10 @@ jobs:
       - name: Pack bounded Tier-1 diagnostic evidence
         id: pack
         if: ${{ !cancelled() && steps.prepare.outputs.browser_allowed == 'true' }}
-        timeout-minutes: 2
+        timeout-minutes: 1
         env:
           DIAG_ROOT: ${{ steps.job_start.outputs.diag_root }}
+          DIAG_JOB_START_MS: ${{ steps.job_start.outputs.started_at_ms }}
           DIAG_RESULTS_DIR: ${{ steps.prepare.outputs.results_dir }}
           DIAG_PACK_DIR: ${{ steps.prepare.outputs.pack_dir }}
           DIAG_EXPECTED_IDENTITY: ${{ steps.prepare.outputs.expected_identity_path }}
@@ -156,7 +157,8 @@ jobs:
 
       - name: Upload bounded payload 01 (Tier-1)
         id: part_01
-        if: ${{ !cancelled() && steps.pack.outputs.upload_allowed == 'true' && steps.pack.outputs.part_01_name != '' && steps.pack.outputs.part_01_path != '' }}
+        if: ${{ !cancelled() && steps.pack.outputs.upload_allowed == 'true' && steps.pack.outputs.part_01_allowed == 'true' && steps.pack.outputs.part_01_name != '' && steps.pack.outputs.part_01_path != '' }}
+        timeout-minutes: 1
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: ${{ steps.pack.outputs.part_01_name }}
@@ -165,9 +167,19 @@ jobs:
           compression-level: 0
           retention-days: 1
 
+      - name: Check remaining operational budget for payload 02
+        id: gate_part_02
+        if: ${{ !cancelled() && steps.pack.outputs.upload_allowed == 'true' && steps.pack.outputs.part_01_allowed == 'true' && steps.pack.outputs.part_02_name != '' && steps.pack.outputs.part_02_path != '' }}
+        timeout-minutes: 1
+        env:
+          DIAG_ROOT: ${{ steps.job_start.outputs.diag_root }}
+          DIAG_JOB_START_MS: ${{ steps.job_start.outputs.started_at_ms }}
+        run: node scripts/ci-diagnostic/workflow-action.mjs gate --stage part_02
+
       - name: Upload bounded payload 02 (Tier-1)
         id: part_02
-        if: ${{ !cancelled() && steps.pack.outputs.upload_allowed == 'true' && steps.pack.outputs.part_02_name != '' && steps.pack.outputs.part_02_path != '' }}
+        if: ${{ !cancelled() && steps.pack.outputs.upload_allowed == 'true' && steps.pack.outputs.part_01_allowed == 'true' && steps.gate_part_02.outputs.allowed == 'true' && steps.pack.outputs.part_02_name != '' && steps.pack.outputs.part_02_path != '' }}
+        timeout-minutes: 1
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: ${{ steps.pack.outputs.part_02_name }}
@@ -176,9 +188,19 @@ jobs:
           compression-level: 0
           retention-days: 1
 
+      - name: Check remaining operational budget for payload 03
+        id: gate_part_03
+        if: ${{ !cancelled() && steps.pack.outputs.upload_allowed == 'true' && steps.pack.outputs.part_01_allowed == 'true' && steps.gate_part_02.outputs.allowed == 'true' && steps.pack.outputs.part_03_name != '' && steps.pack.outputs.part_03_path != '' }}
+        timeout-minutes: 1
+        env:
+          DIAG_ROOT: ${{ steps.job_start.outputs.diag_root }}
+          DIAG_JOB_START_MS: ${{ steps.job_start.outputs.started_at_ms }}
+        run: node scripts/ci-diagnostic/workflow-action.mjs gate --stage part_03
+
       - name: Upload bounded payload 03 (Tier-1)
         id: part_03
-        if: ${{ !cancelled() && steps.pack.outputs.upload_allowed == 'true' && steps.pack.outputs.part_03_name != '' && steps.pack.outputs.part_03_path != '' }}
+        if: ${{ !cancelled() && steps.pack.outputs.upload_allowed == 'true' && steps.pack.outputs.part_01_allowed == 'true' && steps.gate_part_02.outputs.allowed == 'true' && steps.gate_part_03.outputs.allowed == 'true' && steps.pack.outputs.part_03_name != '' && steps.pack.outputs.part_03_path != '' }}
+        timeout-minutes: 1
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: ${{ steps.pack.outputs.part_03_name }}
@@ -190,9 +212,10 @@ jobs:
       - name: Finalize diagnostic upload receipts and check browser outcome
         id: finalize
         if: ${{ !cancelled() && steps.pack.outputs.index_name != '' && steps.pack.outputs.index_path != '' }}
-        timeout-minutes: 2
+        timeout-minutes: 1
         env:
           DIAG_ROOT: ${{ steps.job_start.outputs.diag_root }}
+          DIAG_JOB_START_MS: ${{ steps.job_start.outputs.started_at_ms }}
           DIAG_PACK_DIR: ${{ steps.prepare.outputs.pack_dir }}
           DIAG_EXPECTED_IDENTITY: ${{ steps.prepare.outputs.expected_identity_path }}
           BROWSER_OUTCOME: ${{ steps.browser.outcome }}
@@ -205,6 +228,7 @@ jobs:
       - name: Upload diagnostic index last (including partial or failure receipts)
         id: upload_index
         if: ${{ !cancelled() && steps.finalize.outputs.index_ready == 'true' && steps.pack.outputs.index_name != '' && steps.pack.outputs.index_path != '' }}
+        timeout-minutes: 1
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: ${{ steps.pack.outputs.index_name }}
@@ -216,9 +240,10 @@ jobs:
       - name: Verify target head and base at end
         id: end_ref
         if: ${{ !cancelled() && steps.start_ref.outcome == 'success' }}
-        timeout-minutes: 2
+        timeout-minutes: 1
         env:
           DIAG_ROOT: ${{ steps.job_start.outputs.diag_root }}
+          DIAG_JOB_START_MS: ${{ steps.job_start.outputs.started_at_ms }}
           UPLOAD_INDEX_OUTCOME: ${{ steps.upload_index.outcome }}
         run: node scripts/ci-diagnostic/workflow-action.mjs end-ref
 
@@ -228,6 +253,7 @@ jobs:
         timeout-minutes: 1
         env:
           DIAG_ROOT: ${{ steps.job_start.outputs.diag_root }}
+          DIAG_JOB_START_MS: ${{ steps.job_start.outputs.started_at_ms }}
           JOB_STATUS: ${{ job.status }}
           STEPS_JSON: ${{ toJSON(steps) }}
         run: node scripts/ci-diagnostic/workflow-action.mjs summary
