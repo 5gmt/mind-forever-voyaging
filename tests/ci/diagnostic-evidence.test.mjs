@@ -2219,3 +2219,418 @@ test("P2: state-capture enforces total deadline across write/attach, protects co
   assert.ok(pDiag.manifest.entries.some(e => e.path === "c/trace-lite.zip"));
 });
 
+test("P1-B residual: contradictory browserOutcome indexes remain salvageable with distinct outcomes and remote restore requires explicit browserOutcome", async t => {
+  const dir = mkdtempSync(join(tmpdir(), "amfv-d2-p1b-residual-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const remoteId = makeIdentity({ executionType: "remote", traceTier: "tier1" });
+
+  // Helper to build a source directory with either a passing or failing finalized D1 report.
+  const buildSource = (name, status, contextText) => {
+    const src = join(dir, `src-${name}`);
+    mkdirSync(src, { recursive: true });
+    writeSourceFile(src, diagnosticProvenanceFileName, JSON.stringify(remoteId));
+    writeSourceFile(src, diagnosticReportFileName, JSON.stringify(makeReport(remoteId, { status })));
+    writeSourceFile(src, "c/error-context.md", contextText);
+    return src;
+  };
+
+  // Helper to re-zip a modified manifest and update API metadata accordingly.
+  const rezipManifestAndUpdateApi = async (zipsDir, apiMeta, modifiedManifest, tag) => {
+    const modJsonPath = join(dir, `manifest-${tag}.json`);
+    writeFileSync(modJsonPath, JSON.stringify(modifiedManifest, null, 2) + "\n");
+    const indexName = expectedIndexArtifactName(remoteId);
+    const indexZipOut = join(zipsDir, `${indexName}.zip`);
+    rmSync(indexZipOut, { force: true });
+    const modZip = await createSingleFileZip(modJsonPath, indexZipOut, "manifest.json", {
+      method: 0,
+    });
+    const modApi = structuredClone(apiMeta);
+    const idxArt = modApi.artifacts.find(a => a.name === indexName);
+    idxArt.size_in_bytes = modZip.zipSize;
+    idxArt.digest = `sha256:${modZip.zipSha256}`;
+    return modApi;
+  };
+
+  // 1) Passing report + browserOutcome="failure" + valid receipts -> ok=false, packComplete=true,
+  // outcomes.upload="complete" (receipts kept), uploadComplete=false, partial=true, testComplete=false;
+  // full restore rejects, while --tier tier1-triage and --path salvage succeed cleanly.
+  const srcPassFail = buildSource("pass-fail", "passed", "pass-report context\n");
+  const packPassFailDir = join(dir, "pack-pass-fail");
+  const packedPassFail = await packDiagnosticEvidence(srcPassFail, packPassFailDir, remoteId);
+  const finPassFail = await finalizeDiagnosticUploads(packPassFailDir, makeUploadReceipts(packedPassFail.manifest), {
+    expectedIdentity: remoteId,
+    browserOutcome: "failure",
+  });
+  assert.equal(finPassFail.ok, false);
+  assert.deepEqual(JSON.parse(readFileSync(finPassFail.indexPath, "utf8")), finPassFail.manifest);
+  assert.equal(finPassFail.manifest.outcomes.verdict, "diagnostic-passed");
+  assert.equal(finPassFail.manifest.outcomes.test, "passed");
+  assert.equal(finPassFail.manifest.outcomes.browserOutcome, "failure");
+  assert.equal(finPassFail.manifest.outcomes.pack, "complete");
+  assert.equal(finPassFail.manifest.outcomes.upload, "complete");
+  assert.equal(finPassFail.manifest.parts[0].uploaded, true);
+  assert.ok(finPassFail.manifest.parts[0].receipt?.artifactId);
+  assert.equal(finPassFail.manifest.packComplete, true);
+  assert.equal(finPassFail.manifest.testComplete, false);
+  assert.equal(finPassFail.manifest.uploadComplete, false);
+  assert.equal(finPassFail.manifest.partial, true);
+  assert.ok(finPassFail.manifest.errors.some(e => e.includes("Contradictory browser step outcome: failure")));
+  assert.match(finPassFail.statusSummary, /browser=failure.*contradiction=browser-vs-report/);
+
+  const zipsPassFail = join(dir, "zips-pass-fail");
+  const { apiMetadata: apiPassFail } = await buildRemoteZipsAndApi(
+    packPassFailDir,
+    zipsPassFail,
+    finPassFail.manifest,
+    remoteId,
+  );
+  await assert.rejects(
+    restoreRemoteDiagnosticBundle({
+      zipsDir: zipsPassFail,
+      apiMetadata: apiPassFail,
+      outputDir: join(dir, "out-pass-fail-full"),
+      expectedIdentity: remoteId,
+    }),
+    /Full diagnostic bundle restore rejected/,
+  );
+
+  const salvagePassFailT1Out = join(dir, "out-pass-fail-t1");
+  const salvagePassFailT1 = await restoreRemoteDiagnosticBundle({
+    zipsDir: zipsPassFail,
+    apiMetadata: apiPassFail,
+    outputDir: salvagePassFailT1Out,
+    expectedIdentity: remoteId,
+    tiers: ["tier1-triage"],
+  });
+  assert.equal(salvagePassFailT1.partial, true);
+  assert.equal(salvagePassFailT1.unselectedIncomplete, true);
+  assert.equal(salvagePassFailT1.acceptanceEligible, false);
+  assert.equal(salvagePassFailT1.metadataVerification.status, "verified");
+  assert.equal(salvagePassFailT1.metadataVerification.reportAttachmentClosureVerified, true);
+  assert.equal(salvagePassFailT1.bundleStatus.source, "verified-restored-report");
+  assert.equal(salvagePassFailT1.bundleStatus.verdict, "diagnostic-passed");
+  assert.equal(salvagePassFailT1.bundleStatus.browserOutcome, "failure");
+  assert.equal(salvagePassFailT1.bundleStatus.browserOutcomeContradiction, true);
+  assert.equal(salvagePassFailT1.bundleStatus.testComplete, false);
+  assert.equal(salvagePassFailT1.bundleStatus.packComplete, true);
+  assert.equal(salvagePassFailT1.bundleStatus.uploadOutcome, "complete");
+  assert.equal(salvagePassFailT1.bundleStatus.uploadComplete, false);
+  assert.equal(readFileSync(join(salvagePassFailT1Out, "c/error-context.md"), "utf8"), "pass-report context\n");
+
+  const salvagePassFailPathOut = join(dir, "out-pass-fail-path");
+  const salvagePassFailPath = await restoreRemoteDiagnosticBundle({
+    zipsDir: zipsPassFail,
+    apiMetadata: apiPassFail,
+    outputDir: salvagePassFailPathOut,
+    expectedIdentity: remoteId,
+    paths: ["c/error-context.md"],
+  });
+  assert.equal(salvagePassFailPath.partial, true);
+  assert.equal(salvagePassFailPath.unselectedIncomplete, true);
+  assert.equal(salvagePassFailPath.metadataVerification.status, "unavailable-not-selected");
+  assert.equal(salvagePassFailPath.bundleStatus.source, "manifest-unverified-report");
+  assert.equal(salvagePassFailPath.bundleStatus.browserOutcomeContradiction, true);
+  assert.equal(salvagePassFailPath.bundleStatus.uploadOutcome, "complete");
+  assert.equal(salvagePassFailPath.bundleStatus.uploadComplete, false);
+  assert.equal(readFileSync(join(salvagePassFailPathOut, "c/error-context.md"), "utf8"), "pass-report context\n");
+
+  // 2) Passing report + browserOutcome="cancelled" + valid receipts -> full rejects, Tier-1 salvage succeeds.
+  const srcPassCancel = buildSource("pass-cancel", "passed", "cancelled-step context\n");
+  const packPassCancelDir = join(dir, "pack-pass-cancel");
+  const packedPassCancel = await packDiagnosticEvidence(srcPassCancel, packPassCancelDir, remoteId);
+  const finPassCancel = await finalizeDiagnosticUploads(
+    packPassCancelDir,
+    makeUploadReceipts(packedPassCancel.manifest),
+    { expectedIdentity: remoteId, browserOutcome: "cancelled" },
+  );
+  assert.equal(finPassCancel.ok, false);
+  assert.deepEqual(JSON.parse(readFileSync(finPassCancel.indexPath, "utf8")), finPassCancel.manifest);
+  const zipsPassCancel = join(dir, "zips-pass-cancel");
+  const { apiMetadata: apiPassCancel } = await buildRemoteZipsAndApi(
+    packPassCancelDir,
+    zipsPassCancel,
+    finPassCancel.manifest,
+    remoteId,
+  );
+  await assert.rejects(
+    restoreRemoteDiagnosticBundle({
+      zipsDir: zipsPassCancel,
+      apiMetadata: apiPassCancel,
+      outputDir: join(dir, "out-pass-cancel-full"),
+      expectedIdentity: remoteId,
+    }),
+    /Full diagnostic bundle restore rejected/,
+  );
+  const salvagePassCancelT1Out = join(dir, "out-pass-cancel-t1");
+  const salvagePassCancelT1 = await restoreRemoteDiagnosticBundle({
+    zipsDir: zipsPassCancel,
+    apiMetadata: apiPassCancel,
+    outputDir: salvagePassCancelT1Out,
+    expectedIdentity: remoteId,
+    tiers: ["tier1-triage"],
+  });
+  assert.equal(salvagePassCancelT1.partial, true);
+  assert.equal(salvagePassCancelT1.bundleStatus.browserOutcome, "cancelled");
+  assert.equal(salvagePassCancelT1.bundleStatus.browserOutcomeContradiction, true);
+  assert.equal(salvagePassCancelT1.bundleStatus.testComplete, false);
+  assert.equal(salvagePassCancelT1.bundleStatus.uploadComplete, false);
+  assert.equal(salvagePassCancelT1.bundleStatus.uploadOutcome, "complete");
+  assert.equal(readFileSync(join(salvagePassCancelT1Out, "c/error-context.md"), "utf8"), "cancelled-step context\n");
+
+  // 3) Inverse: Failed report + browserOutcome="success" + valid receipts -> full rejects, Tier-1 & exact-path salvage succeed.
+  const srcFailPass = buildSource("fail-pass", "failed", "fail-report step-success context\n");
+  const packFailPassDir = join(dir, "pack-fail-pass");
+  const packedFailPass = await packDiagnosticEvidence(srcFailPass, packFailPassDir, remoteId);
+  const finFailPass = await finalizeDiagnosticUploads(packFailPassDir, makeUploadReceipts(packedFailPass.manifest), {
+    expectedIdentity: remoteId,
+    browserOutcome: "success",
+  });
+  assert.equal(finFailPass.ok, false);
+  assert.deepEqual(JSON.parse(readFileSync(finFailPass.indexPath, "utf8")), finFailPass.manifest);
+  assert.equal(finFailPass.manifest.outcomes.verdict, "diagnostic-failed");
+  assert.equal(finFailPass.manifest.outcomes.browserOutcome, "success");
+  assert.equal(finFailPass.manifest.outcomes.upload, "complete");
+  assert.equal(finFailPass.manifest.packComplete, true);
+  assert.equal(finFailPass.manifest.testComplete, false);
+  assert.equal(finFailPass.manifest.uploadComplete, false);
+  assert.equal(finFailPass.manifest.partial, true);
+  assert.ok(finFailPass.manifest.errors.some(e => e.includes("Contradictory browserOutcome=success")));
+
+  const zipsFailPass = join(dir, "zips-fail-pass");
+  const { apiMetadata: apiFailPass } = await buildRemoteZipsAndApi(
+    packFailPassDir,
+    zipsFailPass,
+    finFailPass.manifest,
+    remoteId,
+  );
+  await assert.rejects(
+    restoreRemoteDiagnosticBundle({
+      zipsDir: zipsFailPass,
+      apiMetadata: apiFailPass,
+      outputDir: join(dir, "out-fail-pass-full"),
+      expectedIdentity: remoteId,
+    }),
+    /Full diagnostic bundle restore rejected/,
+  );
+  const salvageFailPassT1Out = join(dir, "out-fail-pass-t1");
+  const salvageFailPassT1 = await restoreRemoteDiagnosticBundle({
+    zipsDir: zipsFailPass,
+    apiMetadata: apiFailPass,
+    outputDir: salvageFailPassT1Out,
+    expectedIdentity: remoteId,
+    tiers: ["tier1-triage"],
+  });
+  assert.equal(salvageFailPassT1.partial, true);
+  assert.equal(salvageFailPassT1.metadataVerification.status, "verified");
+  assert.equal(salvageFailPassT1.bundleStatus.verdict, "diagnostic-failed");
+  assert.equal(salvageFailPassT1.bundleStatus.browserOutcome, "success");
+  assert.equal(salvageFailPassT1.bundleStatus.browserOutcomeContradiction, true);
+  assert.equal(salvageFailPassT1.bundleStatus.testComplete, false);
+  assert.equal(salvageFailPassT1.bundleStatus.uploadComplete, false);
+  assert.equal(
+    readFileSync(join(salvageFailPassT1Out, "c/error-context.md"), "utf8"),
+    "fail-report step-success context\n",
+  );
+
+  const salvageFailPassPathOut = join(dir, "out-fail-pass-path");
+  const salvageFailPassPath = await restoreRemoteDiagnosticBundle({
+    zipsDir: zipsFailPass,
+    apiMetadata: apiFailPass,
+    outputDir: salvageFailPassPathOut,
+    expectedIdentity: remoteId,
+    paths: ["c/error-context.md"],
+  });
+  assert.equal(salvageFailPassPath.metadataVerification.status, "unavailable-not-selected");
+  assert.equal(salvageFailPassPath.bundleStatus.browserOutcomeContradiction, true);
+  assert.equal(
+    readFileSync(join(salvageFailPassPathOut, "c/error-context.md"), "utf8"),
+    "fail-report step-success context\n",
+  );
+
+  // 4) Missing outcomes.browserOutcome on remote finalized/receipt-bearing (passing & failing) and pre-upload remote indexes
+  // must reject rather than treating missing browserOutcome as success; tampered contradictory flags/errors also reject.
+  const srcCleanPass = buildSource("clean-pass", "passed", "clean pass\n");
+  const packCleanPassDir = join(dir, "pack-clean-pass");
+  const packedCleanPass = await packDiagnosticEvidence(srcCleanPass, packCleanPassDir, remoteId);
+  const finCleanPass = await finalizeDiagnosticUploads(packCleanPassDir, makeUploadReceipts(packedCleanPass.manifest), {
+    expectedIdentity: remoteId,
+    browserOutcome: "success",
+  });
+  const zipsCleanPass = join(dir, "zips-clean-pass");
+  const { apiMetadata: apiCleanPass } = await buildRemoteZipsAndApi(
+    packCleanPassDir,
+    zipsCleanPass,
+    finCleanPass.manifest,
+    remoteId,
+  );
+  const noBrowserPassManifest = structuredClone(finCleanPass.manifest);
+  delete noBrowserPassManifest.outcomes.browserOutcome;
+  const zipsNoBrowserPass = join(dir, "zips-no-browser-pass");
+  mkdirSync(zipsNoBrowserPass, { recursive: true });
+  for (const name of readdirSync(zipsCleanPass)) {
+    writeFileSync(join(zipsNoBrowserPass, name), readFileSync(join(zipsCleanPass, name)));
+  }
+  const apiNoBrowserPass = await rezipManifestAndUpdateApi(
+    zipsNoBrowserPass,
+    apiCleanPass,
+    noBrowserPassManifest,
+    "no-browser-pass",
+  );
+  await assert.rejects(
+    restoreRemoteDiagnosticBundle({
+      zipsDir: zipsNoBrowserPass,
+      apiMetadata: apiNoBrowserPass,
+      outputDir: join(dir, "out-no-browser-pass-full"),
+      expectedIdentity: remoteId,
+    }),
+    /requires explicit outcomes\.browserOutcome/,
+  );
+  await assert.rejects(
+    restoreRemoteDiagnosticBundle({
+      zipsDir: zipsNoBrowserPass,
+      apiMetadata: apiNoBrowserPass,
+      outputDir: join(dir, "out-no-browser-pass-path"),
+      expectedIdentity: remoteId,
+      paths: ["c/error-context.md"],
+    }),
+    /requires explicit outcomes\.browserOutcome/,
+  );
+
+  // Pre-upload remote index (no receipts, no browserOutcome) passed to restoreRemoteDiagnosticBundle also rejects.
+  const srcPreUpload = buildSource("pre-upload", "passed", "pre-upload context\n");
+  const packPreUploadDir = join(dir, "pack-pre-upload");
+  const packedPreUpload = await packDiagnosticEvidence(srcPreUpload, packPreUploadDir, remoteId);
+  const zipsPreUpload = join(dir, "zips-pre-upload");
+  mkdirSync(zipsPreUpload, { recursive: true });
+  const preIdxName = expectedIndexArtifactName(remoteId);
+  const preIdxZip = await createSingleFileZip(
+    join(packPreUploadDir, "manifest.json"),
+    join(zipsPreUpload, `${preIdxName}.zip`),
+    "manifest.json",
+    { method: 0 },
+  );
+  const prePart = packedPreUpload.manifest.parts[0];
+  const prePartZip = await createSingleFileZip(
+    join(packPreUploadDir, prePart.file),
+    join(zipsPreUpload, `${prePart.name}.zip`),
+    prePart.file,
+    { method: 0 },
+  );
+  await assert.rejects(
+    restoreRemoteDiagnosticBundle({
+      zipsDir: zipsPreUpload,
+      apiMetadata: {
+        artifacts: [
+          {
+            id: 88001,
+            name: prePart.name,
+            size_in_bytes: prePartZip.zipSize,
+            digest: `sha256:${prePartZip.zipSha256}`,
+            expired: false,
+            workflow_run: { id: Number(remoteId.runId), head_sha: remoteId.head },
+          },
+          {
+            id: 88002,
+            name: preIdxName,
+            size_in_bytes: preIdxZip.zipSize,
+            digest: `sha256:${preIdxZip.zipSha256}`,
+            expired: false,
+            workflow_run: { id: Number(remoteId.runId), head_sha: remoteId.head },
+          },
+        ],
+      },
+      outputDir: join(dir, "out-pre-upload"),
+      expectedIdentity: remoteId,
+      paths: ["c/error-context.md"],
+    }),
+    /requires explicit outcomes\.browserOutcome/,
+  );
+
+  // Tampered contradictory manifest stripping errors and forcing uploadComplete=true / partial=false rejects even for exact-path.
+  const tamperedContradict = structuredClone(finPassFail.manifest);
+  tamperedContradict.errors = [];
+  tamperedContradict.uploadComplete = true;
+  tamperedContradict.partial = false;
+  const zipsTamperedContradict = join(dir, "zips-tampered-contradict");
+  mkdirSync(zipsTamperedContradict, { recursive: true });
+  for (const name of readdirSync(zipsPassFail)) {
+    writeFileSync(join(zipsTamperedContradict, name), readFileSync(join(zipsPassFail, name)));
+  }
+  const apiTamperedContradict = await rezipManifestAndUpdateApi(
+    zipsTamperedContradict,
+    apiPassFail,
+    tamperedContradict,
+    "tampered-contradict",
+  );
+  await assert.rejects(
+    restoreRemoteDiagnosticBundle({
+      zipsDir: zipsTamperedContradict,
+      apiMetadata: apiTamperedContradict,
+      outputDir: join(dir, "out-tampered-contradict"),
+      expectedIdentity: remoteId,
+      paths: ["c/error-context.md"],
+    }),
+    /cannot claim uploadComplete=true|contradictory browserOutcome/,
+  );
+
+  // 5) Preserved normal failure case: failed report + browserOutcome="failure" + valid receipts remains full & clean transport.
+  const srcNormalFail = buildSource("normal-fail", "failed", "expected failure context\n");
+  const packNormalFailDir = join(dir, "pack-normal-fail");
+  const packedNormalFail = await packDiagnosticEvidence(srcNormalFail, packNormalFailDir, remoteId);
+  const finNormalFail = await finalizeDiagnosticUploads(
+    packNormalFailDir,
+    makeUploadReceipts(packedNormalFail.manifest),
+    { expectedIdentity: remoteId, browserOutcome: "failure" },
+  );
+  assert.equal(finNormalFail.ok, false);
+  assert.equal(finNormalFail.manifest.packComplete, true);
+  assert.equal(finNormalFail.manifest.uploadComplete, true);
+  assert.equal(finNormalFail.manifest.outcomes.upload, "complete");
+  assert.equal(finNormalFail.manifest.testComplete, false);
+  assert.deepEqual(finNormalFail.manifest.errors, []);
+
+  // Also check missing browserOutcome on failed remote finalized index rejects.
+  const zipsNormalFail = join(dir, "zips-normal-fail");
+  const { apiMetadata: apiNormalFail } = await buildRemoteZipsAndApi(
+    packNormalFailDir,
+    zipsNormalFail,
+    finNormalFail.manifest,
+    remoteId,
+  );
+  const noBrowserFailManifest = structuredClone(finNormalFail.manifest);
+  delete noBrowserFailManifest.outcomes.browserOutcome;
+  const zipsNoBrowserFail = join(dir, "zips-no-browser-fail");
+  mkdirSync(zipsNoBrowserFail, { recursive: true });
+  for (const name of readdirSync(zipsNormalFail)) {
+    writeFileSync(join(zipsNoBrowserFail, name), readFileSync(join(zipsNormalFail, name)));
+  }
+  const apiNoBrowserFail = await rezipManifestAndUpdateApi(
+    zipsNoBrowserFail,
+    apiNormalFail,
+    noBrowserFailManifest,
+    "no-browser-fail",
+  );
+  await assert.rejects(
+    restoreRemoteDiagnosticBundle({
+      zipsDir: zipsNoBrowserFail,
+      apiMetadata: apiNoBrowserFail,
+      outputDir: join(dir, "out-no-browser-fail"),
+      expectedIdentity: remoteId,
+    }),
+    /requires explicit outcomes\.browserOutcome/,
+  );
+
+  const restoredNormalFail = await restoreRemoteDiagnosticBundle({
+    zipsDir: zipsNormalFail,
+    apiMetadata: apiNormalFail,
+    outputDir: join(dir, "out-normal-fail-full"),
+    expectedIdentity: remoteId,
+  });
+  assert.equal(restoredNormalFail.bundleStatus.verdict, "diagnostic-failed");
+  assert.equal(restoredNormalFail.bundleStatus.browserOutcome, "failure");
+  assert.equal(restoredNormalFail.bundleStatus.browserOutcomeContradiction, false);
+  assert.equal(restoredNormalFail.bundleStatus.uploadComplete, true);
+});
+
+

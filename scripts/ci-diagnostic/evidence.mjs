@@ -1513,15 +1513,47 @@ export async function packDiagnosticEvidence(sourceDir, destDir, expectedIdentit
   };
 }
 
+function hasBrowserOutcomeContradiction(verdict, browserOutcome) {
+  if (browserOutcome === undefined) return false;
+  if (browserOutcome === "success") return verdict !== "diagnostic-passed";
+  return verdict === "diagnostic-passed";
+}
+
+function isManifestUploadFinalized(manifest) {
+  const hasPartReceipts =
+    Array.isArray(manifest?.parts) &&
+    manifest.parts.some(
+      p => isPlainObject(p) && (p.uploaded === true || (p.receipt !== null && p.receipt !== undefined)),
+    );
+  return (
+    manifest?.uploadComplete === true ||
+    (typeof manifest?.outcomes?.upload === "string" && manifest.outcomes.upload !== "not-run") ||
+    hasPartReceipts
+  );
+}
+
+function deriveExpectedTestComplete(verdict, outcomes, { requireBrowserOutcome = false } = {}) {
+  if (verdict !== "diagnostic-passed") return false;
+  if (requireBrowserOutcome) return outcomes?.browserOutcome === "success";
+  return outcomes?.browserOutcome === undefined || outcomes.browserOutcome === "success";
+}
+
 export function diagnosticEvidenceStatus(manifest) {
   const uploaded = (manifest?.parts ?? []).filter(p => p.uploaded === true).length;
   const total = (manifest?.parts ?? []).length;
-  return [
+  const parts = [
     `verdict=${manifest?.reportSummary?.verdict ?? "unknown"}`,
     `test=${manifest?.outcomes?.test ?? "unknown"}`,
-    `pack=${manifest?.outcomes?.pack ?? "unknown"}`,
-    `upload=${uploaded}/${total}`,
-  ].join("; ");
+  ];
+  if (manifest?.outcomes?.browserOutcome !== undefined) {
+    parts.push(`browser=${manifest.outcomes.browserOutcome}`);
+  }
+  if (hasBrowserOutcomeContradiction(manifest?.reportSummary?.verdict, manifest?.outcomes?.browserOutcome)) {
+    parts.push("contradiction=browser-vs-report");
+  }
+  parts.push(`pack=${manifest?.outcomes?.pack ?? "unknown"}`);
+  parts.push(`upload=${uploaded}/${total}`);
+  return parts.join("; ");
 }
 
 async function readPackedEntryBuffer(partsDir, entry, objectMap, partMap) {
@@ -1608,9 +1640,11 @@ function assertReportMatchesManifestSummary(reportObj, reportEval, manifest) {
     throw new Error("Diagnostic report outcomes mismatch manifest.outcomes");
   }
 
-  const expectedTestComplete =
-    reportEval.verdict === "diagnostic-passed" &&
-    (manifest.outcomes.browserOutcome === undefined || manifest.outcomes.browserOutcome === "success");
+  const requireBrowserOutcome =
+    manifest.identity.executionType === "remote" && isManifestUploadFinalized(manifest);
+  const expectedTestComplete = deriveExpectedTestComplete(reportEval.verdict, manifest.outcomes, {
+    requireBrowserOutcome,
+  });
   if (manifest.testComplete !== expectedTestComplete) {
     throw new Error(
       `Diagnostic manifest testComplete (${manifest.testComplete}) contradicts verified report (${expectedTestComplete})`,
@@ -1748,6 +1782,7 @@ export async function finalizeDiagnosticUploads(
       callerLimitOverrides: limitOverrides,
       allowEmptyPartsOnFailure: true,
       allowOverflowIndex: true,
+      requireRemoteBrowserOutcome: false,
     });
 
   // Verify every declared part file on disk matches manifest digest/size, header identity, and byte coverage.
@@ -1872,28 +1907,33 @@ export async function finalizeDiagnosticUploads(
 
   if (browserOutcome !== undefined) {
     manifest.outcomes.browserOutcome = browserOutcome;
-    if (browserOutcome === "success") {
-      if (manifest.reportSummary.verdict !== "diagnostic-passed") {
+    if (hasBrowserOutcomeContradiction(manifest.reportSummary.verdict, browserOutcome)) {
+      if (browserOutcome === "success") {
         manifest.errors.push(
           `Contradictory browserOutcome=success for non-passing diagnostic report (${manifest.reportSummary.verdict})`,
         );
-        manifest.testComplete = false;
-      }
-    } else {
-      if (manifest.testComplete === true || manifest.reportSummary.verdict === "diagnostic-passed") {
+      } else {
         manifest.errors.push(`Contradictory browser step outcome: ${browserOutcome}`);
       }
-      manifest.testComplete = false;
     }
+    manifest.testComplete = deriveExpectedTestComplete(manifest.reportSummary.verdict, manifest.outcomes, {
+      requireBrowserOutcome: expectedIdentity.executionType === "remote",
+    });
   }
 
+  const browserContradiction = hasBrowserOutcomeContradiction(
+    manifest.reportSummary.verdict,
+    manifest.outcomes.browserOutcome,
+  );
   const allPartsUploaded = parts.length > 0 && parts.every(p => p.uploaded === true);
   manifest.uploadComplete =
     manifest.packComplete === true &&
     allPartsUploaded &&
     !manifest.budgetExceeded &&
     !manifest.indexOverflow &&
-    !manifest.indexTruncated;
+    !manifest.indexTruncated &&
+    !browserContradiction &&
+    manifest.errors.length === 0;
   manifest.outcomes.upload =
     parts.length === 0
       ? "not-run"
@@ -1912,6 +1952,8 @@ export async function finalizeDiagnosticUploads(
       (parts.length + 1) * activeLim.maxOuterZipOverheadPerArtifactBytes;
     if (reservedTransport > activeLim.maxReservedTransportBytes || reservedTransport >= activeLim.maxActualZipTotalBytes) {
       manifest.budgetExceeded = true;
+      manifest.packComplete = false;
+      manifest.outcomes.pack = parts.length > 0 ? "incomplete" : "failed";
       manifest.uploadComplete = false;
       manifest.errors.push(`Post-finalize reserved transport (${reservedTransport} B) exceeds limit`);
       break;
@@ -1925,7 +1967,9 @@ export async function finalizeDiagnosticUploads(
     !manifest.uploadComplete ||
     manifest.budgetExceeded ||
     manifest.indexTruncated ||
-    manifest.indexOverflow;
+    manifest.indexOverflow ||
+    browserContradiction ||
+    manifest.errors.length > 0;
 
   // Re-check final index size AFTER receipts & error lines are added (without extra headroom now).
   const indexMeta = await saveBoundedDiagnosticIndex(resolvedPack, manifest, effectiveLimits, {
@@ -2028,7 +2072,12 @@ function verifyDeclaredPartSliceCoverage(manifest, partName, partSize, headerEnd
 function validateManifestShapeAndInventory(
   manifest,
   expectedIdentity,
-  { callerLimitOverrides, allowEmptyPartsOnFailure = false, allowOverflowIndex = false } = {},
+  {
+    callerLimitOverrides,
+    allowEmptyPartsOnFailure = false,
+    allowOverflowIndex = false,
+    requireRemoteBrowserOutcome = false,
+  } = {},
 ) {
   if (!isPlainObject(manifest)) {
     throw new Error("Diagnostic manifest must be a plain object");
@@ -2162,13 +2211,35 @@ function validateManifestShapeAndInventory(
   ) {
     throw new Error("Diagnostic manifest.outcomes contradicts manifest.reportSummary");
   }
-  const derivedTestComplete =
-    summary.verdict === "diagnostic-passed" &&
-    (outcomes.browserOutcome === undefined || outcomes.browserOutcome === "success");
+  const uploadFinalized = isManifestUploadFinalized(manifest);
+  const mustHaveRemoteBrowserOutcome =
+    expectedIdentity.executionType === "remote" && (requireRemoteBrowserOutcome || uploadFinalized);
+  if (mustHaveRemoteBrowserOutcome && outcomes.browserOutcome === undefined) {
+    throw new Error(
+      "Remote finalized or receipt-bearing diagnostic manifest requires explicit outcomes.browserOutcome",
+    );
+  }
+  const derivedTestComplete = deriveExpectedTestComplete(summary.verdict, outcomes, {
+    requireBrowserOutcome: mustHaveRemoteBrowserOutcome,
+  });
   if (manifest.testComplete !== derivedTestComplete) {
     throw new Error(
       `Diagnostic manifest testComplete (${manifest.testComplete}) contradicts outcomes/verdict (${derivedTestComplete})`,
     );
+  }
+  const browserContradiction = hasBrowserOutcomeContradiction(summary.verdict, outcomes.browserOutcome);
+  if (browserContradiction) {
+    if (manifest.uploadComplete !== false) {
+      throw new Error(
+        "Diagnostic manifest cannot claim uploadComplete=true when browserOutcome contradicts report verdict",
+      );
+    }
+    if (manifest.partial !== true) {
+      throw new Error("Diagnostic manifest must mark partial=true when browserOutcome contradicts report verdict");
+    }
+    if (manifest.errors.length === 0) {
+      throw new Error("Diagnostic manifest with contradictory browserOutcome must record a non-empty error");
+    }
   }
 
   if (!Array.isArray(manifest.entries) || !Array.isArray(manifest.objects) || !Array.isArray(manifest.parts)) {
@@ -2522,9 +2593,15 @@ function validateManifestShapeAndInventory(
       !manifest.packComplete ||
       !manifest.parts.every(p => p.uploaded === true) ||
       manifest.outcomes.upload !== "complete" ||
+      hasBrowserOutcomeContradiction(manifest.reportSummary.verdict, manifest.outcomes.browserOutcome) ||
       manifest.errors.length > 0
     ) {
       throw new Error("Diagnostic manifest claims uploadComplete=true despite incomplete pack or part upload");
+    }
+  }
+  if (manifest.outcomes.upload === "complete") {
+    if (manifest.parts.length === 0 || !manifest.parts.every(p => p.uploaded === true)) {
+      throw new Error("Diagnostic manifest claims outcomes.upload='complete' despite missing part uploads");
     }
   }
 
@@ -2703,6 +2780,7 @@ export async function restoreDiagnosticEvidence({
         callerLimitOverrides: limitOverrides,
         allowEmptyPartsOnFailure: false,
         allowOverflowIndex: false,
+        requireRemoteBrowserOutcome: !allowLocalUnuploaded,
       });
 
     if (indexDigest.size > effectiveLimits.maxFinalIndexBytes) {
@@ -3076,19 +3154,27 @@ export async function restoreDiagnosticEvidence({
       manifest.budgetExceeded ||
       manifest.indexTruncated ||
       manifest.missing.length > 0 ||
-      manifest.omitted.length > 0;
+      manifest.omitted.length > 0 ||
+      manifest.errors.length > 0;
 
     const partial =
       isSubsetRestore ||
       manifest.omitted.length > 0 ||
       manifest.missing.length > 0 ||
       !manifest.packComplete ||
-      !manifest.uploadComplete;
+      !manifest.uploadComplete ||
+      manifest.errors.length > 0;
 
+    const verifiedVerdict = verifiedReportMeta ? verifiedReportMeta.evaluation.verdict : manifest.outcomes.verdict;
+    const requireBrowserOutcome =
+      expectedIdentity.executionType === "remote" && (!allowLocalUnuploaded || isManifestUploadFinalized(manifest));
     const verifiedTestComplete = verifiedReportMeta
-      ? verifiedReportMeta.evaluation.verdict === "diagnostic-passed" &&
-        (manifest.outcomes.browserOutcome === undefined || manifest.outcomes.browserOutcome === "success")
+      ? deriveExpectedTestComplete(verifiedReportMeta.evaluation.verdict, manifest.outcomes, { requireBrowserOutcome })
       : manifest.testComplete;
+    const browserOutcomeContradiction = hasBrowserOutcomeContradiction(
+      verifiedVerdict,
+      manifest.outcomes.browserOutcome,
+    );
 
     return {
       diagnosticOnly: true,
@@ -3113,6 +3199,7 @@ export async function restoreDiagnosticEvidence({
         exitStatus: verifiedReportMeta ? verifiedReportMeta.report.outcomes.exitStatus : manifest.reportSummary.exitStatus,
         signal: verifiedReportMeta ? verifiedReportMeta.report.outcomes.signal : manifest.reportSummary.signal,
         browserOutcome: manifest.outcomes.browserOutcome ?? null,
+        browserOutcomeContradiction,
         packOutcome: manifest.outcomes.pack,
         uploadOutcome: manifest.outcomes.upload,
         packComplete: manifest.packComplete,
