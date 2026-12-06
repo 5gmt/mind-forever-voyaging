@@ -5,6 +5,7 @@ import {
   lstatSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   symlinkSync,
@@ -47,6 +48,7 @@ import {
   classifyDiagnosticFiles,
   diagnosticEvidenceSchema,
   expectedIndexArtifactName,
+  expectedPartArtifactName,
   finalizeDiagnosticUploads,
   packDiagnosticEvidence,
   remoteProfileLimits,
@@ -543,13 +545,17 @@ test("shrunk incompressible fixtures enforce Tier-1/total/reserved budgets, 3-pa
   assert.throws(() => resolveEffectiveLimits({ maxFinalIndexBytes: remoteProfileLimits.maxFinalIndexBytes + 1 }));
   assert.throws(() => resolveEffectiveLimits({ maxReservedTransportBytes: 5000, maxActualZipTotalBytes: 5000 }));
 
-  // Overhead justification checks.
+  // Overhead justification checks (APPNOTE format-derived single-file STORE bound <= 262,594 B < 1 MiB).
   const okOh = justifyOuterZipOverhead("diag-1-1-deadbeef-triage-01.bin", 16 * 1024 * 1024, { compressionLevel: 0 });
   assert.equal(okOh.justified, true);
-  assert.ok(okOh.upperBoundBytes < 4096);
+  assert.ok(okOh.upperBoundBytes <= 262_594 && okOh.upperBoundBytes > 262_000);
+  assert.equal(okOh.derivation.pinnedProducerConstraints.compressionLevel, 0);
+  assert.equal(okOh.derivation.pinnedProducerConstraints.zip64ExtensibleDataBytes, 0);
   const badCompressionOh = justifyOuterZipOverhead("diag-1-1-deadbeef-triage-01.bin", 1024, { compressionLevel: 6 });
   assert.equal(badCompressionOh.justified, false);
-  const tightOh = justifyOuterZipOverhead("diag-1-1-deadbeef-triage-01.bin", 1024, { maxOverheadBytes: 512 });
+  const badExtOh = justifyOuterZipOverhead("diag-1-1-deadbeef-triage-01.bin", 1024, { zip64ExtensibleDataBytes: 12 });
+  assert.equal(badExtOh.justified, false);
+  const tightOh = justifyOuterZipOverhead("diag-1-1-deadbeef-triage-01.bin", 1024, { maxOverheadBytes: 256_000 });
   assert.equal(tightOh.justified, false);
   assert.throws(() => justifyOuterZipOverhead("../evil.bin", 10), /Unsafe/);
 
@@ -586,10 +592,10 @@ test("shrunk incompressible fixtures enforce Tier-1/total/reserved budgets, 3-pa
     limits: {
       maxTotalPayloadBytes: 20000,
       maxTier1PayloadBytes: 20000,
-      maxFinalIndexBytes: 4096,
-      maxOuterZipOverheadPerArtifactBytes: 2048,
-      maxReservedTransportBytes: 8192, // 2000+payloadHeader + 4096 + 2*2048 > 8192!
-      maxActualZipTotalBytes: 9000,
+      maxFinalIndexBytes: 8192,
+      maxOuterZipOverheadPerArtifactBytes: 300 * 1024,
+      maxReservedTransportBytes: 615_000, // 2000+payloadHeader + 8192 + 2*307200 > 615_000!
+      maxActualZipTotalBytes: 620_000,
     },
   });
   assert.equal(resReserved.manifest.packComplete, false);
@@ -617,9 +623,9 @@ test("shrunk incompressible fixtures enforce Tier-1/total/reserved budgets, 3-pa
     maxTier1PayloadBytes: 2500,
     maxTotalPayloadBytes: 7500,
     maxFinalIndexBytes: 16384,
-    maxOuterZipOverheadPerArtifactBytes: 4096,
-    maxReservedTransportBytes: 65536,
-    maxActualZipTotalBytes: 65537,
+    maxOuterZipOverheadPerArtifactBytes: 300 * 1024,
+    maxReservedTransportBytes: 1_500_000,
+    maxActualZipTotalBytes: 1_600_000,
   };
   const packedThree = await packDiagnosticEvidence(srcThreeParts, join(dir, "pack-3parts"), idLocalTier2, {
     limits: threePartLimits,
@@ -681,7 +687,7 @@ test("shrunk incompressible fixtures enforce Tier-1/total/reserved budgets, 3-pa
   assert.equal(headroomPack.manifest.indexTruncated, true);
 
   // Trigger post-receipt finalize index overflow: pack succeeds with enough headroom for normal manifest,
-  // then finalize fails upload + adds large error text pushing index over maxFinalIndexBytes.
+  // then finalize fails upload -> error text pushes index over maxFinalIndexBytes while remaining upload-safe/bounded!
   const tightFinalizeLimit = actualManifestBytes + 1200;
   const finalizePackDir = join(dir, "pack-idx-finalize");
   const okForPack = await packDiagnosticEvidence(srcIdx, finalizePackDir, idLocalTier2, {
@@ -694,13 +700,12 @@ test("shrunk incompressible fixtures enforce Tier-1/total/reserved budgets, 3-pa
     {
       expectedIdentity: idLocalTier2,
       limits: { maxFinalIndexBytes: tightFinalizeLimit },
-      browserOutcome: `failure-${"x".repeat(1400)}`,
+      browserOutcome: "failure",
     },
   );
   assert.equal(finalizeOverflow.ok, false);
-  assert.equal(finalizeOverflow.manifest.indexTruncated, true);
   assert.equal(finalizeOverflow.manifest.uploadComplete, false);
-  assert.ok(finalizeOverflow.indexBytes <= tightFinalizeLimit || finalizeOverflow.manifest.indexOverflow);
+  assert.ok(finalizeOverflow.indexBytes <= tightFinalizeLimit);
 });
 
 test("Tier-1 standalone salvage succeeds after later part upload failure while preserving test and upload failures", async t => {
@@ -723,9 +728,9 @@ test("Tier-1 standalone salvage succeeds after later part upload failure while p
     maxTier1PayloadBytes: 12000,
     maxTotalPayloadBytes: 12000,
     maxFinalIndexBytes: 16384,
-    maxOuterZipOverheadPerArtifactBytes: 4096,
-    maxReservedTransportBytes: 65536,
-    maxActualZipTotalBytes: 65537,
+    maxOuterZipOverheadPerArtifactBytes: 300 * 1024,
+    maxReservedTransportBytes: 1_500_000,
+    maxActualZipTotalBytes: 1_600_000,
   };
   const packRemote = join(dir, "pack-remote");
   const packedRemote = await packDiagnosticEvidence(srcRemote, packRemote, remoteId, { limits: remoteLimits });
@@ -733,7 +738,11 @@ test("Tier-1 standalone salvage succeeds after later part upload failure while p
 
   // Reject unexpected part_03 / part_04 upload slots or malformed receipts first.
   await assert.rejects(
-    finalizeDiagnosticUploads(packRemote, { ...makeUploadReceipts(packedRemote.manifest), part_04: { outcome: "success" } }),
+    finalizeDiagnosticUploads(
+      packRemote,
+      { ...makeUploadReceipts(packedRemote.manifest), part_04: { outcome: "success" } },
+      { expectedIdentity: remoteId, limits: remoteLimits, browserOutcome: "failure" },
+    ),
     /Unexpected uploaded slot/,
   );
 
@@ -781,6 +790,7 @@ test("Tier-1 standalone salvage succeeds after later part upload failure while p
   assert.equal(salvaged.fullInventoryVerified, false);
   assert.equal(salvaged.partial, true);
   assert.equal(salvaged.unselectedIncomplete, true);
+  assert.equal(salvaged.metadataVerification.status, "verified");
   assert.equal(salvaged.bundleStatus.uploadComplete, false);
   assert.equal(salvaged.bundleStatus.testComplete, false);
   assert.equal(salvaged.bundleStatus.verdict, "diagnostic-failed");
@@ -881,6 +891,7 @@ test("EOCD screening vs real CRC-32 verification, ZIP validation, remote anti-by
   const packed = await packDiagnosticEvidence(src, packDir, remoteId);
   const finalized = await finalizeDiagnosticUploads(packDir, makeUploadReceipts(packed.manifest), {
     expectedIdentity: remoteId,
+    browserOutcome: "success",
   });
   assert.equal(finalized.ok, true);
 
@@ -1004,7 +1015,7 @@ test("EOCD screening vs real CRC-32 verification, ZIP validation, remote anti-by
         maxReservedTransportBytes: apiMetadata.artifacts.reduce((s, a) => s + a.size_in_bytes, 0) - 1,
       },
     }),
-    /Actual bundle ZIP total/,
+    /Actual bundle ZIP total|violates effective limits/,
   );
 
   // Self-embedded index receipt, tampered indexArtifact.name, and policy/traceTier mismatch must be rejected.
@@ -1088,10 +1099,10 @@ test("EOCD screening vs real CRC-32 verification, ZIP validation, remote anti-by
   const cleanLocalManifest = JSON.parse(readFileSync(join(localPack, "manifest.json"), "utf8"));
 
   for (const [mutateRange, errRegex, selectPath] of [
-    [m => { m.objects[0].slices.push({ ...m.objects[0].slices[0] }); }, /Overlapping payload byte ranges/, []],
-    [m => { m.objects[0].slices[0].offset++; m.objects[0].slices[0].length--; }, /Gap\/unreferenced payload bytes/, []],
-    [m => { m.objects.at(-1).slices.at(-1).length--; }, /Unreferenced trailing payload bytes/, []],
-    [m => { m.objects.at(-1).slices.at(-1).length--; }, /Unreferenced trailing payload bytes/, ["c/error-context.md"]],
+    [m => { m.objects[0].slices.push({ ...m.objects[0].slices[0] }); m.objects[0].compressedSize += m.objects[0].slices[0].length; }, /Overlapping payload byte ranges/, []],
+    [m => { m.objects[0].slices[0].offset++; m.objects[0].slices[0].length--; m.objects[0].compressedSize--; }, /Gap\/unreferenced payload bytes/, []],
+    [m => { m.objects.at(-1).slices.at(-1).length--; m.objects.at(-1).compressedSize--; }, /Unreferenced trailing payload bytes/, []],
+    [m => { m.objects.at(-1).slices.at(-1).length--; m.objects.at(-1).compressedSize--; }, /Unreferenced trailing payload bytes/, ["c/error-context.md"]],
   ]) {
     const mutated = structuredClone(cleanLocalManifest);
     mutateRange(mutated);
@@ -1367,10 +1378,14 @@ test("evidence.mjs CLI executes pack, finalize, and remote/local restore and enf
   assert.equal(restoreRun.status, 0, restoreRun.stderr);
   assert.equal(readFileSync(join(cliOut, "case/error-context.md"), "utf8"), "cli test\n");
 
-  // Reject expected-identity inside zipsDir, glob --path, and --allow-local-unuploaded on remote identity.
+  // Reject expected-identity inside zipsDir/packDir, missing --expected-identity on finalize, glob --path, and --allow-local-unuploaded on remote identity.
   const nestedExpected = join(zipsDir, "expected.json");
   writeFileSync(nestedExpected, JSON.stringify(remoteId));
+  const nestedInPack = join(packDir, "expected.json");
+  writeFileSync(nestedInPack, JSON.stringify(remoteId));
   for (const badArgs of [
+    ["finalize", packDir, "--upload-results", receiptsFile, "--browser-outcome", "success"],
+    ["finalize", packDir, "--expected-identity", nestedInPack, "--upload-results", receiptsFile, "--browser-outcome", "success"],
     ["restore", "--expected-identity", nestedExpected, "--zips-dir", zipsDir, "--api-metadata", apiFile, "--output", join(dir, "bad-1")],
     ["restore", "--expected-identity", expectedFile, "--zips-dir", zipsDir, "--api-metadata", apiFile, "--output", join(dir, "bad-2"), "--path", "case/*.txt"],
     ["restore", "--expected-identity", expectedFile, "--index", join(packDir, "manifest.json"), "--parts-dir", packDir, "--allow-local-unuploaded", "--output", join(dir, "bad-3")],
@@ -1379,3 +1394,828 @@ test("evidence.mjs CLI executes pack, finalize, and remote/local restore and enf
     assert.notEqual(res.status, 0, `Expected CLI rejection for ${badArgs.join(" ")}`);
   }
 });
+
+test("P1-A: restore proves semantic inventory closure, report cross-checks, and honest metadata-unavailable salvage", async t => {
+  const dir = mkdtempSync(join(tmpdir(), "amfv-d2-p1a-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const remoteId = makeIdentity({ executionType: "remote", traceTier: "tier1" });
+  const src = join(dir, "src");
+  mkdirSync(src, { recursive: true });
+  const report = makeReport(remoteId, {
+    status: "failed",
+    attachments: [
+      { name: "error-context", path: "c/error-context.md", contentType: "text/markdown" },
+      { name: "screenshot", path: "c/test-failed-1.png", contentType: "image/png" },
+    ],
+  });
+  writeSourceFile(src, diagnosticProvenanceFileName, JSON.stringify(remoteId));
+  writeSourceFile(src, diagnosticReportFileName, JSON.stringify(report));
+  writeSourceFile(src, "c/error-context.md", "triage context\n");
+  writeSourceFile(src, "c/test-failed-1.png", randomBytes(320));
+  writeSourceFile(src, "c/earlier-step.png", randomBytes(120)); // legitimate other-attachments omission
+
+  const packDir = join(dir, "pack");
+  const packed = await packDiagnosticEvidence(src, packDir, remoteId);
+  const finalized = await finalizeDiagnosticUploads(packDir, makeUploadReceipts(packed.manifest), {
+    expectedIdentity: remoteId,
+    browserOutcome: "failure",
+  });
+  assert.equal(finalized.ok, false);
+
+  const zipsDir = join(dir, "zips");
+  const { apiMetadata } = await buildRemoteZipsAndApi(packDir, zipsDir, finalized.manifest, remoteId);
+
+  // Helper to produce an internally consistent synthetic API + ZIP set for a mutated manifest,
+  // exercising semantic inventory/report checks rather than trivial SHA mismatches.
+  let runSeq = 0;
+  const packResignedRemoteBundle = async (mutatedManifest, { extraPartBin = null, dropPartApi = false } = {}) => {
+    const subDir = join(dir, `resign-${++runSeq}`);
+    const mZips = join(subDir, "zips");
+    mkdirSync(mZips, { recursive: true });
+    const artifacts = [];
+    const runIdNum = Number(remoteId.runId);
+    const cloned = structuredClone(mutatedManifest);
+    for (const part of cloned.parts) {
+      if (dropPartApi && part.slot > 1) continue;
+      if (part.uploaded !== true) continue;
+      const srcBin = extraPartBin?.name === part.name ? extraPartBin.path : join(packDir, part.file);
+      const created = await createSingleFileZip(srcBin, join(mZips, `${part.name}.zip`), part.file, { method: 0 });
+      part.receipt.digest = created.zipSha256;
+      artifacts.push({
+        id: Number(part.receipt.artifactId),
+        name: part.name,
+        size_in_bytes: created.zipSize,
+        digest: `sha256:${created.zipSha256}`,
+        expired: false,
+        workflow_run: { id: runIdNum, head_sha: remoteId.head },
+      });
+    }
+    const tmpIdx = join(subDir, "manifest.json");
+    writeFileSync(tmpIdx, JSON.stringify(cloned, null, 2) + "\n");
+    const indexName = expectedIndexArtifactName(remoteId);
+    const idxCreated = await createSingleFileZip(tmpIdx, join(mZips, `${indexName}.zip`), "manifest.json", {
+      method: 0,
+    });
+    artifacts.push({
+      id: 88800 + runSeq,
+      name: indexName,
+      size_in_bytes: idxCreated.zipSize,
+      digest: `sha256:${idxCreated.zipSha256}`,
+      expired: false,
+      workflow_run: { id: runIdNum, head_sha: remoteId.head },
+    });
+    return {
+      zipsDir: mZips,
+      apiMetadata: { total_count: artifacts.length, artifacts },
+      outDir: join(subDir, "out"),
+    };
+  };
+
+  // Baseline intact full restore succeeds with full metadataVerification & reportAttachmentClosureVerified.
+  const okOut = join(dir, "ok-out");
+  const okRes = await restoreRemoteDiagnosticBundle({
+    zipsDir,
+    apiMetadata,
+    outputDir: okOut,
+    expectedIdentity: remoteId,
+  });
+  assert.equal(okRes.metadataVerification.status, "verified");
+  assert.equal(okRes.metadataVerification.reportAttachmentClosureVerified, true);
+  assert.equal(okRes.metadataVerification.attachmentScope, "path-backed-only");
+  assert.equal(okRes.bundleStatus.source, "verified-restored-report");
+  assert.equal(okRes.bundleStatus.testComplete, false);
+  assert.equal(okRes.bundleStatus.verdict, "diagnostic-failed");
+
+  // 1) Remove a reported attachment entry while keeping its object/slices -> orphan object rejection.
+  const rmEntryKeepObj = structuredClone(finalized.manifest);
+  rmEntryKeepObj.entries = rmEntryKeepObj.entries.filter(e => e.path !== "c/test-failed-1.png");
+  rmEntryKeepObj.totals.packedFiles = rmEntryKeepObj.entries.length;
+  rmEntryKeepObj.totals.observedFiles--;
+  const b1 = await packResignedRemoteBundle(rmEntryKeepObj);
+  await assert.rejects(
+    restoreRemoteDiagnosticBundle({ zipsDir: b1.zipsDir, apiMetadata: b1.apiMetadata, outputDir: b1.outDir, expectedIdentity: remoteId }),
+    /Orphan object/,
+  );
+
+  // 2) Add an orphan object with slices? Impossible without breaking coverage; add duplicate object sharing existing slice & check orphan check,
+  // or drop reported attachment from BOTH entries & reportSummary consistently while leaving report JSON unchanged -> closure catches it!
+  const dropReportedAttFromSummaryAndEntries = structuredClone(finalized.manifest);
+  const removedAttEntry = dropReportedAttFromSummaryAndEntries.entries.find(e => e.path === "c/test-failed-1.png");
+  dropReportedAttFromSummaryAndEntries.entries = dropReportedAttFromSummaryAndEntries.entries.filter(e => e.path !== "c/test-failed-1.png");
+  // Keep valid object slice coverage by adding a harmless non-reported entry pointing to the same object,
+  // while deleting c/test-failed-1.png from reportSummary.reportedAttachments too!
+  dropReportedAttFromSummaryAndEntries.entries.push({ ...removedAttEntry, path: "c/shadow-copy.png" });
+  dropReportedAttFromSummaryAndEntries.reportSummary.reportedAttachments =
+    dropReportedAttFromSummaryAndEntries.reportSummary.reportedAttachments.filter(a => a.path !== "c/test-failed-1.png");
+  const b2 = await packResignedRemoteBundle(dropReportedAttFromSummaryAndEntries);
+  await assert.rejects(
+    restoreRemoteDiagnosticBundle({ zipsDir: b2.zipsDir, apiMetadata: b2.apiMetadata, outputDir: b2.outDir, expectedIdentity: remoteId }),
+    /reportedAttachments count|Reported attachment missing/,
+  );
+
+  // 3) Unreferenced declared part (with valid header, receipt, API ZIP) AND missing API metadata on declared part.
+  const unusedPartName = expectedPartArtifactName(remoteId, "tier1-triage", 2);
+  const unusedPartBin = join(dir, `${unusedPartName}.bin`);
+  const unusedPartHeader = JSON.stringify({
+    schema: "ci-diagnostic-part-header-v1",
+    mode: diagnosticMode,
+    acceptanceEligible: false,
+    part: unusedPartName,
+    slot: 2,
+    tier: "tier1-triage",
+    identity: {
+      schema: remoteId.schema,
+      mode: remoteId.mode,
+      acceptanceEligible: false,
+      repository: remoteId.repository,
+      head: remoteId.head,
+      base: remoteId.base,
+      actualCheckout: remoteId.actualCheckout,
+      executionType: remoteId.executionType,
+      runId: remoteId.runId,
+      runAttempt: remoteId.runAttempt,
+      workflowPath: remoteId.workflowPath,
+      selectorMode: remoteId.selectorMode,
+      selectionCount: remoteId.selectionCount,
+      selectionDigest: remoteId.selectionDigest,
+      traceTier: remoteId.traceTier,
+      packPolicy: remoteId.packPolicy,
+    },
+  }) + "\n";
+  writeFileSync(unusedPartBin, unusedPartHeader);
+  const unusedPartBytes = readFileSync(unusedPartBin);
+  const withUnusedPart = structuredClone(finalized.manifest);
+  const unusedOh = justifyOuterZipOverhead(`${unusedPartName}.bin`, unusedPartBytes.length, { compressionLevel: 0 });
+  withUnusedPart.parts.push({
+    slot: 2,
+    name: unusedPartName,
+    file: `${unusedPartName}.bin`,
+    tier: "tier1-triage",
+    headerBytes: unusedPartBytes.length,
+    size: unusedPartBytes.length,
+    sha256: sha256Hex(unusedPartBytes),
+    uploaded: true,
+    uploadStatus: "uploaded",
+    receipt: { artifactId: "7999", digest: "0".repeat(64) },
+    outerZipOverheadUpperBoundBytes: unusedOh.upperBoundBytes,
+  });
+  withUnusedPart.totals.tier1PayloadBytes += unusedPartBytes.length;
+  withUnusedPart.totals.payloadBytes += unusedPartBytes.length;
+  withUnusedPart.totals.reservedOuterZipOverheadBytes += withUnusedPart.limits.maxOuterZipOverheadPerArtifactBytes;
+  withUnusedPart.totals.reservedTransportBytes += unusedPartBytes.length + withUnusedPart.limits.maxOuterZipOverheadPerArtifactBytes;
+  const b3 = await packResignedRemoteBundle(withUnusedPart, {
+    extraPartBin: { name: unusedPartName, path: unusedPartBin },
+  });
+  await assert.rejects(
+    restoreRemoteDiagnosticBundle({ zipsDir: b3.zipsDir, apiMetadata: b3.apiMetadata, outputDir: b3.outDir, expectedIdentity: remoteId }),
+    /Unreferenced declared part/,
+  );
+
+  // 4) Wrong compressedSize on object.
+  const wrongComp = structuredClone(finalized.manifest);
+  wrongComp.objects[0].compressedSize += 1;
+  const b4 = await packResignedRemoteBundle(wrongComp);
+  await assert.rejects(
+    restoreRemoteDiagnosticBundle({ zipsDir: b4.zipsDir, apiMetadata: b4.apiMetadata, outputDir: b4.outDir, expectedIdentity: remoteId }),
+    /does not equal sum of slice lengths/,
+  );
+
+  // 5) Contradictory verdict/testComplete: mutate BOTH reportSummary and outcomes (including browserOutcome) to claim passed on failed packed report!
+  const spoofPassed = structuredClone(finalized.manifest);
+  spoofPassed.testComplete = true;
+  spoofPassed.reportSummary.verdict = "diagnostic-passed";
+  spoofPassed.reportSummary.testOutcome = "passed";
+  spoofPassed.reportSummary.playwrightStatus = "passed";
+  spoofPassed.reportSummary.exitStatus = 0;
+  spoofPassed.outcomes.verdict = "diagnostic-passed";
+  spoofPassed.outcomes.test = "passed";
+  spoofPassed.outcomes.browserOutcome = "success";
+  const b5 = await packResignedRemoteBundle(spoofPassed);
+  await assert.rejects(
+    restoreRemoteDiagnosticBundle({ zipsDir: b5.zipsDir, apiMetadata: b5.apiMetadata, outputDir: b5.outDir, expectedIdentity: remoteId }),
+    /mismatch manifest\.reportSummary/,
+  );
+  assert.equal(lstatSync(b5.outDir, { throwIfNoEntry: false }), undefined);
+
+  // 6) Smuggling required Tier-1 attachment as omitted-by-policy (both raw tier1-triage and forged tier=other-attachments).
+  const smuggleRaw = structuredClone(finalized.manifest);
+  smuggleRaw.omitted.push({
+    path: "c/synthetic-ignored.txt",
+    tier: "tier1-triage",
+    size: 5,
+    sha256: "1".repeat(64),
+    reason: "omitted-by-policy",
+  });
+  smuggleRaw.totals.omittedFiles++;
+  smuggleRaw.totals.observedFiles++;
+  smuggleRaw.totals.observedBytes += 5;
+  const b6a = await packResignedRemoteBundle(smuggleRaw);
+  await assert.rejects(
+    restoreRemoteDiagnosticBundle({ zipsDir: b6a.zipsDir, apiMetadata: b6a.apiMetadata, outputDir: b6a.outDir, expectedIdentity: remoteId }),
+    /Forbidden omitted-by-policy/,
+  );
+
+  const smuggleSpoofTier = structuredClone(finalized.manifest);
+  const ctxEntryIdx = smuggleSpoofTier.entries.findIndex(e => e.path === "c/error-context.md");
+  const [ctxEntry] = smuggleSpoofTier.entries.splice(ctxEntryIdx, 1);
+  // Keep its object referenced by c/extra.md while moving error-context.md into omitted as "other-attachments".
+  smuggleSpoofTier.entries.push({ ...ctxEntry, path: "c/extra.md" });
+  smuggleSpoofTier.omitted.push({
+    path: "c/error-context.md",
+    tier: "other-attachments",
+    size: ctxEntry.size,
+    sha256: ctxEntry.sha256,
+    reason: "omitted-by-policy",
+  });
+  smuggleSpoofTier.totals.omittedFiles++;
+  smuggleSpoofTier.totals.observedFiles++;
+  smuggleSpoofTier.totals.observedBytes += ctxEntry.size;
+  const b6b = await packResignedRemoteBundle(smuggleSpoofTier);
+  await assert.rejects(
+    restoreRemoteDiagnosticBundle({ zipsDir: b6b.zipsDir, apiMetadata: b6b.apiMetadata, outputDir: b6b.outDir, expectedIdentity: remoteId }),
+    /Diagnostic tier mismatch/,
+  );
+
+  // 7) Exact --path salvage WITHOUT provenance/report & WITHOUT unrelated part_02 in API metadata:
+  // must succeed, not require downloading missing part_02, and label report verification unavailable-not-selected!
+  const remoteSplitLimits = {
+    maxParts: 3,
+    maxPartBytes: 3000,
+    maxTier1PayloadBytes: 12000,
+    maxTotalPayloadBytes: 12000,
+    maxFinalIndexBytes: 16384,
+    maxOuterZipOverheadPerArtifactBytes: 300 * 1024,
+    maxReservedTransportBytes: 1_500_000,
+    maxActualZipTotalBytes: 1_600_000,
+  };
+  const srcSplit = join(dir, "src-split");
+  mkdirSync(srcSplit, { recursive: true });
+  writeSourceFile(srcSplit, diagnosticProvenanceFileName, JSON.stringify(remoteId));
+  writeSourceFile(srcSplit, diagnosticReportFileName, JSON.stringify(makeReport(remoteId, { status: "failed" })));
+  writeSourceFile(srcSplit, "c/error-context.md", "only needed context\n");
+  writeSourceFile(srcSplit, "c/test-failed-1.png", randomBytes(2200));
+  const packSplit = join(dir, "pack-split");
+  const packedSplit = await packDiagnosticEvidence(srcSplit, packSplit, remoteId, { limits: remoteSplitLimits });
+  const finSplit = await finalizeDiagnosticUploads(
+    packSplit,
+    makeUploadReceipts(packedSplit.manifest, { part_02: { outcome: "failure" } }),
+    { expectedIdentity: remoteId, limits: remoteSplitLimits, browserOutcome: "failure" },
+  );
+  const zipsSplit = join(dir, "zips-split");
+  const { apiMetadata: splitApi } = await buildRemoteZipsAndApi(packSplit, zipsSplit, finSplit.manifest, remoteId);
+  assert.ok(!splitApi.artifacts.some(a => a.name.endsWith("-02")));
+
+  const salvageNoMetaOut = join(dir, "salvage-no-meta");
+  const salvageNoMeta = await restoreRemoteDiagnosticBundle({
+    zipsDir: zipsSplit,
+    apiMetadata: splitApi,
+    outputDir: salvageNoMetaOut,
+    expectedIdentity: remoteId,
+    paths: ["c/error-context.md"],
+    limits: remoteSplitLimits,
+  });
+  assert.equal(salvageNoMeta.partial, true);
+  assert.equal(salvageNoMeta.unselectedIncomplete, true);
+  assert.equal(salvageNoMeta.metadataVerification.status, "unavailable-not-selected");
+  assert.equal(salvageNoMeta.metadataVerification.provenanceVerified, false);
+  assert.equal(salvageNoMeta.metadataVerification.reportVerified, false);
+  assert.equal(salvageNoMeta.metadataVerification.reportAttachmentClosureVerified, false);
+  assert.equal(salvageNoMeta.bundleStatus.source, "manifest-unverified-report");
+  assert.equal(readFileSync(join(salvageNoMetaOut, "c/error-context.md"), "utf8"), "only needed context\n");
+});
+
+test("P1-B: finalize and restore enforce strict identity, on-disk verification, slot/outcome validation, headroom/overflow coherence, and caller/declared limit reconciliation", async t => {
+  const dir = mkdtempSync(join(tmpdir(), "amfv-d2-p1b-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const remoteId = makeIdentity({ executionType: "remote", traceTier: "tier1" });
+  const wrongRunId = makeIdentity({ executionType: "remote", traceTier: "tier1", runId: "999999" });
+  const src = join(dir, "src");
+  mkdirSync(src, { recursive: true });
+  writeSourceFile(src, diagnosticProvenanceFileName, JSON.stringify(remoteId));
+  writeSourceFile(src, diagnosticReportFileName, JSON.stringify(makeReport(remoteId, { status: "failed" })));
+  writeSourceFile(src, "c/error-context.md", "p1b triage\n");
+
+  const packDir = join(dir, "pack");
+  const packed = await packDiagnosticEvidence(src, packDir, remoteId);
+
+  // 1) Missing or mismatched expectedIdentity and invalid/missing/contradictory browserOutcome.
+  await assert.rejects(
+    finalizeDiagnosticUploads(packDir, makeUploadReceipts(packed.manifest), { browserOutcome: "failure" }),
+    /requires an explicit expectedIdentity/,
+  );
+  await assert.rejects(
+    finalizeDiagnosticUploads(packDir, makeUploadReceipts(packed.manifest), { expectedIdentity: wrongRunId, browserOutcome: "failure" }),
+    /Identity mismatch/,
+  );
+  await assert.rejects(
+    finalizeDiagnosticUploads(packDir, makeUploadReceipts(packed.manifest), { expectedIdentity: remoteId }),
+    /requires explicit browserOutcome/,
+  );
+  await assert.rejects(
+    finalizeDiagnosticUploads(packDir, makeUploadReceipts(packed.manifest), { expectedIdentity: remoteId, browserOutcome: "bogus" }),
+    /Invalid browserOutcome/,
+  );
+
+  // 2) Reject unknown/malformed slot keys or bogus outcomes in uploadResults.
+  for (const [badUpload, errPat] of [
+    [{ ...makeUploadReceipts(packed.manifest), part_1: { outcome: "success" } }, /Invalid upload slot key/],
+    [{ ...makeUploadReceipts(packed.manifest), extra: { outcome: "success" } }, /Invalid upload slot key/],
+    [{ part_01: { outcome: "green" } }, /Invalid upload outcome/],
+    [{ ...makeUploadReceipts(packed.manifest), part_02: { outcome: "failure" } }, /Unexpected uploaded slot/],
+    [{ ...makeUploadReceipts(packed.manifest), part_02: { outcome: "skipped", outputs: { "artifact-id": "99" } } }, /Unexpected uploaded slot/],
+    [{ ...makeUploadReceipts(packed.manifest), part_04: { outcome: "skipped" } }, /Unexpected uploaded slot/],
+  ]) {
+    await assert.rejects(
+      finalizeDiagnosticUploads(packDir, badUpload, { expectedIdentity: remoteId, browserOutcome: "failure" }),
+      errPat,
+    );
+  }
+
+  // 3) Tampered manifest claiming passed while on-disk packed report actually failed -> rejected by finalize!
+  const tamperedPack = join(dir, "tampered-pack");
+  mkdirSync(tamperedPack, { recursive: true });
+  for (const name of readdirSync(packDir)) {
+    writeFileSync(join(tamperedPack, name), readFileSync(join(packDir, name)));
+  }
+  const spoofManifest = JSON.parse(readFileSync(join(tamperedPack, "manifest.json"), "utf8"));
+  spoofManifest.testComplete = true;
+  spoofManifest.reportSummary.verdict = "diagnostic-passed";
+  spoofManifest.reportSummary.testOutcome = "passed";
+  spoofManifest.reportSummary.playwrightStatus = "passed";
+  spoofManifest.reportSummary.exitStatus = 0;
+  spoofManifest.outcomes.verdict = "diagnostic-passed";
+  spoofManifest.outcomes.test = "passed";
+  writeFileSync(join(tamperedPack, "manifest.json"), JSON.stringify(spoofManifest));
+  await assert.rejects(
+    finalizeDiagnosticUploads(tamperedPack, makeUploadReceipts(spoofManifest), {
+      expectedIdentity: remoteId,
+      browserOutcome: "success",
+    }),
+    /mismatch manifest\.reportSummary/,
+  );
+
+  // 4) Corrupted or missing on-disk payload part fails finalize cleanly.
+  const corruptedBinPack = join(dir, "corrupt-bin-pack");
+  mkdirSync(corruptedBinPack, { recursive: true });
+  for (const name of readdirSync(packDir)) {
+    writeFileSync(join(corruptedBinPack, name), readFileSync(join(packDir, name)));
+  }
+  const partFile = packed.manifest.parts[0].file;
+  const binBytes = Buffer.from(readFileSync(join(corruptedBinPack, partFile)));
+  binBytes[binBytes.length - 1] ^= 0x01;
+  writeFileSync(join(corruptedBinPack, partFile), binBytes);
+  await assert.rejects(
+    finalizeDiagnosticUploads(corruptedBinPack, makeUploadReceipts(packed.manifest), {
+      expectedIdentity: remoteId,
+      browserOutcome: "failure",
+    }),
+    /Corrupt or mismatched on-disk payload part/,
+  );
+
+  // 5) Real pre-upload Tier-1 index truncation sheds Tier-2 part file cleanly while keeping uploadAllowed=true & headroom!
+  const localTier2Id = makeIdentity({ executionType: "local", traceTier: "tier2-lite" });
+  const srcT2 = join(dir, "src-t2-trunc");
+  mkdirSync(srcT2, { recursive: true });
+  writeSourceFile(srcT2, diagnosticProvenanceFileName, JSON.stringify(localTier2Id));
+  writeSourceFile(srcT2, diagnosticReportFileName, JSON.stringify(makeReport(localTier2Id, { status: "failed" })));
+  writeSourceFile(srcT2, "c/error-context.md", "tier1 ok\n");
+  for (let i = 0; i < 6; i++) {
+    writeSourceFile(srcT2, `c/earlier-extra-${i}.png`, randomBytes(32));
+  }
+  const rawTraceTxt = join(dir, "raw-tr.txt");
+  writeFileSync(rawTraceTxt, "trace item\n");
+  await createSingleFileZip(rawTraceTxt, join(srcT2, "c/trace-lite.zip"), "trace.txt", { method: 0 });
+  const fullT2Pack = await packDiagnosticEvidence(srcT2, join(dir, "pack-t2-full"), localTier2Id);
+  const fullT2Bytes = Buffer.byteLength(readFileSync(fullT2Pack.indexPath, "utf8"), "utf8");
+
+  // Compute exact compact size of Tier-1-only salvage and pick a deterministic limit above compact Tier-1 + headroom
+  // and well below full T2+omitted pretty manifest bytes.
+  const srcT1Only = join(dir, "src-t1-measure");
+  mkdirSync(srcT1Only, { recursive: true });
+  writeSourceFile(srcT1Only, diagnosticProvenanceFileName, JSON.stringify(localTier2Id));
+  writeSourceFile(srcT1Only, diagnosticReportFileName, JSON.stringify(makeReport(localTier2Id, { status: "failed" })));
+  writeSourceFile(srcT1Only, "c/error-context.md", "tier1 ok\n");
+  const t1Measure = await packDiagnosticEvidence(srcT1Only, join(dir, "pack-t1-measure"), localTier2Id);
+  const compactT1Bytes = Buffer.byteLength(JSON.stringify(t1Measure.manifest) + "\n", "utf8");
+  const truncLimit = Math.ceil((compactT1Bytes + 450) / 0.75);
+  assert.ok(truncLimit < fullT2Bytes - 200, `Expected fullT2 (${fullT2Bytes}) > truncLimit (${truncLimit})`);
+
+  const truncPackDir = join(dir, "pack-t2-trunc");
+  const truncPack = await packDiagnosticEvidence(srcT2, truncPackDir, localTier2Id, {
+    limits: { maxFinalIndexBytes: truncLimit },
+  });
+  assert.equal(truncPack.manifest.indexTruncated, true);
+  assert.equal(truncPack.manifest.indexOverflow, false);
+  assert.equal(truncPack.manifest.uploadAllowed, true);
+  assert.equal(truncPack.manifest.parts.length, 1);
+  assert.equal(truncPack.manifest.parts[0].tier, "tier1-triage");
+  assert.deepEqual(readdirSync(truncPackDir).sort(), ["manifest.json", truncPack.manifest.parts[0].file].sort());
+  assert.equal(truncPack.outputs.part_count, "1");
+  assert.equal(truncPack.outputs.upload_allowed, "true");
+
+  // Restore salvaged Tier-1 after pre-upload truncation succeeds cleanly.
+  const truncFin = await finalizeDiagnosticUploads(truncPackDir, makeUploadReceipts(truncPack.manifest), {
+    expectedIdentity: localTier2Id,
+    limits: { maxFinalIndexBytes: truncLimit },
+    browserOutcome: "failure",
+  });
+  assert.equal(truncFin.ok, false); // Original browser test failure + budget truncation preserved!
+  assert.equal(truncFin.indexBytes <= truncLimit, true);
+  const salvagedT1 = await restoreDiagnosticEvidence({
+    indexPath: truncPack.indexPath,
+    partsDir: truncPackDir,
+    outputDir: join(dir, "restored-t1-trunc"),
+    expectedIdentity: localTier2Id,
+    tiers: ["tier1-triage"],
+    limits: { maxFinalIndexBytes: truncLimit },
+  });
+  assert.equal(salvagedT1.partial, true);
+  assert.equal(salvagedT1.metadataVerification.status, "partial-truncated-index");
+  assert.equal(readFileSync(join(dir, "restored-t1-trunc/c/error-context.md"), "utf8"), "tier1 ok\n");
+  assert.deepEqual(JSON.parse(readFileSync(truncFin.indexPath, "utf8")), truncFin.manifest);
+  assert.equal(truncFin.manifest.outcomes.upload, "incomplete");
+
+  // 6) Pre-upload indexOverflow leaves zero parts on disk, uploadAllowed=false, outputs.part_count="0",
+  // and rejects claiming success on finalize while still accepting failure finalization cleanly.
+  const srcOverflow = join(dir, "src-idx-overflow");
+  mkdirSync(srcOverflow, { recursive: true });
+  writeSourceFile(srcOverflow, diagnosticProvenanceFileName, JSON.stringify(localTier2Id));
+  writeSourceFile(srcOverflow, diagnosticReportFileName, JSON.stringify(makeReport(localTier2Id, { status: "failed" })));
+  for (let i = 0; i < 12; i++) {
+    writeSourceFile(srcOverflow, `c/test-failed-item-${i}.txt`, `overflow triage item ${i}\n`);
+  }
+  const overflowLimit = 4200;
+  const overflowPackDir = join(dir, "pack-idx-overflow");
+  const overflowPack = await packDiagnosticEvidence(srcOverflow, overflowPackDir, localTier2Id, {
+    limits: { maxFinalIndexBytes: overflowLimit },
+  });
+  assert.equal(overflowPack.manifest.indexOverflow, true);
+  assert.equal(overflowPack.manifest.uploadAllowed, false);
+  assert.equal(overflowPack.manifest.parts.length, 0);
+  assert.deepEqual(readdirSync(overflowPackDir), ["manifest.json"]);
+  assert.equal(overflowPack.outputs.part_count, "0");
+  assert.equal(overflowPack.outputs.upload_allowed, "false");
+  await assert.rejects(
+    finalizeDiagnosticUploads(
+      overflowPackDir,
+      { part_01: { outcome: "success", outputs: { "artifact-id": "1", "artifact-digest": "a".repeat(64) } } },
+      { expectedIdentity: localTier2Id, limits: { maxFinalIndexBytes: overflowLimit }, browserOutcome: "failure" },
+    ),
+    /Unexpected uploaded slot|uploadAllowed is false/,
+  );
+  const finOverflow = await finalizeDiagnosticUploads(
+    overflowPackDir,
+    {},
+    { expectedIdentity: localTier2Id, limits: { maxFinalIndexBytes: overflowLimit }, browserOutcome: "failure" },
+  );
+  assert.equal(finOverflow.ok, false);
+  assert.equal(finOverflow.manifest.indexOverflow, true);
+  assert.equal(finOverflow.indexBytes <= overflowLimit, true);
+  assert.deepEqual(JSON.parse(readFileSync(finOverflow.indexPath, "utf8")), finOverflow.manifest);
+
+  // Even minimal overflow index cannot fit in impossibly tiny maxFinalIndexBytes=2400 -> pack refuses cleanly.
+  await assert.rejects(
+    packDiagnosticEvidence(srcOverflow, join(dir, "pack-idx-impossible"), localTier2Id, {
+      limits: { maxFinalIndexBytes: 2400 },
+    }),
+    /cannot fit within allowed index bytes/,
+  );
+
+  // 6b) Post-receipt finalize index growth/truncation keeps disk manifest === returned manifest.
+  const finGrowthPackDir = join(dir, "pack-fin-growth");
+  const finGrowthPack = await packDiagnosticEvidence(srcT2, finGrowthPackDir, localTier2Id);
+  const packedIndexBytes = Buffer.byteLength(readFileSync(finGrowthPack.indexPath, "utf8"), "utf8");
+  const tightFinLimit = packedIndexBytes + 40;
+  const finGrowth = await finalizeDiagnosticUploads(
+    finGrowthPackDir,
+    makeUploadReceipts(finGrowthPack.manifest),
+    {
+      expectedIdentity: localTier2Id,
+      limits: { maxFinalIndexBytes: tightFinLimit },
+      browserOutcome: "failure",
+    },
+  );
+  assert.equal(finGrowth.ok, false);
+  assert.equal(finGrowth.manifest.indexTruncated, true);
+  assert.equal(finGrowth.manifest.indexOverflow, false);
+  assert.equal(finGrowth.manifest.uploadComplete, false);
+  assert.equal(finGrowth.manifest.outcomes.upload, "incomplete");
+  assert.equal(finGrowth.indexBytes <= tightFinLimit, true);
+  assert.deepEqual(JSON.parse(readFileSync(finGrowth.indexPath, "utf8")), finGrowth.manifest);
+
+  // 7) Limit reconciliation & recomputed outer ZIP bounds on restore.
+  const passedSrc = join(dir, "src-passed");
+  mkdirSync(passedSrc, { recursive: true });
+  writeSourceFile(passedSrc, diagnosticProvenanceFileName, JSON.stringify(remoteId));
+  writeSourceFile(passedSrc, diagnosticReportFileName, JSON.stringify(makeReport(remoteId, { status: "passed" })));
+  writeSourceFile(passedSrc, "c/triage.txt", "ok\n");
+  const passPack = join(dir, "pack-passed");
+  const pPack = await packDiagnosticEvidence(passedSrc, passPack, remoteId);
+  const pFin = await finalizeDiagnosticUploads(passPack, makeUploadReceipts(pPack.manifest), {
+    expectedIdentity: remoteId,
+    browserOutcome: "success",
+  });
+  const pZips = join(dir, "zips-passed");
+  const { apiMetadata: pApi } = await buildRemoteZipsAndApi(passPack, pZips, pFin.manifest, remoteId);
+
+  // Tighter caller limits reject even though manifest.limits allows 16 MiB / 44 MiB.
+  await assert.rejects(
+    restoreRemoteDiagnosticBundle({
+      zipsDir: pZips,
+      apiMetadata: pApi,
+      outputDir: join(dir, "tight-caller-fail-t1"),
+      expectedIdentity: remoteId,
+      limits: { maxTier1PayloadBytes: 1024 },
+    }),
+    /exceed limit/,
+  );
+  await assert.rejects(
+    restoreRemoteDiagnosticBundle({
+      zipsDir: pZips,
+      apiMetadata: pApi,
+      outputDir: join(dir, "tight-caller-fail-total"),
+      expectedIdentity: remoteId,
+      limits: { maxTier1PayloadBytes: 1024, maxTotalPayloadBytes: 1024 },
+    }),
+    /Invalid part size.*maxPartBytes=1024/,
+  );
+
+  // Missing manifest.limits key or tampered outerZipOverheadUpperBoundBytes rejected.
+  const badLimitManifest = structuredClone(fullT2Pack.manifest);
+  delete badLimitManifest.limits.maxParts;
+  writeFileSync(join(dir, "bad-lim-manifest.json"), JSON.stringify(badLimitManifest));
+  await assert.rejects(
+    restoreDiagnosticEvidence({
+      indexPath: join(dir, "bad-lim-manifest.json"),
+      partsDir: join(dir, "pack-t2-full"),
+      outputDir: join(dir, "bad-lim-out"),
+      expectedIdentity: localTier2Id,
+      allowLocalUnuploaded: true,
+    }),
+    /missing required key/,
+  );
+
+  const tamperedOhManifest = structuredClone(pFin.manifest);
+  tamperedOhManifest.parts[0].outerZipOverheadUpperBoundBytes += 50000;
+  const tamperedOhZipDir = join(dir, "tampered-oh-zips");
+  mkdirSync(tamperedOhZipDir, { recursive: true });
+  writeFileSync(join(tamperedOhZipDir, `${pFin.manifest.parts[0].name}.zip`), readFileSync(join(pZips, `${pFin.manifest.parts[0].name}.zip`)));
+  const tamperedOhIdx = join(dir, "tampered-oh-manifest.json");
+  writeFileSync(tamperedOhIdx, JSON.stringify(tamperedOhManifest));
+  const tamperedIdxZip = await createSingleFileZip(
+    tamperedOhIdx,
+    join(tamperedOhZipDir, `${expectedIndexArtifactName(remoteId)}.zip`),
+    "manifest.json",
+  );
+  const tamperedApi = structuredClone(pApi);
+  tamperedApi.artifacts[1].size_in_bytes = tamperedIdxZip.zipSize;
+  tamperedApi.artifacts[1].digest = `sha256:${tamperedIdxZip.zipSha256}`;
+  await assert.rejects(
+    restoreRemoteDiagnosticBundle({
+      zipsDir: tamperedOhZipDir,
+      apiMetadata: tamperedApi,
+      outputDir: join(dir, "tampered-oh-out"),
+      expectedIdentity: remoteId,
+    }),
+    /mismatches recomputed APPNOTE bound/,
+  );
+});
+
+test("P1-C: strict ZIP profile rejects symlinks/directories/gaps/bad-descriptors while verifying independent streaming bit-3 and ZIP64 fixtures", async t => {
+  const dir = mkdtempSync(join(tmpdir(), "amfv-d2-p1c-zip-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const samplePath = join(dir, "sample.txt");
+  const sampleText = "Hello diagnostic ZIP world!\n".repeat(16);
+  writeFileSync(samplePath, sampleText);
+
+  // 1) Independent valid fixtures: streaming bit-3 (STORE & DEFLATE, signature & signatureless) + standard & streaming ZIP64.
+  for (const [label, opts] of [
+    ["dd-store-sig", { method: 0, useDataDescriptor: true, includeDataDescriptorSignature: true }],
+    ["dd-deflate-sig", { method: 8, useDataDescriptor: true, includeDataDescriptorSignature: true }],
+    ["dd-deflate-nosig", { method: 8, useDataDescriptor: true, includeDataDescriptorSignature: false }],
+    ["zip64-store", { method: 0, forceZip64: true }],
+    ["zip64-dd-deflate", { method: 8, forceZip64: true, useDataDescriptor: true, includeDataDescriptorSignature: true }],
+  ]) {
+    const zipPath = join(dir, `${label}.zip`);
+    const created = await createSingleFileZip(samplePath, zipPath, "entry.txt", opts);
+    const verified = await verifyZipCrc(zipPath);
+    assert.equal(verified.fullCrcVerified, true, label);
+    assert.equal(verified.entries[0].crc32, created.crc32);
+    const extracted = await verifyAndExtractSingleFileZip(zipPath, join(dir, `out-${label}.txt`), {
+      expectedFileName: "entry.txt",
+      expectedSha256: sha256Hex(sampleText),
+    });
+    assert.equal(extracted.fullCrcVerified, true);
+    assert.equal(readFileSync(join(dir, `out-${label}.txt`), "utf8"), sampleText);
+  }
+
+  // 2) Reject Unix symlink entry (0xA000 << 16), Unix directory (0x4000 << 16), Unix FIFO (0x1000 << 16), and DOS directory (0x10) even with real CRC-32!
+  for (const [label, attr, expectedErr] of [
+    ["unix-symlink", (0o120777 << 16) >>> 0, /Symlink entry disallowed/],
+    ["unix-dir", (0o040755 << 16) >>> 0, /Directory entry disallowed/],
+    ["unix-fifo", (0o010644 << 16) >>> 0, /Non-regular file entry disallowed/],
+    ["dos-dir", 0x10, /DOS directory\/volume entry disallowed/],
+  ]) {
+    const badAttrZip = join(dir, `${label}.zip`);
+    await createSingleFileZip(samplePath, badAttrZip, "entry.txt", {
+      versionMadeBy: (3 << 8) | 20,
+      externalFileAttributes: attr,
+    });
+    await assert.rejects(verifyZipCrc(badAttrZip), expectedErr);
+    await assert.rejects(
+      verifyAndExtractSingleFileZip(badAttrZip, join(dir, `fail-${label}.txt`), {
+        expectedFileName: "entry.txt",
+      }),
+      expectedErr,
+    );
+  }
+
+  // 3) Reject malformed bit-3 data descriptor, non-zero LFH under bit-3, LFH/CD flag mismatch, leading preamble, data gap, and CD-EOCD gap.
+  const ddZipBuf = Buffer.from(readFileSync(join(dir, "dd-store-sig.zip")));
+  // Corrupt CRC inside data descriptor (at lfh + payload + 4).
+  const ddCorruptCrc = Buffer.from(ddZipBuf);
+  const ddStart = 30 + "entry.txt".length + Buffer.byteLength(sampleText);
+  ddCorruptCrc[ddStart + 4] ^= 0xff;
+  writeFileSync(join(dir, "dd-bad-crc.zip"), ddCorruptCrc);
+  await assert.rejects(verifyZipCrc(join(dir, "dd-bad-crc.zip")), /data descriptor/);
+
+  // Insert 1 gap byte between data descriptor and CD (adjusting EOCD cdOffset).
+  const stdZipPath = join(dir, "std-plain.zip");
+  await createSingleFileZip(samplePath, stdZipPath, "entry.txt", { method: 0 });
+  const stdBuf = readFileSync(stdZipPath);
+  const eocdOff = stdBuf.length - 22;
+  const cdOff = stdBuf.readUInt32LE(eocdOff + 16);
+  const cdSize = stdBuf.readUInt32LE(eocdOff + 12);
+  const gapBetweenDataAndCd = Buffer.concat([
+    stdBuf.subarray(0, cdOff),
+    Buffer.from([0xaa]),
+    stdBuf.subarray(cdOff, eocdOff),
+    (() => {
+      const nextEocd = Buffer.from(stdBuf.subarray(eocdOff));
+      nextEocd.writeUInt32LE(cdOff + 1, 16);
+      return nextEocd;
+    })(),
+  ]);
+  writeFileSync(join(dir, "gap-data-cd.zip"), gapBetweenDataAndCd);
+  await assert.rejects(verifyZipCrc(join(dir, "gap-data-cd.zip")), /Unaccounted ZIP byte gap/);
+
+  // Gap between CD and EOCD.
+  const gapCdEocd = Buffer.concat([
+    stdBuf.subarray(0, cdOff + cdSize),
+    Buffer.from([0xbb]),
+    stdBuf.subarray(eocdOff),
+  ]);
+  writeFileSync(join(dir, "gap-cd-eocd.zip"), gapCdEocd);
+  await assert.rejects(verifyZipCrc(join(dir, "gap-cd-eocd.zip")), /must exactly match EOCD boundary/);
+
+  // Leading preamble byte before LFH offset 0.
+  const leadPreamble = Buffer.concat([
+    Buffer.from([0xcc]),
+    stdBuf.subarray(0, cdOff),
+    (() => {
+      const modCd = Buffer.from(stdBuf.subarray(cdOff, eocdOff));
+      modCd.writeUInt32LE(1, 42); // lfh offset shifted to 1
+      return modCd;
+    })(),
+    (() => {
+      const modEocd = Buffer.from(stdBuf.subarray(eocdOff));
+      modEocd.writeUInt32LE(cdOff + 1, 16);
+      return modEocd;
+    })(),
+  ]);
+  writeFileSync(join(dir, "lead-preamble.zip"), leadPreamble);
+  await assert.rejects(verifyZipCrc(join(dir, "lead-preamble.zip")), /Unaccounted leading bytes/);
+
+  // Unsupported flag bit (0x0010) and LFH/CD flag mismatch.
+  const flagMismatch = Buffer.from(stdBuf);
+  flagMismatch.writeUInt16LE(0x0800, 6);
+  flagMismatch.writeUInt16LE(0x0810, cdOff + 8);
+  writeFileSync(join(dir, "bad-flags.zip"), flagMismatch);
+  await assert.rejects(verifyZipCrc(join(dir, "bad-flags.zip")), /Unsupported ZIP general purpose bit flags/);
+
+  // 4) Format-derived justifyOuterZipOverhead exact upper bound.
+  const oh = justifyOuterZipOverhead("a.bin", 100);
+  assert.equal(oh.upperBoundBytes, 262_338 + 2 * 5);
+  assert.equal(oh.justified, true);
+});
+
+test("P2: state-capture enforces total deadline across write/attach, protects core metadata, reflects null/trimmed/omitted availability honestly, and pack cleans stage scratch promptly", async t => {
+  const dir = mkdtempSync(join(tmpdir(), "amfv-d2-p2-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  // 1) Hung testInfo.attach respects total best-effort deadline cleanly without hanging or leaking rejections.
+  const hungAttachInfo = {
+    title: "hung attach probe",
+    status: "failed",
+    error: { message: "Original failure must survive" },
+    outputPath: name => join(dir, name),
+    attach: () => new Promise(() => {}),
+  };
+  const okPage = {
+    evaluate: async () => ({
+      url: "http://127.0.0.1:3100",
+      viewport: { width: 1280, height: 720 },
+      top: { readingTraceTail: [] },
+      playerFrame: { note: "ok" },
+      bridge: { inputId: "line-1" },
+      frameStatus: "available",
+    }),
+  };
+  const tStart = Date.now();
+  const hungAttachRes = await captureTier1FailureState(okPage, hungAttachInfo, {}, { timeoutMs: 45 });
+  assert.ok(Date.now() - tStart < 1000, "Hung attach exceeded deadline");
+  assert.equal(hungAttachRes.captured, false);
+  assert.equal(hungAttachRes.timedOut, true);
+  assert.match(hungAttachRes.error, /timed out/);
+
+  // 2) Caller extra cannot overwrite core schema/availability, and null values are NOT labeled "provided".
+  const attached = [];
+  const cleanInfo = {
+    title: "honest availability probe",
+    status: "failed",
+    outputPath: name => join(dir, name),
+    attach: async (name, opts) => {
+      attached.push({ name, opts });
+    },
+  };
+  const honestRes = await captureTier1FailureState(
+    { evaluate: async () => ({ top: {}, playerFrame: null, bridge: null, frameStatus: "absent" }) },
+    cleanInfo,
+    {
+      schema: "evil-override",
+      availability: { domState: "forged" },
+      captureTimedOut: true,
+      rawInputState: null,
+      textGeometry: undefined,
+      extraTag: "kept",
+    },
+  );
+  assert.equal(honestRes.payload.schema, diagnosticStateSchema);
+  assert.equal(honestRes.payload.captureTimedOut, false);
+  assert.equal(honestRes.payload.availability.domState, "available");
+  assert.equal(honestRes.payload.availability.rawInputState, "unavailable");
+  assert.equal(honestRes.payload.availability.textGeometry, "unavailable");
+  assert.equal(honestRes.payload.extraTag, "kept");
+
+  // 3) Trimming arrays/objects & dropping blocks updates availability honestly.
+  const trimmedArraysRes = enforceTier1StateLimit(
+    {
+      availability: { domState: "available", playerFrame: "available", readingTrace: "available", rawInputState: "provided", textGeometry: "provided" },
+      textGeometry: Array.from({ length: 1200 }, (_, i) => ({ i, v: i })),
+      domState: { top: {}, playerFrame: { ok: true }, bridge: { inputId: "x" } },
+      rawInputState: { inputId: "line-5" },
+    },
+    1024,
+  );
+  assert.ok(trimmedArraysRes.bytes <= 1024);
+  assert.equal(trimmedArraysRes.payload.truncated, true);
+  assert.ok(["trimmed", "omitted-budget"].includes(trimmedArraysRes.payload.availability.textGeometry));
+
+  const droppedDomRes = enforceTier1StateLimit(
+    {
+      availability: { domState: "available", playerFrame: "available", readingTrace: "available", rawInputState: "bridge-observed", textGeometry: "unavailable" },
+      domState: {
+        top: { readingTraceTail: Array.from({ length: 50 }, () => ({ t: "z".repeat(400) })) },
+        playerFrame: { blob: "y".repeat(2000) },
+        bridge: { inputId: "line-9", statusText: "k".repeat(400) },
+      },
+    },
+    512,
+  );
+  assert.ok(droppedDomRes.bytes <= 512);
+  if (droppedDomRes.payload.availability) {
+    assert.notEqual(droppedDomRes.payload.availability.playerFrame, "available");
+    assert.notEqual(droppedDomRes.payload.availability.rawInputState, "provided");
+  }
+
+  // 4) Packer annotates malformed & >256 KiB oversized diagnostic-state.json files cleanly AND handles Tier-1 stop -> Tier-2 without stage collisions.
+  const idTier2 = makeIdentity({ executionType: "local", traceTier: "tier2-lite" });
+  const diagSrc = join(dir, "diag-src");
+  mkdirSync(diagSrc, { recursive: true });
+  writeSourceFile(diagSrc, diagnosticProvenanceFileName, JSON.stringify(idTier2));
+  writeSourceFile(diagSrc, diagnosticReportFileName, JSON.stringify(makeReport(idTier2, { status: "failed" })));
+  writeSourceFile(diagSrc, "c/diagnostic-state.json", "{broken");
+  writeSourceFile(diagSrc, "c/diagnostic-state-big.json", JSON.stringify({ pad: "x".repeat(maxTier1StateBytes + 2048) }));
+  const traceBin = join(dir, "raw-trace-small.txt");
+  writeFileSync(traceBin, "bounded trace\n");
+  await createSingleFileZip(traceBin, join(diagSrc, "c/trace-lite.zip"), "trace.txt", { method: 0 });
+
+  const stageDirsBefore = new Set(readdirSync(tmpdir()).filter(n => n.startsWith("amfv-diag-stage-")));
+  const pDiag = await packDiagnosticEvidence(diagSrc, join(dir, "diag-pack"), idTier2, {
+    limits: { maxTier1PayloadBytes: 3000, maxTotalPayloadBytes: 12000 },
+  });
+  const stageDirsAfter = new Set(readdirSync(tmpdir()).filter(n => n.startsWith("amfv-diag-stage-")));
+  for (const name of stageDirsAfter) {
+    assert.ok(stageDirsBefore.has(name), `Leftover temp stage dir: ${name}`);
+  }
+  const malformedEntry = pDiag.manifest.captureDiagnostics.find(d => d.path === "c/diagnostic-state.json");
+  const oversizedEntry = pDiag.manifest.captureDiagnostics.find(d => d.path === "c/diagnostic-state-big.json");
+  assert.equal(malformedEntry?.captureStatus, "malformed");
+  assert.equal(oversizedEntry?.captureStatus, "oversized");
+  // Even after Tier-1 stopped due to budget, Tier-2 still packed cleanly without stage EEXIST!
+  assert.ok(pDiag.manifest.entries.some(e => e.path === "c/trace-lite.zip"));
+});
+

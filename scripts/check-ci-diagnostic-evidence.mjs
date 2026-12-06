@@ -275,6 +275,12 @@ test("r4 production-shaped short intentional failure probe", async ({ page }, in
   assert.equal(restored.diagnosticOnly, true);
   assert.equal(restored.acceptanceEligible, false);
   assert.equal(restored.fullInventoryVerified, false);
+  assert.equal(restored.metadataVerification.status, "verified");
+  assert.equal(restored.metadataVerification.provenanceVerified, true);
+  assert.equal(restored.metadataVerification.reportVerified, true);
+  assert.equal(restored.metadataVerification.reportAttachmentClosureVerified, true);
+  assert.equal(restored.metadataVerification.attachmentScope, "path-backed-only");
+  assert.equal(restored.bundleStatus.source, "verified-restored-report");
   assert.equal(restored.bundleStatus.verdict, "diagnostic-failed");
 
   for (const requiredSuffix of [
@@ -312,6 +318,7 @@ test("r4 production-shaped short intentional failure probe", async ({ page }, in
         reproducesR4KnownBug: false,
         verdict: restored.bundleStatus.verdict,
         acceptanceEligible: restored.acceptanceEligible,
+        metadataVerification: restored.metadataVerification,
         packComplete: packed.manifest.packComplete,
         uploadComplete: finalized.manifest.uploadComplete,
         parts: packed.manifest.parts.map(p => ({ name: p.name, tier: p.tier, size: p.size })),

@@ -52,7 +52,11 @@ export function assertSafeArtifactFileName(fileName, label = "artifact file name
 export function justifyOuterZipOverhead(
   fileName,
   rawBytes,
-  { compressionLevel = 0, maxOverheadBytes = defaultMaxOuterZipOverheadBytes } = {},
+  {
+    compressionLevel = 0,
+    maxOverheadBytes = defaultMaxOuterZipOverheadBytes,
+    zip64ExtensibleDataBytes = 0,
+  } = {},
 ) {
   assertSafeArtifactFileName(fileName, "outer ZIP entry name");
   if (!Number.isSafeInteger(rawBytes) || rawBytes < 0) {
@@ -60,6 +64,19 @@ export function justifyOuterZipOverhead(
   }
   if (!Number.isSafeInteger(maxOverheadBytes) || maxOverheadBytes <= 0) {
     throw new Error(`Invalid maxOverheadBytes: ${String(maxOverheadBytes)}`);
+  }
+  if (!Number.isSafeInteger(zip64ExtensibleDataBytes) || zip64ExtensibleDataBytes !== 0) {
+    return {
+      justified: false,
+      fileName,
+      rawBytes,
+      compressionLevel,
+      upperBoundBytes: null,
+      maxOverheadBytes,
+      marginBytes: null,
+      derivation: null,
+      reason: `Unsupported ZIP64 extensible data sector (${String(zip64ExtensibleDataBytes)} B); pinned single-file profile requires 0`,
+    };
   }
   if (compressionLevel !== 0) {
     return {
@@ -70,21 +87,51 @@ export function justifyOuterZipOverhead(
       upperBoundBytes: null,
       maxOverheadBytes,
       marginBytes: null,
+      derivation: null,
       reason: `Unsupported outer ZIP compressionLevel=${String(compressionLevel)}; single-file STORE (compressionLevel=0) is required`,
     };
   }
+  // Exact APPNOTE-6.3.x structural worst-case for a single regular file with STORE (method 0),
+  // zero ZIP64 extensible data sector, optional streaming ZIP64 data descriptor, and arbitrary
+  // 16-bit extra/comment fields allowed by the ZIP format:
+  //   LFH: 30 + nameLen + 65535
+  //   Data Descriptor (worst case: 4-byte signature + 4-byte CRC-32 + 2x8-byte sizes): 24
+  //   CDFH: 46 + nameLen + 65535 (extra) + 65535 (comment)
+  //   ZIP64 EOCD (fixed 56 + 0 extensible) + ZIP64 EOCD Locator (20) + EOCD (22 + 65535 comment)
   const nameLen = Buffer.byteLength(fileName, "utf8");
-  const localHeaderBound = 30 + nameLen + 128; // Fixed LFH + name + generous extra field allowance
-  const dataDescriptorBound = 24; // Optional ZIP64 data descriptor
-  const centralHeaderBound = 46 + nameLen + 128; // Fixed CDFH + name + extra field allowance
-  const eocdAndZip64Bound = 56 + 20 + 22; // ZIP64 EOCD + ZIP64 locator + EOCD
-  const archiverSafetyMargin = 1024;
+  const derivation = {
+    pinnedProducerConstraints: {
+      singleFileOnly: true,
+      compressionLevel: 0,
+      maxFileNameBytes: maxSafeArtifactFileNameBytes,
+      zip64ExtensibleDataBytes: 0,
+    },
+    lfhFixedBytes: 30,
+    lfhFileNameBytes: nameLen,
+    lfhExtraMaxBytes: 65535,
+    dataDescriptorMaxBytes: 24,
+    cdfhFixedBytes: 46,
+    cdfhFileNameBytes: nameLen,
+    cdfhExtraMaxBytes: 65535,
+    cdfhCommentMaxBytes: 65535,
+    zip64EocdFixedBytes: 56,
+    zip64LocatorFixedBytes: 20,
+    eocdFixedBytes: 22,
+    eocdCommentMaxBytes: 65535,
+  };
   const upperBoundBytes =
-    localHeaderBound +
-    dataDescriptorBound +
-    centralHeaderBound +
-    eocdAndZip64Bound +
-    archiverSafetyMargin;
+    derivation.lfhFixedBytes +
+    derivation.lfhFileNameBytes +
+    derivation.lfhExtraMaxBytes +
+    derivation.dataDescriptorMaxBytes +
+    derivation.cdfhFixedBytes +
+    derivation.cdfhFileNameBytes +
+    derivation.cdfhExtraMaxBytes +
+    derivation.cdfhCommentMaxBytes +
+    derivation.zip64EocdFixedBytes +
+    derivation.zip64LocatorFixedBytes +
+    derivation.eocdFixedBytes +
+    derivation.eocdCommentMaxBytes;
   const justified = upperBoundBytes <= maxOverheadBytes;
   return {
     justified,
@@ -94,9 +141,10 @@ export function justifyOuterZipOverhead(
     upperBoundBytes,
     maxOverheadBytes,
     marginBytes: maxOverheadBytes - upperBoundBytes,
+    derivation,
     reason: justified
       ? null
-      : `Single-file STORE ZIP overhead upper bound (${upperBoundBytes} B) exceeds allowed ${maxOverheadBytes} B`,
+      : `Single-file STORE ZIP APPNOTE overhead upper bound (${upperBoundBytes} B) exceeds allowed ${maxOverheadBytes} B`,
   };
 }
 
@@ -127,13 +175,9 @@ function readUInt64Safe(buf, offset, label) {
   return Number(big);
 }
 
-function parseZip64ExtraField(extraBuf, {
-  needUncompressed = false,
-  needCompressed = false,
-  needOffset = false,
-  needDisk = false,
-} = {}) {
+function inspectExtraFields(extraBuf) {
   let cursor = 0;
+  let hasZip64Extra = false;
   while (cursor + 4 <= extraBuf.length) {
     const headerId = extraBuf.readUInt16LE(cursor);
     const dataSize = extraBuf.readUInt16LE(cursor + 2);
@@ -141,6 +185,29 @@ function parseZip64ExtraField(extraBuf, {
     if (cursor + dataSize > extraBuf.length) {
       throw new Error("Truncated ZIP extra field");
     }
+    if (headerId === 0x0001) {
+      hasZip64Extra = true;
+    }
+    cursor += dataSize;
+  }
+  if (cursor !== extraBuf.length) {
+    throw new Error("Malformed trailing bytes in ZIP extra field");
+  }
+  return { hasZip64Extra };
+}
+
+function parseZip64ExtraField(extraBuf, {
+  needUncompressed = false,
+  needCompressed = false,
+  needOffset = false,
+  needDisk = false,
+} = {}) {
+  inspectExtraFields(extraBuf);
+  let cursor = 0;
+  while (cursor + 4 <= extraBuf.length) {
+    const headerId = extraBuf.readUInt16LE(cursor);
+    const dataSize = extraBuf.readUInt16LE(cursor + 2);
+    cursor += 4;
     if (headerId === 0x0001) {
       let inner = 0;
       const result = {};
@@ -228,7 +295,8 @@ async function parseZipDirectory(handle, fileSize) {
     if (eocdAbsoluteOffset < 20) {
       throw new Error("Missing ZIP64 EOCD locator");
     }
-    const locBuf = await readZipRange(handle, eocdAbsoluteOffset - 20, 20, "ZIP64 EOCD locator");
+    const locOffset = eocdAbsoluteOffset - 20;
+    const locBuf = await readZipRange(handle, locOffset, 20, "ZIP64 EOCD locator");
     if (locBuf.readUInt32LE(0) !== zip64LocatorSignature) {
       throw new Error("Invalid ZIP64 EOCD locator signature");
     }
@@ -238,12 +306,21 @@ async function parseZipDirectory(handle, fileSize) {
     if (locDisk !== 0 || totalDisks !== 1) {
       throw new Error("Multi-disk ZIP64 archives are not supported");
     }
-    if (zip64EocdOffset + 56 > eocdAbsoluteOffset - 20) {
+    if (zip64EocdOffset + 56 > locOffset) {
       throw new Error("ZIP64 EOCD offset overlaps locator/EOCD");
     }
     const z64 = await readZipRange(handle, zip64EocdOffset, 56, "ZIP64 EOCD record");
     if (z64.readUInt32LE(0) !== zip64EocdSignature) {
       throw new Error("Invalid ZIP64 EOCD record signature");
+    }
+    const sizeOfRecord = readUInt64Safe(z64, 4, "ZIP64 EOCD record size");
+    if (sizeOfRecord !== 44) {
+      throw new Error(
+        `Unsupported ZIP64 EOCD record size (${sizeOfRecord}); extensible data sector must be 0 bytes`,
+      );
+    }
+    if (zip64EocdOffset + 12 + sizeOfRecord !== locOffset) {
+      throw new Error("Unaccounted gap between ZIP64 EOCD record and locator");
     }
     const z64Disk = z64.readUInt32LE(16);
     const z64StartDisk = z64.readUInt32LE(20);
@@ -263,8 +340,10 @@ async function parseZipDirectory(handle, fileSize) {
     }
   }
 
-  if (cdOffset + cdSize > cdEndLimit) {
-    throw new Error("ZIP central directory bounds exceed EOCD offset");
+  if (cdOffset + cdSize !== cdEndLimit) {
+    throw new Error(
+      `ZIP central directory end (${cdOffset + cdSize}) must exactly match EOCD boundary (${cdEndLimit})`,
+    );
   }
 
   return { entryCount, cdSize, cdOffset, eocdAbsoluteOffset, cdEndLimit, isZip64 };
@@ -321,6 +400,8 @@ function parseCentralDirectoryEntries(cdBuf, entryCount, cdOffset, maxEntries) {
     if (cdBuf.readUInt32LE(cursor) !== cdfhSignature) {
       throw new Error(`Invalid central directory header signature at entry #${i}`);
     }
+    const versionMadeBy = cdBuf.readUInt16LE(cursor + 4);
+    const hostOS = versionMadeBy >> 8;
     const flags = cdBuf.readUInt16LE(cursor + 8);
     const method = cdBuf.readUInt16LE(cursor + 10);
     const crc32 = cdBuf.readUInt32LE(cursor + 16);
@@ -330,6 +411,7 @@ function parseCentralDirectoryEntries(cdBuf, entryCount, cdOffset, maxEntries) {
     const extraLen = cdBuf.readUInt16LE(cursor + 30);
     const commentLen = cdBuf.readUInt16LE(cursor + 32);
     let diskStart = cdBuf.readUInt16LE(cursor + 34);
+    const externalFileAttributes = cdBuf.readUInt32LE(cursor + 38);
     let localHeaderOffset = cdBuf.readUInt32LE(cursor + 42);
 
     const recordEnd = cursor + 46 + fileNameLen + extraLen + commentLen;
@@ -342,6 +424,12 @@ function parseCentralDirectoryEntries(cdBuf, entryCount, cdOffset, maxEntries) {
     if (method !== 0 && method !== 8) {
       throw new Error(`Unsupported ZIP compression method ${method} at entry #${i}`);
     }
+    const allowedFlagMask = method === 8 ? 0x0800 | 0x0008 | 0x0006 : 0x0800 | 0x0008;
+    if ((flags & ~allowedFlagMask) !== 0) {
+      throw new Error(
+        `Unsupported ZIP general purpose bit flags (0x${flags.toString(16)}) at entry #${i}`,
+      );
+    }
 
     const name = assertSafeZipEntryPath(
       cdBuf.subarray(cursor + 46, cursor + 46 + fileNameLen).toString("utf8"),
@@ -352,13 +440,33 @@ function parseCentralDirectoryEntries(cdBuf, entryCount, cdOffset, maxEntries) {
     }
     seenNames.add(name);
 
+    // Reject symlinks, directories, volume labels, and non-regular file entries.
+    if ((externalFileAttributes & 0x10) !== 0 || (externalFileAttributes & 0x08) !== 0) {
+      throw new Error(`DOS directory/volume entry disallowed in ZIP (hostOS=${hostOS}): ${name}`);
+    }
+    const unixFileType = (externalFileAttributes >>> 16) & 0xf000;
+    if (unixFileType === 0xa000) {
+      throw new Error(`Symlink entry disallowed in ZIP (hostOS=${hostOS}): ${name}`);
+    }
+    if (unixFileType === 0x4000) {
+      throw new Error(`Directory entry disallowed in ZIP (hostOS=${hostOS}): ${name}`);
+    }
+    if (unixFileType !== 0 && unixFileType !== 0x8000) {
+      throw new Error(
+        `Non-regular file entry disallowed in ZIP (hostOS=${hostOS}, mode=0x${unixFileType.toString(16)}): ${name}`,
+      );
+    }
+
     const extraBuf = cdBuf.subarray(cursor + 46 + fileNameLen, cursor + 46 + fileNameLen + extraLen);
+    const extraInfo = inspectExtraFields(extraBuf);
+    let usesZip64 = extraInfo.hasZip64Extra;
     if (
       uncompressedSize === 0xffffffff ||
       compressedSize === 0xffffffff ||
       localHeaderOffset === 0xffffffff ||
       diskStart === 0xffff
     ) {
+      usesZip64 = true;
       const z64 = parseZip64ExtraField(extraBuf, {
         needUncompressed: uncompressedSize === 0xffffffff,
         needCompressed: compressedSize === 0xffffffff,
@@ -386,12 +494,15 @@ function parseCentralDirectoryEntries(cdBuf, entryCount, cdOffset, maxEntries) {
 
     entries.push({
       name,
+      hostOS,
+      externalFileAttributes,
       flags,
       method,
       crc32: crc32 >>> 0,
       compressedSize,
       uncompressedSize,
       localHeaderOffset,
+      usesZip64,
     });
     cursor = recordEnd;
   }
@@ -402,7 +513,8 @@ function parseCentralDirectoryEntries(cdBuf, entryCount, cdOffset, maxEntries) {
   return entries;
 }
 
-async function resolveLocalDataRanges(handle, entries, cdOffset) {
+async function resolveLocalDataRanges(handle, entries, dirInfo) {
+  const { cdOffset, isZip64 } = dirInfo;
   const ranges = [];
   for (const entry of entries) {
     const lfh = await readZipRange(handle, entry.localHeaderOffset, 30, `LFH for ${entry.name}`);
@@ -417,8 +529,8 @@ async function resolveLocalDataRanges(handle, entries, cdOffset) {
     const lfhNameLen = lfh.readUInt16LE(26);
     const lfhExtraLen = lfh.readUInt16LE(28);
 
-    if (lfhMethod !== entry.method || (lfhFlags & 0x01) !== 0) {
-      throw new Error(`Local header method/encryption mismatch for ${entry.name}`);
+    if (lfhMethod !== entry.method || (lfhFlags & 0x01) !== 0 || lfhFlags !== entry.flags) {
+      throw new Error(`Local header flags/method/encryption mismatch for ${entry.name}`);
     }
     const lfhRestOffset = entry.localHeaderOffset + 30;
     const dataStart = lfhRestOffset + lfhNameLen + lfhExtraLen;
@@ -431,8 +543,10 @@ async function resolveLocalDataRanges(handle, entries, cdOffset) {
       throw new Error(`Local header filename mismatch: expected ${entry.name}, got ${lfhName}`);
     }
 
+    const lfhExtra = lfhRest.subarray(lfhNameLen);
+    const lfhExtraInfo = inspectExtraFields(lfhExtra);
+
     if ((lfhFlags & 0x08) === 0) {
-      const lfhExtra = lfhRest.subarray(lfhNameLen);
       if (lfhUncompressed === 0xffffffff || lfhCompressed === 0xffffffff) {
         const z64 = parseZip64ExtraField(lfhExtra, {
           needUncompressed: lfhUncompressed === 0xffffffff,
@@ -445,6 +559,8 @@ async function resolveLocalDataRanges(handle, entries, cdOffset) {
       if (lfhCrc !== entry.crc32 || lfhCompressed !== entry.compressedSize || lfhUncompressed !== entry.uncompressedSize) {
         throw new Error(`Local header CRC/size mismatch against central directory for ${entry.name}`);
       }
+    } else if (lfhCrc !== 0 || lfhCompressed !== 0 || lfhUncompressed !== 0) {
+      throw new Error(`Streaming bit-3 LFH must have zero CRC/sizes before data descriptor for ${entry.name}`);
     }
 
     const dataEnd = dataStart + entry.compressedSize;
@@ -453,6 +569,7 @@ async function resolveLocalDataRanges(handle, entries, cdOffset) {
     }
     ranges.push({
       ...entry,
+      lfhHasZip64Extra: lfhExtraInfo.hasZip64Extra,
       dataStart,
       dataEnd,
       spanStart: entry.localHeaderOffset,
@@ -461,11 +578,68 @@ async function resolveLocalDataRanges(handle, entries, cdOffset) {
   }
 
   const sorted = [...ranges].sort((a, b) => a.spanStart - b.spanStart);
-  for (let i = 1; i < sorted.length; i++) {
-    if (sorted[i].spanStart < sorted[i - 1].spanEnd) {
-      throw new Error(`Overlapping ZIP entry byte ranges: ${sorted[i - 1].name} and ${sorted[i].name}`);
+  if (sorted.length > 0 && sorted[0].spanStart !== 0) {
+    throw new Error(`Unaccounted leading bytes before first local file header (offset=${sorted[0].spanStart})`);
+  }
+  for (let i = 0; i < sorted.length; i++) {
+    const item = sorted[i];
+    const nextBoundary = i + 1 < sorted.length ? sorted[i + 1].spanStart : cdOffset;
+    if (item.dataEnd > nextBoundary) {
+      throw new Error(`Overlapping ZIP entry byte ranges near ${item.name}`);
+    }
+    if ((item.flags & 0x08) === 0) {
+      if (item.dataEnd !== nextBoundary) {
+        throw new Error(
+          `Unaccounted ZIP byte gap after ${item.name} (${item.dataEnd}..${nextBoundary})`,
+        );
+      }
+      item.spanEnd = item.dataEnd;
+    } else {
+      const ddLen = nextBoundary - item.dataEnd;
+      const allowZip64Dd = item.usesZip64 || item.lfhHasZip64Extra || isZip64;
+      const need64Dd = item.compressedSize >= 0xffffffff || item.uncompressedSize >= 0xffffffff;
+      const validDdLen = need64Dd
+        ? ddLen === 20 || ddLen === 24
+        : ddLen === 12 || ddLen === 16 || (allowZip64Dd && (ddLen === 20 || ddLen === 24));
+      if (!validDdLen) {
+        throw new Error(
+          `Malformed ZIP data descriptor or unaccounted gap after ${item.name} (gap=${ddLen} B)`,
+        );
+      }
+      const ddBuf = await readZipRange(handle, item.dataEnd, ddLen, `data descriptor for ${item.name}`);
+      let ddCrc;
+      let ddComp;
+      let ddUncomp;
+      if (ddLen === 16) {
+        if (ddBuf.readUInt32LE(0) !== 0x08074b50) {
+          throw new Error(`Missing data descriptor signature for ${item.name}`);
+        }
+        ddCrc = ddBuf.readUInt32LE(4) >>> 0;
+        ddComp = ddBuf.readUInt32LE(8);
+        ddUncomp = ddBuf.readUInt32LE(12);
+      } else if (ddLen === 12) {
+        ddCrc = ddBuf.readUInt32LE(0) >>> 0;
+        ddComp = ddBuf.readUInt32LE(4);
+        ddUncomp = ddBuf.readUInt32LE(8);
+      } else if (ddLen === 24) {
+        if (ddBuf.readUInt32LE(0) !== 0x08074b50) {
+          throw new Error(`Missing ZIP64 data descriptor signature for ${item.name}`);
+        }
+        ddCrc = ddBuf.readUInt32LE(4) >>> 0;
+        ddComp = readUInt64Safe(ddBuf, 8, `ZIP64 DD compressedSize for ${item.name}`);
+        ddUncomp = readUInt64Safe(ddBuf, 16, `ZIP64 DD uncompressedSize for ${item.name}`);
+      } else {
+        ddCrc = ddBuf.readUInt32LE(0) >>> 0;
+        ddComp = readUInt64Safe(ddBuf, 4, `ZIP64 DD compressedSize for ${item.name}`);
+        ddUncomp = readUInt64Safe(ddBuf, 12, `ZIP64 DD uncompressedSize for ${item.name}`);
+      }
+      if (ddCrc !== item.crc32 || ddComp !== item.compressedSize || ddUncomp !== item.uncompressedSize) {
+        throw new Error(`Malformed or mismatched ZIP data descriptor for ${item.name}`);
+      }
+      item.spanEnd = nextBoundary;
     }
   }
+
   return ranges;
 }
 
@@ -544,7 +718,7 @@ export async function verifyZipCrc(
     dirInfo = await parseZipDirectory(handle, zipSize);
     const cdBuf = await readZipRange(handle, dirInfo.cdOffset, dirInfo.cdSize, "central directory");
     const entries = parseCentralDirectoryEntries(cdBuf, dirInfo.entryCount, dirInfo.cdOffset, maxEntries);
-    ranges = await resolveLocalDataRanges(handle, entries, dirInfo.cdOffset);
+    ranges = await resolveLocalDataRanges(handle, entries, dirInfo);
   } finally {
     await handle.close();
   }
@@ -587,7 +761,7 @@ export async function verifyAndExtractSingleFileZip(
     if (entries[0].name !== expectedFileName) {
       throw new Error(`ZIP entry name mismatch: expected ${expectedFileName}, got ${entries[0].name}`);
     }
-    ranges = await resolveLocalDataRanges(handle, entries, dirInfo.cdOffset);
+    ranges = await resolveLocalDataRanges(handle, entries, dirInfo);
   } finally {
     await handle.close();
   }
@@ -618,66 +792,149 @@ export async function verifyAndExtractSingleFileZip(
   }
 }
 
-export async function createSingleFileZip(inputPath, outputZipPath, entryName, { method = 0 } = {}) {
+export async function createSingleFileZip(
+  inputPath,
+  outputZipPath,
+  entryName,
+  {
+    method = 0,
+    useDataDescriptor = false,
+    includeDataDescriptorSignature = true,
+    forceZip64 = false,
+    versionMadeBy = (3 << 8) | 20, // Unix + PKZIP 2.0
+    externalFileAttributes = (0o100644 << 16) >>> 0, // Regular file 0644
+  } = {},
+) {
   assertSafeArtifactFileName(entryName, "ZIP entry name");
   if (method !== 0 && method !== 8) {
     throw new Error(`Unsupported ZIP creation method: ${String(method)}`);
   }
   await statRegularFile(inputPath, "ZIP input file");
   const raw = await readFile(inputPath);
-  if (raw.length > 0xffffffff) {
-    throw new Error("Input exceeds 32-bit ZIP helper bound");
-  }
+  const needsZip64 = forceZip64 || raw.length > 0xffffffff;
   const crc = zlibCrc32(raw) >>> 0;
   const payload = method === 8 ? deflateRawSync(raw) : raw;
   const nameBuf = Buffer.from(entryName, "utf8");
+  const flags = 0x0800 | (useDataDescriptor ? 0x0008 : 0);
+  const versionNeeded = needsZip64 ? 45 : 20;
 
-  const lfh = Buffer.alloc(30 + nameBuf.length);
+  let lfhExtra = Buffer.alloc(0);
+  if (needsZip64 && !useDataDescriptor) {
+    lfhExtra = Buffer.alloc(20);
+    lfhExtra.writeUInt16LE(0x0001, 0);
+    lfhExtra.writeUInt16LE(16, 2);
+    lfhExtra.writeBigUInt64LE(BigInt(raw.length), 4);
+    lfhExtra.writeBigUInt64LE(BigInt(payload.length), 12);
+  }
+
+  const lfh = Buffer.alloc(30 + nameBuf.length + lfhExtra.length);
   lfh.writeUInt32LE(lfhSignature, 0);
-  lfh.writeUInt16LE(20, 4); // version needed 2.0
-  lfh.writeUInt16LE(0x0800, 6); // UTF-8 flag
+  lfh.writeUInt16LE(versionNeeded, 4);
+  lfh.writeUInt16LE(flags, 6);
   lfh.writeUInt16LE(method, 8);
   lfh.writeUInt16LE(0, 10);
   lfh.writeUInt16LE(0x5421, 12);
-  lfh.writeUInt32LE(crc, 14);
-  lfh.writeUInt32LE(payload.length, 18);
-  lfh.writeUInt32LE(raw.length, 22);
+  lfh.writeUInt32LE(useDataDescriptor ? 0 : crc, 14);
+  lfh.writeUInt32LE(useDataDescriptor ? 0 : needsZip64 ? 0xffffffff : payload.length, 18);
+  lfh.writeUInt32LE(useDataDescriptor ? 0 : needsZip64 ? 0xffffffff : raw.length, 22);
   lfh.writeUInt16LE(nameBuf.length, 26);
-  lfh.writeUInt16LE(0, 28);
+  lfh.writeUInt16LE(lfhExtra.length, 28);
   nameBuf.copy(lfh, 30);
+  lfhExtra.copy(lfh, 30 + nameBuf.length);
 
-  const cdOffset = lfh.length + payload.length;
-  const cdfh = Buffer.alloc(46 + nameBuf.length);
+  let dataDescriptor = Buffer.alloc(0);
+  if (useDataDescriptor) {
+    if (needsZip64) {
+      dataDescriptor = Buffer.alloc(includeDataDescriptorSignature ? 24 : 20);
+      let off = 0;
+      if (includeDataDescriptorSignature) {
+        dataDescriptor.writeUInt32LE(0x08074b50, 0);
+        off = 4;
+      }
+      dataDescriptor.writeUInt32LE(crc, off);
+      dataDescriptor.writeBigUInt64LE(BigInt(payload.length), off + 4);
+      dataDescriptor.writeBigUInt64LE(BigInt(raw.length), off + 12);
+    } else {
+      dataDescriptor = Buffer.alloc(includeDataDescriptorSignature ? 16 : 12);
+      let off = 0;
+      if (includeDataDescriptorSignature) {
+        dataDescriptor.writeUInt32LE(0x08074b50, 0);
+        off = 4;
+      }
+      dataDescriptor.writeUInt32LE(crc, off);
+      dataDescriptor.writeUInt32LE(payload.length, off + 4);
+      dataDescriptor.writeUInt32LE(raw.length, off + 8);
+    }
+  }
+
+  let cdfhExtra = Buffer.alloc(0);
+  if (needsZip64) {
+    cdfhExtra = Buffer.alloc(28);
+    cdfhExtra.writeUInt16LE(0x0001, 0);
+    cdfhExtra.writeUInt16LE(24, 2);
+    cdfhExtra.writeBigUInt64LE(BigInt(raw.length), 4);
+    cdfhExtra.writeBigUInt64LE(BigInt(payload.length), 12);
+    cdfhExtra.writeBigUInt64LE(0n, 20);
+  }
+
+  const cdOffset = lfh.length + payload.length + dataDescriptor.length;
+  const cdfh = Buffer.alloc(46 + nameBuf.length + cdfhExtra.length);
   cdfh.writeUInt32LE(cdfhSignature, 0);
-  cdfh.writeUInt16LE(20, 4); // version made by
-  cdfh.writeUInt16LE(20, 6); // version needed
-  cdfh.writeUInt16LE(0x0800, 8); // UTF-8 flag
+  cdfh.writeUInt16LE(versionMadeBy, 4);
+  cdfh.writeUInt16LE(versionNeeded, 6);
+  cdfh.writeUInt16LE(flags, 8);
   cdfh.writeUInt16LE(method, 10);
   cdfh.writeUInt16LE(0, 12);
   cdfh.writeUInt16LE(0x5421, 14);
   cdfh.writeUInt32LE(crc, 16);
-  cdfh.writeUInt32LE(payload.length, 20);
-  cdfh.writeUInt32LE(raw.length, 24);
+  cdfh.writeUInt32LE(needsZip64 ? 0xffffffff : payload.length, 20);
+  cdfh.writeUInt32LE(needsZip64 ? 0xffffffff : raw.length, 24);
   cdfh.writeUInt16LE(nameBuf.length, 28);
-  cdfh.writeUInt16LE(0, 30);
+  cdfh.writeUInt16LE(cdfhExtra.length, 30);
   cdfh.writeUInt16LE(0, 32);
   cdfh.writeUInt16LE(0, 34);
   cdfh.writeUInt16LE(0, 36);
-  cdfh.writeUInt32LE(0, 38);
-  cdfh.writeUInt32LE(0, 42); // local header offset
+  cdfh.writeUInt32LE(externalFileAttributes >>> 0, 38);
+  cdfh.writeUInt32LE(needsZip64 ? 0xffffffff : 0, 42);
   nameBuf.copy(cdfh, 46);
+  cdfhExtra.copy(cdfh, 46 + nameBuf.length);
+
+  const chunks = [lfh, payload, dataDescriptor, cdfh];
+  if (needsZip64) {
+    const zip64EocdOffset = cdOffset + cdfh.length;
+    const z64Eocd = Buffer.alloc(56);
+    z64Eocd.writeUInt32LE(zip64EocdSignature, 0);
+    z64Eocd.writeBigUInt64LE(44n, 4);
+    z64Eocd.writeUInt16LE(versionMadeBy, 12);
+    z64Eocd.writeUInt16LE(versionNeeded, 14);
+    z64Eocd.writeUInt32LE(0, 16);
+    z64Eocd.writeUInt32LE(0, 20);
+    z64Eocd.writeBigUInt64LE(1n, 24);
+    z64Eocd.writeBigUInt64LE(1n, 32);
+    z64Eocd.writeBigUInt64LE(BigInt(cdfh.length), 40);
+    z64Eocd.writeBigUInt64LE(BigInt(cdOffset), 48);
+
+    const z64Locator = Buffer.alloc(20);
+    z64Locator.writeUInt32LE(zip64LocatorSignature, 0);
+    z64Locator.writeUInt32LE(0, 4);
+    z64Locator.writeBigUInt64LE(BigInt(zip64EocdOffset), 8);
+    z64Locator.writeUInt32LE(1, 16);
+
+    chunks.push(z64Eocd, z64Locator);
+  }
 
   const eocd = Buffer.alloc(22);
   eocd.writeUInt32LE(eocdSignature, 0);
   eocd.writeUInt16LE(0, 4);
   eocd.writeUInt16LE(0, 6);
-  eocd.writeUInt16LE(1, 8);
-  eocd.writeUInt16LE(1, 10);
-  eocd.writeUInt32LE(cdfh.length, 12);
-  eocd.writeUInt32LE(cdOffset, 16);
+  eocd.writeUInt16LE(needsZip64 ? 0xffff : 1, 8);
+  eocd.writeUInt16LE(needsZip64 ? 0xffff : 1, 10);
+  eocd.writeUInt32LE(needsZip64 ? 0xffffffff : cdfh.length, 12);
+  eocd.writeUInt32LE(needsZip64 ? 0xffffffff : cdOffset, 16);
   eocd.writeUInt16LE(0, 20);
+  chunks.push(eocd);
 
-  const zipBytes = Buffer.concat([lfh, payload, cdfh, eocd]);
+  const zipBytes = Buffer.concat(chunks);
   await writeFile(outputZipPath, zipBytes, { flag: "wx" });
   const zipSha256 = createHash("sha256").update(zipBytes).digest("hex");
   return {

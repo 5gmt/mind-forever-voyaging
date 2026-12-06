@@ -37,12 +37,21 @@ import {
   validatePartHeaderIdentity,
 } from "./identity.mjs";
 import {
+  assertValidDiagnosticReportShape,
   diagnosticReportFileName,
   diagnosticReportSchema,
+  diagnosticVerdicts,
   evaluateDiagnosticReport,
   loadDiagnosticReport,
   notAcceptanceReason,
+  packOutcomes,
+  playwrightStatuses,
+  refCheckOutcomes,
+  reportPhases,
+  testOutcomes,
+  uploadOutcomes,
 } from "./reporter.mjs";
+import { diagnosticStateSchema, maxTier1StateBytes } from "./state-capture.mjs";
 import {
   assertSafeArtifactFileName,
   justifyOuterZipOverhead,
@@ -84,7 +93,21 @@ export const remoteProfileLimits = Object.freeze({
 const sha256Pattern = /^[a-f0-9]{64}$/;
 const apiDigestPattern = /^sha256:([a-f0-9]{64})$/;
 const positiveIntStringPattern = /^[1-9]\d*$/;
+const signalPattern = /^SIG[A-Z0-9]+$/;
 const allowedPackPolicies = new Set(["tier1-only", "tier1+bounded"]);
+const allowedStepOutcomes = new Set(["success", "failure", "cancelled", "skipped"]);
+const requiredLimitKeys = [
+  "maxTier1PayloadBytes",
+  "maxTotalPayloadBytes",
+  "maxPartBytes",
+  "maxFinalIndexBytes",
+  "maxParts",
+  "maxIndexArtifacts",
+  "maxOuterZipOverheadPerArtifactBytes",
+  "maxReservedTransportBytes",
+  "maxActualZipTotalBytes",
+  "retentionDays",
+];
 
 function isWithinOrEqualPath(candidatePath, rootPath) {
   const rel = relative(rootPath, candidatePath);
@@ -118,18 +141,7 @@ export function resolveEffectiveLimits(overrides = {}) {
     throw new Error("Diagnostic limits overrides must be a plain object");
   }
   const cfg = overrides ?? {};
-  const allowedKeys = new Set([
-    "maxTier1PayloadBytes",
-    "maxTotalPayloadBytes",
-    "maxPartBytes",
-    "maxFinalIndexBytes",
-    "maxParts",
-    "maxIndexArtifacts",
-    "maxOuterZipOverheadPerArtifactBytes",
-    "maxReservedTransportBytes",
-    "maxActualZipTotalBytes",
-    "retentionDays",
-  ]);
+  const allowedKeys = new Set(requiredLimitKeys);
   for (const key of Object.keys(cfg)) {
     if (!allowedKeys.has(key)) {
       throw new Error(`Unknown diagnostic limit override: ${key}`);
@@ -211,6 +223,61 @@ export function resolveEffectiveLimits(overrides = {}) {
     maxActualZipTotalBytes,
     retentionDays: remoteProfileLimits.retentionDays,
   });
+}
+
+function reconcileDiagnosticLimits(manifestLimits, callerLimitOverrides) {
+  if (!isPlainObject(manifestLimits)) {
+    throw new Error("Diagnostic manifest missing required limits object");
+  }
+  for (const key of requiredLimitKeys) {
+    if (!Object.hasOwn(manifestLimits, key)) {
+      throw new Error(`Diagnostic manifest.limits missing required key: ${key}`);
+    }
+  }
+  const declaredLimits = resolveEffectiveLimits(manifestLimits);
+  const callerLimits = resolveEffectiveLimits(callerLimitOverrides);
+  const maxTotalPayloadBytes = Math.min(declaredLimits.maxTotalPayloadBytes, callerLimits.maxTotalPayloadBytes);
+  const maxTier1PayloadBytes = Math.min(
+    declaredLimits.maxTier1PayloadBytes,
+    callerLimits.maxTier1PayloadBytes,
+    maxTotalPayloadBytes,
+  );
+  const maxPartBytes = Math.min(declaredLimits.maxPartBytes, callerLimits.maxPartBytes, maxTotalPayloadBytes);
+  const maxFinalIndexBytes = Math.min(declaredLimits.maxFinalIndexBytes, callerLimits.maxFinalIndexBytes);
+  const maxParts = Math.min(declaredLimits.maxParts, callerLimits.maxParts);
+  const maxOuterZipOverheadPerArtifactBytes = Math.min(
+    declaredLimits.maxOuterZipOverheadPerArtifactBytes,
+    callerLimits.maxOuterZipOverheadPerArtifactBytes,
+  );
+  const maxReservedTransportBytes = Math.min(
+    declaredLimits.maxReservedTransportBytes,
+    callerLimits.maxReservedTransportBytes,
+  );
+  const maxActualZipTotalBytes = Math.min(
+    declaredLimits.maxActualZipTotalBytes,
+    callerLimits.maxActualZipTotalBytes,
+  );
+  if (maxReservedTransportBytes >= maxActualZipTotalBytes) {
+    throw new Error(
+      `Reconciled reserved limit (${maxReservedTransportBytes}) must be < actual ZIP limit (${maxActualZipTotalBytes})`,
+    );
+  }
+  return {
+    declaredLimits,
+    callerLimits,
+    effectiveLimits: Object.freeze({
+      maxTier1PayloadBytes,
+      maxTotalPayloadBytes,
+      maxPartBytes,
+      maxFinalIndexBytes,
+      maxParts,
+      maxIndexArtifacts: remoteProfileLimits.maxIndexArtifacts,
+      maxOuterZipOverheadPerArtifactBytes,
+      maxReservedTransportBytes,
+      maxActualZipTotalBytes,
+      retentionDays: remoteProfileLimits.retentionDays,
+    }),
+  };
 }
 
 function artifactRunPrefix(identity) {
@@ -536,6 +603,46 @@ function tier1Priority(filePath) {
   return 9;
 }
 
+function recomputeManifestTotals(manifest, limits, { preserveObserved = false } = {}) {
+  const prevObservedFiles = manifest.totals?.observedFiles ?? 0;
+  const prevObservedBytes = manifest.totals?.observedBytes ?? 0;
+  const entries = manifest.entries ?? [];
+  const objects = manifest.objects ?? [];
+  const parts = manifest.parts ?? [];
+  const omitted = manifest.omitted ?? [];
+  const missing = manifest.missing ?? [];
+
+  const tier1PayloadBytes = parts.filter(p => p.tier === "tier1-triage").reduce((sum, p) => sum + p.size, 0);
+  const tier2PayloadBytes = parts.filter(p => p.tier === "tier2-bounded-trace").reduce((sum, p) => sum + p.size, 0);
+  const payloadBytes = tier1PayloadBytes + tier2PayloadBytes;
+  const reservedOuterZipOverheadBytes =
+    (parts.length + 1) * limits.maxOuterZipOverheadPerArtifactBytes;
+  const reservedTransportBytes =
+    payloadBytes + limits.maxFinalIndexBytes + reservedOuterZipOverheadBytes;
+
+  manifest.totals = {
+    observedFiles: preserveObserved
+      ? prevObservedFiles
+      : entries.length + omitted.length,
+    observedBytes: preserveObserved
+      ? prevObservedBytes
+      : entries.reduce((sum, e) => sum + e.size, 0) + omitted.reduce((sum, o) => sum + o.size, 0),
+    packedFiles: entries.length,
+    uniquePackedFiles: objects.length,
+    packedOriginalBytes: entries.reduce((sum, e) => sum + e.size, 0),
+    tier1PayloadBytes,
+    tier2PayloadBytes,
+    payloadBytes,
+    omittedFiles: omitted.length,
+    missingFiles: missing.length,
+    reservedFinalIndexBytes: limits.maxFinalIndexBytes,
+    reservedOuterZipOverheadBytes,
+    reservedTransportBytes,
+    maxActualZipTotalBytes: limits.maxActualZipTotalBytes,
+    actualZipBytes: manifest.totals?.actualZipBytes ?? null,
+  };
+}
+
 export async function saveBoundedDiagnosticIndex(
   destDir,
   manifest,
@@ -566,18 +673,14 @@ export async function saveBoundedDiagnosticIndex(
   }
 
   // Budget exceeded: preserve mandatory identity + verification metadata + receipts + Tier-1 salvage first.
-  const msg = `Diagnostic index exceeds ${limits.maxFinalIndexBytes} bytes (reserved headroom=${reservedHeadroom})`;
+  const msg = `Diagnostic index exceeds ${limits.maxFinalIndexBytes} bytes (reserved headroom=${reservedHeadroom}, allowed=${allowedBytes})`;
   if (!manifest.errors.includes(msg)) manifest.errors.push(msg);
   manifest.packComplete = false;
   manifest.uploadComplete = false;
   manifest.budgetExceeded = true;
   manifest.indexTruncated = true;
   manifest.truncatedInventoryOmitted = true;
-  manifest.outcomes = {
-    ...manifest.outcomes,
-    pack: manifest.parts?.length ? "incomplete" : "failed",
-    upload: manifest.parts?.some(p => p.uploaded) ? "incomplete" : "failed",
-  };
+  manifest.partial = true;
 
   // Shed non-essential diagnostic annotations while keeping Tier-1 entries/objects for salvage.
   manifest.eocdScreening = [];
@@ -592,28 +695,83 @@ export async function saveBoundedDiagnosticIndex(
   manifest.entries = tier1Entries;
   manifest.objects = (manifest.objects ?? []).filter(o => tier1ObjectIds.has(o.id));
 
+  if (reserveReceiptHeadroom) {
+    // Pre-upload: discard dropped Tier-2 part files so orphaned parts are never emitted for upload.
+    const referencedParts = new Set();
+    for (const obj of manifest.objects) {
+      for (const sl of obj.slices ?? []) {
+        referencedParts.add(sl.part);
+      }
+    }
+    const keptParts = [];
+    for (const part of manifest.parts ?? []) {
+      if (part.tier === "tier1-triage" && referencedParts.has(part.name)) {
+        keptParts.push(part);
+      } else {
+        await rm(join(destDir, part.file), { force: true }).catch(() => {});
+      }
+    }
+    manifest.parts = keptParts;
+  }
+
+  recomputeManifestTotals(manifest, limits, { preserveObserved: true });
+  manifest.outcomes = {
+    ...manifest.outcomes,
+    pack: manifest.parts?.length ? "incomplete" : "failed",
+    upload: reserveReceiptHeadroom
+      ? manifest.outcomes?.upload ?? "not-run"
+      : manifest.parts?.some(p => p.uploaded)
+        ? "incomplete"
+        : "failed",
+  };
+  if (reserveReceiptHeadroom) {
+    manifest.uploadAllowed =
+      manifest.parts.length > 0 &&
+      manifest.entries.length > 0 &&
+      manifest.totals.reservedTransportBytes <= limits.maxReservedTransportBytes &&
+      manifest.totals.reservedTransportBytes < limits.maxActualZipTotalBytes;
+  } else if (manifest.entries.length === 0) {
+    manifest.uploadAllowed = false;
+  }
+
   json = serialize(manifest);
   if (Buffer.byteLength(json, "utf8") > allowedBytes) {
     json = serializeCompact(manifest);
   }
 
-  // If even Tier-1 inventory exceeds budget, emit bounded explicit overflow index preserving identity & part receipts.
-  if (Buffer.byteLength(json, "utf8") > allowedBytes) {
+  // If even Tier-1 inventory exceeds budget (or zero Tier-1 entries fit), emit explicit non-restorable overflow index.
+  if (Buffer.byteLength(json, "utf8") > allowedBytes || manifest.entries.length === 0) {
     manifest.indexOverflow = true;
+    manifest.uploadAllowed = false;
+    manifest.packComplete = false;
+    manifest.uploadComplete = false;
+    manifest.partial = true;
     manifest.entries = [];
     manifest.objects = [];
+    if (reserveReceiptHeadroom) {
+      for (const part of manifest.parts ?? []) {
+        await rm(join(destDir, part.file), { force: true }).catch(() => {});
+      }
+      manifest.parts = [];
+      manifest.outcomes = { ...manifest.outcomes, pack: "failed", upload: "not-run" };
+    }
+    recomputeManifestTotals(manifest, limits, { preserveObserved: true });
     manifest.errors = [msg, ...manifest.errors.slice(0, 4).map(err => String(err).slice(0, 200))];
     json = serialize(manifest);
     if (Buffer.byteLength(json, "utf8") > allowedBytes) {
       json = serializeCompact(manifest);
     }
+    if (Buffer.byteLength(json, "utf8") > allowedBytes) {
+      manifest.errors = [msg.slice(0, 160)];
+      json = serializeCompact(manifest);
+    }
   }
 
   const finalBytes = Buffer.byteLength(json, "utf8");
-  if (finalBytes > limits.maxFinalIndexBytes) {
+  if (finalBytes > allowedBytes) {
     manifest.uploadAllowed = false;
     throw new Error(
-      `Diagnostic index (${finalBytes} B) cannot fit within limits.maxFinalIndexBytes (${limits.maxFinalIndexBytes} B) even after inventory omission`,
+      `Diagnostic index (${finalBytes} B) cannot fit within allowed index bytes (${allowedBytes} B, maxFinalIndexBytes=${limits.maxFinalIndexBytes} B, reservedHeadroom=${reservedHeadroom} B)`,
     );
   }
 
@@ -633,7 +791,8 @@ export async function saveBoundedDiagnosticIndex(
 export function buildDiagnosticUploadOutputs(destDir, manifest, { cwd = process.cwd() } = {}) {
   const resolvedDest = resolve(destDir);
   const outputs = {};
-  const parts = manifest?.parts ?? [];
+  const uploadable = manifest?.uploadAllowed === true && manifest?.indexOverflow !== true;
+  const parts = uploadable ? manifest?.parts ?? [] : [];
   if (parts.length > remoteProfileLimits.maxParts) {
     throw new Error(`Manifest part count (${parts.length}) exceeds maxParts (${remoteProfileLimits.maxParts})`);
   }
@@ -692,7 +851,7 @@ export function buildDiagnosticUploadOutputs(destDir, manifest, { cwd = process.
   const exactIndexPath = relIndex && !relIndex.startsWith("..") && !isAbsolute(relIndex) ? relIndex : absIndex;
 
   outputs.part_count = String(parts.length);
-  outputs.upload_allowed = manifest.uploadAllowed ? "true" : "false";
+  outputs.upload_allowed = uploadable && parts.length > 0 ? "true" : "false";
   outputs.index_name = indexName;
   outputs.index_file = "manifest.json";
   outputs.index_path = exactIndexPath;
@@ -799,6 +958,7 @@ export async function packDiagnosticEvidence(sourceDir, destDir, expectedIdentit
       reportSha256: reportDigest.sha256,
       expectedCount: report.expected.length,
       resultCount: report.results.length,
+      attachmentScope: "path-backed-only",
       reportedAttachments,
     },
     indexArtifact: {
@@ -806,7 +966,13 @@ export async function packDiagnosticEvidence(sourceDir, destDir, expectedIdentit
       file: "manifest.json",
       retentionDays: limits.retentionDays,
       receiptEmbedded: false,
-      overheadJustification: indexOverheadCheck,
+      overheadJustification: {
+        justified: indexOverheadCheck.justified,
+        compressionLevel: indexOverheadCheck.compressionLevel,
+        upperBoundBytes: indexOverheadCheck.upperBoundBytes,
+        maxOverheadBytes: indexOverheadCheck.maxOverheadBytes,
+        marginBytes: indexOverheadCheck.marginBytes,
+      },
     },
     outcomes: {
       test: reportEval.testOutcome,
@@ -898,22 +1064,56 @@ export async function packDiagnosticEvidence(sourceDir, destDir, expectedIdentit
           manifest.errors.push(`Invalid EOCD screening on bounded trace ${file.path}: ${screening.note}`);
         }
       } else if (file.tier === "tier1-triage" && /(?:^|\/)diagnostic-state[^/]*\.json$/i.test(file.path)) {
-        try {
-          const parsedState = JSON.parse(await readFile(join(resolvedSource, file.path), "utf8"));
+        if (file.size > maxTier1StateBytes) {
           manifest.captureDiagnostics.push({
             path: file.path,
-            schema: parsedState?.schema ?? null,
-            truncated: Boolean(parsedState?.truncated),
-            captureTimedOut: Boolean(parsedState?.captureTimedOut),
-            domCaptureError: parsedState?.domCaptureError ?? null,
-            availability: parsedState?.availability ?? null,
-            omittedFields: Array.isArray(parsedState?.omittedFields) ? parsedState.omittedFields.slice(0, 32) : [],
+            bytes: file.size,
+            maxBytes: maxTier1StateBytes,
+            oversized: true,
+            captureStatus: "oversized",
+            parseError: `Exceeds ${maxTier1StateBytes} byte Tier-1 state cap`,
           });
-        } catch (error) {
-          manifest.captureDiagnostics.push({
-            path: file.path,
-            parseError: error.message,
-          });
+        } else {
+          try {
+            const parsedState = JSON.parse(await readFile(join(resolvedSource, file.path), "utf8"));
+            if (!isPlainObject(parsedState) || parsedState.schema !== diagnosticStateSchema) {
+              manifest.captureDiagnostics.push({
+                path: file.path,
+                bytes: file.size,
+                schema: parsedState?.schema ?? null,
+                malformed: true,
+                captureStatus: "malformed",
+                parseError: `Expected schema ${diagnosticStateSchema}, got ${String(parsedState?.schema ?? null)}`,
+              });
+            } else {
+              const captureStatus = parsedState.captureTimedOut
+                ? "timeout"
+                : parsedState.domCaptureError
+                  ? "capture-error"
+                  : parsedState.truncated
+                    ? "partial-or-trimmed"
+                    : "ok";
+              manifest.captureDiagnostics.push({
+                path: file.path,
+                bytes: file.size,
+                schema: parsedState.schema,
+                captureStatus,
+                truncated: Boolean(parsedState.truncated),
+                captureTimedOut: Boolean(parsedState.captureTimedOut),
+                domCaptureError: parsedState.domCaptureError ?? null,
+                availability: parsedState.availability ?? null,
+                omittedFields: Array.isArray(parsedState.omittedFields) ? parsedState.omittedFields.slice(0, 32) : [],
+              });
+            }
+          } catch (error) {
+            manifest.captureDiagnostics.push({
+              path: file.path,
+              bytes: file.size,
+              malformed: true,
+              captureStatus: "malformed",
+              parseError: error.message,
+            });
+          }
         }
       }
     }
@@ -972,6 +1172,7 @@ export async function packDiagnosticEvidence(sourceDir, destDir, expectedIdentit
     let totalPayloadBytes = 0;
     let stopTier1 = false;
     let stopAllPacking = false;
+    let stageSeq = 0;
 
     for (const candidate of sortedObjects) {
       if (stopAllPacking || (candidate.tier === "tier1-triage" && stopTier1)) {
@@ -988,154 +1189,49 @@ export async function packDiagnosticEvidence(sourceDir, destDir, expectedIdentit
       }
 
       const sourceEntry = candidate.entries[0];
-      const stageFile = join(tempStageDir, `${manifest.objects.length}.bin`);
-      const input = createReadStream(join(resolvedSource, sourceEntry.path));
-      const observedHash = createHash("sha256");
-      let observedSize = 0;
-      input.on("data", chunk => {
-        observedHash.update(chunk);
-        observedSize += chunk.length;
-      });
-      const compressedStages = [input];
-      if (candidate.encoding === "gzip") {
-        const gzip = createGzip();
-        input.on("error", err => gzip.destroy(err));
-        compressedStages.push(gzip);
-      }
-      compressedStages.push(createWriteStream(stageFile, { flags: "wx" }));
-      await pipeline(compressedStages);
-
-      if (observedSize !== sourceEntry.size || observedHash.digest("hex") !== sourceEntry.sha256) {
-        throw new Error(`Diagnostic file changed during packing: ${sourceEntry.path}`);
-      }
-      const stagedStat = await lstat(stageFile);
-      const compressedSize = stagedStat.size;
-
-      // Atomic simulation BEFORE touching committed parts to guarantee no half-written object on overflow.
-      const simParts = manifest.parts.map(p => ({ ...p }));
-      let simActive = activePart ? simParts[simParts.length - 1] : null;
-      let simTier1 = tier1Bytes;
-      let simTotal = totalPayloadBytes;
-      let remaining = compressedSize;
-      let budgetFailReason = null;
-
-      const allocateZeroByteSliceIfNeeded = compressedSize === 0;
-      let zeroPlaced = false;
-
-      while (remaining > 0 || (allocateZeroByteSliceIfNeeded && !zeroPlaced)) {
-        if (!simActive || simActive.tier !== candidate.tier || simActive.size >= limits.maxPartBytes) {
-          const nextSlot = simParts.length + 1;
-          if (nextSlot > limits.maxParts) {
-            budgetFailReason = `Payload exceeds maxParts=${limits.maxParts}`;
-            break;
-          }
-          const partName = expectedPartArtifactName(expectedIdentity, candidate.tier, nextSlot);
-          const partFile = `${partName}.bin`;
-          const headerBuf = Buffer.from(
-            JSON.stringify({
-              schema: diagnosticPartHeaderSchema,
-              mode: diagnosticMode,
-              acceptanceEligible: false,
-              part: partName,
-              slot: nextSlot,
-              tier: candidate.tier,
-              identity: headerIdentity,
-            }) + "\n",
-            "utf8",
-          );
-          if (headerBuf.length > maxPartHeaderBytes) {
-            throw new Error(`Part header exceeds ${maxPartHeaderBytes} bytes (${headerBuf.length})`);
-          }
-          if (headerBuf.length >= limits.maxPartBytes) {
-            budgetFailReason = `Part limit (${limits.maxPartBytes}) smaller than part header (${headerBuf.length})`;
-            break;
-          }
-          const newSimPart = {
-            slot: nextSlot,
-            name: partName,
-            file: partFile,
-            tier: candidate.tier,
-            headerBytes: headerBuf.length,
-            size: headerBuf.length,
-          };
-          simParts.push(newSimPart);
-          simActive = newSimPart;
-          simTotal += headerBuf.length;
-          if (candidate.tier === "tier1-triage") simTier1 += headerBuf.length;
-        }
-
-        const availableInPart = limits.maxPartBytes - simActive.size;
-        const take = compressedSize === 0 ? 0 : Math.min(remaining, availableInPart);
-        simActive.size += take;
-        simTotal += take;
-        if (candidate.tier === "tier1-triage") simTier1 += take;
-        remaining -= take;
-        zeroPlaced = true;
-      }
-
-      if (!budgetFailReason) {
-        if (simTier1 > limits.maxTier1PayloadBytes) {
-          budgetFailReason = `Tier-1 payload (${simTier1} B) exceeds maxTier1PayloadBytes (${limits.maxTier1PayloadBytes} B)`;
-        } else if (simTotal > limits.maxTotalPayloadBytes) {
-          budgetFailReason = `Total payload (${simTotal} B) exceeds maxTotalPayloadBytes (${limits.maxTotalPayloadBytes} B)`;
-        } else {
-          const reservedTransport =
-            simTotal +
-            limits.maxFinalIndexBytes +
-            (simParts.length + 1) * limits.maxOuterZipOverheadPerArtifactBytes;
-          if (reservedTransport > limits.maxReservedTransportBytes || reservedTransport >= limits.maxActualZipTotalBytes) {
-            budgetFailReason = `Reserved transport (${reservedTransport} B) exceeds budget (reserved<=${limits.maxReservedTransportBytes} B, actualZip<${limits.maxActualZipTotalBytes} B)`;
-          } else {
-            for (const sp of simParts) {
-              const check = justifyOuterZipOverhead(sp.file, sp.size, {
-                compressionLevel: 0,
-                maxOverheadBytes: limits.maxOuterZipOverheadPerArtifactBytes,
-              });
-              if (!check.justified) {
-                budgetFailReason = check.reason;
-                break;
-              }
-            }
-          }
-        }
-      }
-
-      if (budgetFailReason) {
-        manifest.budgetExceeded = true;
-        manifest.errors.push(
-          `Budget limit reached before packing ${sourceEntry.path} (${candidate.tier}): ${budgetFailReason}`,
-        );
-        for (const entry of candidate.entries) {
-          manifest.omitted.push({
-            path: entry.path,
-            tier: entry.tier,
-            size: entry.size,
-            sha256: entry.sha256,
-            reason: "truncated-budget",
-          });
-        }
-        if (candidate.tier === "tier1-triage") {
-          stopTier1 = true;
-        } else {
-          stopAllPacking = true;
-        }
-        if (simParts.length > limits.maxParts) {
-          stopAllPacking = true;
-        }
-        continue;
-      }
-
-      // Simulation passed: commit staged compressed object bytes into actual part files.
-      const slices = [];
-      let readPos = 0;
-      let zeroWritten = false;
-      const stageHandle = await open(stageFile, "r");
+      const stageFile = join(tempStageDir, `stage-${stageSeq++}.bin`);
       try {
-        while (readPos < compressedSize || (compressedSize === 0 && !zeroWritten)) {
-          if (!activePart || activePart.tier !== candidate.tier || activePart.size >= limits.maxPartBytes) {
-            await closeActivePart();
-            const slot = manifest.parts.length + 1;
-            const partName = expectedPartArtifactName(expectedIdentity, candidate.tier, slot);
+        const input = createReadStream(join(resolvedSource, sourceEntry.path));
+        const observedHash = createHash("sha256");
+        let observedSize = 0;
+        input.on("data", chunk => {
+          observedHash.update(chunk);
+          observedSize += chunk.length;
+        });
+        const compressedStages = [input];
+        if (candidate.encoding === "gzip") {
+          const gzip = createGzip();
+          input.on("error", err => gzip.destroy(err));
+          compressedStages.push(gzip);
+        }
+        compressedStages.push(createWriteStream(stageFile, { flags: "wx" }));
+        await pipeline(compressedStages);
+
+        if (observedSize !== sourceEntry.size || observedHash.digest("hex") !== sourceEntry.sha256) {
+          throw new Error(`Diagnostic file changed during packing: ${sourceEntry.path}`);
+        }
+        const stagedStat = await lstat(stageFile);
+        const compressedSize = stagedStat.size;
+
+        // Atomic simulation BEFORE touching committed parts to guarantee no half-written object on overflow.
+        const simParts = manifest.parts.map(p => ({ ...p }));
+        let simActive = activePart ? simParts[simParts.length - 1] : null;
+        let simTier1 = tier1Bytes;
+        let simTotal = totalPayloadBytes;
+        let remaining = compressedSize;
+        let budgetFailReason = null;
+
+        const allocateZeroByteSliceIfNeeded = compressedSize === 0;
+        let zeroPlaced = false;
+
+        while (remaining > 0 || (allocateZeroByteSliceIfNeeded && !zeroPlaced)) {
+          if (!simActive || simActive.tier !== candidate.tier || simActive.size >= limits.maxPartBytes) {
+            const nextSlot = simParts.length + 1;
+            if (nextSlot > limits.maxParts) {
+              budgetFailReason = `Payload exceeds maxParts=${limits.maxParts}`;
+              break;
+            }
+            const partName = expectedPartArtifactName(expectedIdentity, candidate.tier, nextSlot);
             const partFile = `${partName}.bin`;
             const headerBuf = Buffer.from(
               JSON.stringify({
@@ -1143,80 +1239,190 @@ export async function packDiagnosticEvidence(sourceDir, destDir, expectedIdentit
                 mode: diagnosticMode,
                 acceptanceEligible: false,
                 part: partName,
-                slot,
+                slot: nextSlot,
                 tier: candidate.tier,
                 identity: headerIdentity,
               }) + "\n",
               "utf8",
             );
-            activePart = {
-              slot,
+            if (headerBuf.length > maxPartHeaderBytes) {
+              throw new Error(`Part header exceeds ${maxPartHeaderBytes} bytes (${headerBuf.length})`);
+            }
+            if (headerBuf.length >= limits.maxPartBytes) {
+              budgetFailReason = `Part limit (${limits.maxPartBytes}) smaller than part header (${headerBuf.length})`;
+              break;
+            }
+            const newSimPart = {
+              slot: nextSlot,
               name: partName,
               file: partFile,
               tier: candidate.tier,
               headerBytes: headerBuf.length,
               size: headerBuf.length,
-              sha256: null,
-              uploaded: false,
-              uploadStatus: "not-uploaded",
-              receipt: null,
-              outerZipOverheadUpperBoundBytes: null,
             };
-            activeHandle = await open(join(resolvedDest, partFile), "wx");
-            await activeHandle.write(headerBuf, 0, headerBuf.length, 0);
-            manifest.parts.push(activePart);
-            totalPayloadBytes += headerBuf.length;
-            if (candidate.tier === "tier1-triage") tier1Bytes += headerBuf.length;
-            else tier2Bytes += headerBuf.length;
+            simParts.push(newSimPart);
+            simActive = newSimPart;
+            simTotal += headerBuf.length;
+            if (candidate.tier === "tier1-triage") simTier1 += headerBuf.length;
           }
 
-          if (compressedSize === 0) {
-            slices.push({ part: activePart.name, offset: activePart.size, length: 0 });
-            zeroWritten = true;
-            continue;
-          }
+          const availableInPart = limits.maxPartBytes - simActive.size;
+          const take = compressedSize === 0 ? 0 : Math.min(remaining, availableInPart);
+          simActive.size += take;
+          simTotal += take;
+          if (candidate.tier === "tier1-triage") simTier1 += take;
+          remaining -= take;
+          zeroPlaced = true;
+        }
 
-          const toWrite = Math.min(compressedSize - readPos, limits.maxPartBytes - activePart.size);
-          const sliceOffset = activePart.size;
-          const chunkBuf = Buffer.alloc(Math.min(toWrite, 1024 * 1024));
-          let written = 0;
-          while (written < toWrite) {
-            const stepBytes = Math.min(chunkBuf.length, toWrite - written);
-            const { bytesRead } = await stageHandle.read(chunkBuf, 0, stepBytes, readPos + written);
-            if (bytesRead !== stepBytes) {
-              throw new Error(`Unexpected short read on staged object for ${sourceEntry.path}`);
+        if (!budgetFailReason) {
+          if (simTier1 > limits.maxTier1PayloadBytes) {
+            budgetFailReason = `Tier-1 payload (${simTier1} B) exceeds maxTier1PayloadBytes (${limits.maxTier1PayloadBytes} B)`;
+          } else if (simTotal > limits.maxTotalPayloadBytes) {
+            budgetFailReason = `Total payload (${simTotal} B) exceeds maxTotalPayloadBytes (${limits.maxTotalPayloadBytes} B)`;
+          } else {
+            const reservedTransport =
+              simTotal +
+              limits.maxFinalIndexBytes +
+              (simParts.length + 1) * limits.maxOuterZipOverheadPerArtifactBytes;
+            if (reservedTransport > limits.maxReservedTransportBytes || reservedTransport >= limits.maxActualZipTotalBytes) {
+              budgetFailReason = `Reserved transport (${reservedTransport} B) exceeds budget (reserved<=${limits.maxReservedTransportBytes} B, actualZip<${limits.maxActualZipTotalBytes} B)`;
+            } else {
+              for (const sp of simParts) {
+                const check = justifyOuterZipOverhead(sp.file, sp.size, {
+                  compressionLevel: 0,
+                  maxOverheadBytes: limits.maxOuterZipOverheadPerArtifactBytes,
+                });
+                if (!check.justified) {
+                  budgetFailReason = check.reason;
+                  break;
+                }
+              }
             }
-            await activeHandle.write(chunkBuf, 0, stepBytes, activePart.size);
-            activePart.size += stepBytes;
-            written += stepBytes;
           }
-          slices.push({ part: activePart.name, offset: sliceOffset, length: toWrite });
-          readPos += toWrite;
-          totalPayloadBytes += toWrite;
-          if (candidate.tier === "tier1-triage") tier1Bytes += toWrite;
-          else tier2Bytes += toWrite;
+        }
+
+        if (budgetFailReason) {
+          manifest.budgetExceeded = true;
+          manifest.errors.push(
+            `Budget limit reached before packing ${sourceEntry.path} (${candidate.tier}): ${budgetFailReason}`,
+          );
+          for (const entry of candidate.entries) {
+            manifest.omitted.push({
+              path: entry.path,
+              tier: entry.tier,
+              size: entry.size,
+              sha256: entry.sha256,
+              reason: "truncated-budget",
+            });
+          }
+          if (candidate.tier === "tier1-triage") {
+            stopTier1 = true;
+          } else {
+            stopAllPacking = true;
+          }
+          if (simParts.length > limits.maxParts) {
+            stopAllPacking = true;
+          }
+          continue;
+        }
+
+        // Simulation passed: commit staged compressed object bytes into actual part files.
+        const slices = [];
+        let readPos = 0;
+        let zeroWritten = false;
+        const stageHandle = await open(stageFile, "r");
+        try {
+          while (readPos < compressedSize || (compressedSize === 0 && !zeroWritten)) {
+            if (!activePart || activePart.tier !== candidate.tier || activePart.size >= limits.maxPartBytes) {
+              await closeActivePart();
+              const slot = manifest.parts.length + 1;
+              const partName = expectedPartArtifactName(expectedIdentity, candidate.tier, slot);
+              const partFile = `${partName}.bin`;
+              const headerBuf = Buffer.from(
+                JSON.stringify({
+                  schema: diagnosticPartHeaderSchema,
+                  mode: diagnosticMode,
+                  acceptanceEligible: false,
+                  part: partName,
+                  slot,
+                  tier: candidate.tier,
+                  identity: headerIdentity,
+                }) + "\n",
+                "utf8",
+              );
+              activePart = {
+                slot,
+                name: partName,
+                file: partFile,
+                tier: candidate.tier,
+                headerBytes: headerBuf.length,
+                size: headerBuf.length,
+                sha256: null,
+                uploaded: false,
+                uploadStatus: "not-uploaded",
+                receipt: null,
+                outerZipOverheadUpperBoundBytes: null,
+              };
+              activeHandle = await open(join(resolvedDest, partFile), "wx");
+              await activeHandle.write(headerBuf, 0, headerBuf.length, 0);
+              manifest.parts.push(activePart);
+              totalPayloadBytes += headerBuf.length;
+              if (candidate.tier === "tier1-triage") tier1Bytes += headerBuf.length;
+              else tier2Bytes += headerBuf.length;
+            }
+
+            if (compressedSize === 0) {
+              slices.push({ part: activePart.name, offset: activePart.size, length: 0 });
+              zeroWritten = true;
+              continue;
+            }
+
+            const toWrite = Math.min(compressedSize - readPos, limits.maxPartBytes - activePart.size);
+            const sliceOffset = activePart.size;
+            const chunkBuf = Buffer.alloc(Math.min(toWrite, 1024 * 1024));
+            let written = 0;
+            while (written < toWrite) {
+              const stepBytes = Math.min(chunkBuf.length, toWrite - written);
+              const { bytesRead } = await stageHandle.read(chunkBuf, 0, stepBytes, readPos + written);
+              if (bytesRead !== stepBytes) {
+                throw new Error(`Unexpected short read on staged object for ${sourceEntry.path}`);
+              }
+              await activeHandle.write(chunkBuf, 0, stepBytes, activePart.size);
+              activePart.size += stepBytes;
+              written += stepBytes;
+            }
+            slices.push({ part: activePart.name, offset: sliceOffset, length: toWrite });
+            readPos += toWrite;
+            totalPayloadBytes += toWrite;
+            if (candidate.tier === "tier1-triage") tier1Bytes += toWrite;
+            else tier2Bytes += toWrite;
+          }
+        } finally {
+          await stageHandle.close();
+        }
+
+        manifest.objects.push({
+          id: candidate.id,
+          tier: candidate.tier,
+          sha256: candidate.sha256,
+          size: candidate.size,
+          encoding: candidate.encoding,
+          compressedSize,
+          slices,
+        });
+        for (const entry of candidate.entries) {
+          manifest.entries.push({
+            path: entry.path,
+            tier: entry.tier,
+            sha256: entry.sha256,
+            size: entry.size,
+            object: candidate.id,
+          });
         }
       } finally {
-        await stageHandle.close();
-      }
-
-      manifest.objects.push({
-        id: candidate.id,
-        tier: candidate.tier,
-        sha256: candidate.sha256,
-        size: candidate.size,
-        encoding: candidate.encoding,
-        compressedSize,
-        slices,
-      });
-      for (const entry of candidate.entries) {
-        manifest.entries.push({
-          path: entry.path,
-          tier: entry.tier,
-          sha256: entry.sha256,
-          size: entry.size,
-          object: candidate.id,
-        });
+        // Delete each completed/rejected staged object immediately instead of holding all objects on disk.
+        await rm(stageFile, { force: true }).catch(() => {});
       }
     }
 
@@ -1279,6 +1485,7 @@ export async function packDiagnosticEvidence(sourceDir, destDir, expectedIdentit
     manifest.partial = true;
     manifest.uploadAllowed = false;
     manifest.outcomes.pack = manifest.parts.length > 0 ? "incomplete" : "failed";
+    recomputeManifestTotals(manifest, limits);
   } finally {
     await rm(tempStageDir, { recursive: true, force: true }).catch(() => {});
   }
@@ -1317,45 +1524,313 @@ export function diagnosticEvidenceStatus(manifest) {
   ].join("; ");
 }
 
+async function readPackedEntryBuffer(partsDir, entry, objectMap, partMap) {
+  const object = objectMap.get(entry.object);
+  if (!object || object.sha256 !== entry.sha256 || object.size !== entry.size || object.tier !== entry.tier) {
+    throw new Error(`Invalid object reference for packed entry ${entry.path}`);
+  }
+  async function* sliceStream() {
+    for (const slice of object.slices) {
+      if (slice.length === 0) continue;
+      const partFile = partMap.get(slice.part).file;
+      yield* createReadStream(join(partsDir, partFile), {
+        start: slice.offset,
+        end: slice.offset + slice.length - 1,
+      });
+    }
+  }
+  const chunks = [];
+  let totalBytes = 0;
+  const sha = createHash("sha256");
+  const collector = new Transform({
+    transform(chunk, _encoding, callback) {
+      totalBytes += chunk.length;
+      if (totalBytes > entry.size) {
+        callback(new Error(`Packed entry ${entry.path} exceeds declared size (${entry.size} B)`));
+        return;
+      }
+      sha.update(chunk);
+      chunks.push(chunk);
+      callback();
+    },
+  });
+  const stages = [Readable.from(sliceStream())];
+  if (object.encoding === "gzip") {
+    stages.push(createGunzip());
+  }
+  stages.push(collector);
+  collector.resume();
+  await pipeline(stages);
+  if (totalBytes !== entry.size || sha.digest("hex") !== entry.sha256) {
+    throw new Error(`Packed entry size/SHA-256 mismatch for ${entry.path}`);
+  }
+  return Buffer.concat(chunks);
+}
+
+function assertReportAttachmentListMatches(actualAttachments, summaryAttachments) {
+  if (!Array.isArray(summaryAttachments) || actualAttachments.length !== summaryAttachments.length) {
+    throw new Error(
+      `Manifest reportSummary.reportedAttachments count (${summaryAttachments?.length}) mismatches restored report (${actualAttachments.length})`,
+    );
+  }
+  for (let i = 0; i < actualAttachments.length; i++) {
+    const a = actualAttachments[i];
+    const b = summaryAttachments[i];
+    if (!b || a.path !== b.path || a.name !== b.name || a.contentType !== b.contentType) {
+      throw new Error(`Manifest reportSummary.reportedAttachments[${i}] mismatches restored report (${a.path})`);
+    }
+  }
+}
+
+function assertReportMatchesManifestSummary(reportObj, reportEval, manifest) {
+  const summary = manifest.reportSummary;
+  if (
+    summary.schema !== reportObj.schema ||
+    summary.reportPhase !== reportObj.reportPhase ||
+    summary.verdict !== reportEval.verdict ||
+    summary.testOutcome !== reportEval.testOutcome ||
+    summary.playwrightStatus !== reportObj.playwrightStatus ||
+    summary.refCheck !== reportObj.outcomes.refCheck ||
+    summary.exitStatus !== reportObj.outcomes.exitStatus ||
+    summary.signal !== reportObj.outcomes.signal ||
+    summary.expectedCount !== reportObj.expected.length ||
+    summary.resultCount !== reportObj.results.length
+  ) {
+    throw new Error("Diagnostic report fields mismatch manifest.reportSummary");
+  }
+
+  if (
+    manifest.outcomes.verdict !== reportEval.verdict ||
+    manifest.outcomes.test !== reportEval.testOutcome ||
+    manifest.outcomes.reportPhase !== reportObj.reportPhase ||
+    manifest.outcomes.refCheck !== reportObj.outcomes.refCheck
+  ) {
+    throw new Error("Diagnostic report outcomes mismatch manifest.outcomes");
+  }
+
+  const expectedTestComplete =
+    reportEval.verdict === "diagnostic-passed" &&
+    (manifest.outcomes.browserOutcome === undefined || manifest.outcomes.browserOutcome === "success");
+  if (manifest.testComplete !== expectedTestComplete) {
+    throw new Error(
+      `Diagnostic manifest testComplete (${manifest.testComplete}) contradicts verified report (${expectedTestComplete})`,
+    );
+  }
+}
+
+function verifyReportAndAttachmentClosure({
+  provenanceObj,
+  provenanceSha256,
+  reportObj,
+  reportSha256,
+  manifest,
+  expectedIdentity,
+  entryMap,
+  omittedMap,
+  missingMap,
+  checkAttachmentClosure,
+}) {
+  validateDiagnosticIdentity(provenanceObj, "restored.provenance");
+  assertIdentityMatchesExpected(provenanceObj, expectedIdentity, {
+    requiredExecutionType: expectedIdentity.executionType,
+  });
+  if (manifest.reportSummary.provenanceSha256 !== provenanceSha256) {
+    throw new Error("Diagnostic provenance SHA-256 mismatches manifest.reportSummary.provenanceSha256");
+  }
+
+  assertValidDiagnosticReportShape(reportObj);
+  assertIdentityMatchesExpected(reportObj.identity, expectedIdentity, {
+    requiredExecutionType: expectedIdentity.executionType,
+  });
+  assertIdentityMatchesExpected(reportObj.identity, provenanceObj, {
+    requiredExecutionType: expectedIdentity.executionType,
+  });
+  if (manifest.reportSummary.reportSha256 !== reportSha256) {
+    throw new Error("Diagnostic report SHA-256 mismatches manifest.reportSummary.reportSha256");
+  }
+
+  const reportEval = evaluateDiagnosticReport(reportObj, {
+    expectedIdentity,
+    requiredExecutionType: expectedIdentity.executionType,
+    verifyStoredVerdict: true,
+  });
+
+  assertReportMatchesManifestSummary(reportObj, reportEval, manifest);
+
+  const actualAttachments = [];
+  for (const res of reportObj.results) {
+    for (const att of res.attachments ?? []) {
+      safeDiagnosticPath(att.path, "restored report attachment path");
+      actualAttachments.push({
+        name: att.name,
+        path: att.path,
+        contentType: att.contentType,
+      });
+    }
+  }
+
+  let reportAttachmentClosureVerified = false;
+  if (checkAttachmentClosure) {
+    assertReportAttachmentListMatches(actualAttachments, manifest.reportSummary.reportedAttachments);
+    for (const att of actualAttachments) {
+      if (!entryMap.has(att.path) && !omittedMap.has(att.path) && !missingMap.has(att.path)) {
+        throw new Error(`Reported attachment missing from diagnostic manifest inventory: ${att.path}`);
+      }
+    }
+
+    const tierSpec = resolveTraceTierSpec(manifest.identity.traceTier);
+    const allObserved = [
+      ...manifest.entries.map(e => ({ path: e.path, size: e.size, sha256: e.sha256, declaredTier: e.tier, packed: true })),
+      ...manifest.omitted.map(o => ({ path: o.path, size: o.size, sha256: o.sha256, declaredTier: o.tier, reason: o.reason, packed: false })),
+    ];
+    const reclassified = classifyDiagnosticFiles(
+      allObserved.map(f => ({ path: f.path, size: f.size, sha256: f.sha256 })),
+      reportObj,
+      manifest.identity,
+    );
+    for (let i = 0; i < reclassified.length; i++) {
+      const actualTier = reclassified[i].tier;
+      const item = allObserved[i];
+      if (actualTier !== item.declaredTier) {
+        throw new Error(
+          `Diagnostic tier mismatch for ${item.path}: manifest declares ${item.declaredTier}, classification requires ${actualTier}`,
+        );
+      }
+      if (!item.packed && item.reason === "omitted-by-policy" && tierAllowedByPackPolicy(actualTier, tierSpec.packPolicy)) {
+        throw new Error(
+          `Forbidden omitted-by-policy on required ${actualTier} file: ${item.path}`,
+        );
+      }
+    }
+    reportAttachmentClosureVerified = true;
+  }
+
+  return {
+    report: reportObj,
+    evaluation: reportEval,
+    actualAttachments,
+    reportAttachmentClosureVerified,
+  };
+}
+
 export async function finalizeDiagnosticUploads(
   packDir,
   uploadResults,
   { expectedIdentity, limits: limitOverrides, browserOutcome } = {},
 ) {
+  if (expectedIdentity === undefined) {
+    throw new Error("finalizeDiagnosticUploads requires an explicit expectedIdentity");
+  }
+  validateExpectedIdentity(expectedIdentity);
+
+  if (browserOutcome !== undefined && !allowedStepOutcomes.has(browserOutcome)) {
+    throw new Error(
+      `Invalid browserOutcome: expected one of [${[...allowedStepOutcomes].join(", ")}], got ${String(browserOutcome)}`,
+    );
+  }
+  if (expectedIdentity.executionType === "remote" && browserOutcome === undefined) {
+    throw new Error("Remote diagnostic finalization requires explicit browserOutcome");
+  }
+
+  const callerLimits = resolveEffectiveLimits(limitOverrides);
   const resolvedPack = resolve(packDir);
   const manifestPath = join(resolvedPack, "manifest.json");
-  const rawManifest = await readFile(manifestPath, "utf8");
-  const manifest = JSON.parse(rawManifest);
-
-  if (manifest.schema !== diagnosticEvidenceSchema) {
-    throw new Error(`Unsupported diagnostic manifest schema: ${String(manifest.schema)}`);
+  const indexDigest = await digestRegularFile(manifestPath, "diagnostic manifest");
+  if (indexDigest.size > callerLimits.maxFinalIndexBytes) {
+    throw new Error(
+      `Diagnostic index size (${indexDigest.size}) exceeds caller maxFinalIndexBytes (${callerLimits.maxFinalIndexBytes})`,
+    );
   }
-  validateDiagnosticIdentity(manifest.identity, "manifest.identity");
-  if (expectedIdentity !== undefined) {
-    assertIdentityMatchesExpected(manifest.identity, expectedIdentity, {
-      requiredExecutionType: expectedIdentity.executionType,
+  const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
+
+  const { declaredLimits, effectiveLimits, entryMap, objectMap, partMap, omittedMap, missingMap } =
+    validateManifestShapeAndInventory(manifest, expectedIdentity, {
+      callerLimitOverrides: limitOverrides,
+      allowEmptyPartsOnFailure: true,
+      allowOverflowIndex: true,
     });
-  }
-  if (manifest.indexArtifact?.receiptEmbedded !== false) {
-    throw new Error("Diagnostic manifest cannot self-embed index receipt");
+
+  // Verify every declared part file on disk matches manifest digest/size, header identity, and byte coverage.
+  for (const part of manifest.parts) {
+    const partPath = join(resolvedPack, part.file);
+    const actual = await digestRegularFile(partPath, `packed part ${part.name}`);
+    if (actual.sha256 !== part.sha256 || actual.size !== part.size) {
+      throw new Error(`Corrupt or mismatched on-disk payload part ${part.name}`);
+    }
+    const headerEnd = await verifyPartHeader(partPath, part, expectedIdentity);
+    if (!manifest.indexTruncated || (!manifest.indexOverflow && part.tier === "tier1-triage")) {
+      verifyDeclaredPartSliceCoverage(manifest, part.name, part.size, headerEnd);
+    }
   }
 
-  const limits = resolveEffectiveLimits(limitOverrides ?? manifest.limits);
+  // Re-verify packed provenance and report on disk so tampered manifest verdicts/totals cannot pass finalize.
+  const hasPackedProv = entryMap.has(diagnosticProvenanceFileName);
+  const hasPackedRep = entryMap.has(diagnosticReportFileName);
+  if (manifest.packComplete === true && (!hasPackedProv || !hasPackedRep)) {
+    throw new Error("packComplete manifest is missing packed provenance or report");
+  }
+  if (hasPackedProv && hasPackedRep) {
+    const provEntry = entryMap.get(diagnosticProvenanceFileName);
+    const repEntry = entryMap.get(diagnosticReportFileName);
+    const provBuf = await readPackedEntryBuffer(resolvedPack, provEntry, objectMap, partMap);
+    const repBuf = await readPackedEntryBuffer(resolvedPack, repEntry, objectMap, partMap);
+    const provenanceObj = JSON.parse(provBuf.toString("utf8"));
+    const reportObj = JSON.parse(repBuf.toString("utf8"));
+    verifyReportAndAttachmentClosure({
+      provenanceObj,
+      provenanceSha256: provEntry.sha256,
+      reportObj,
+      reportSha256: repEntry.sha256,
+      manifest,
+      expectedIdentity,
+      entryMap,
+      omittedMap,
+      missingMap,
+      checkAttachmentClosure: !manifest.indexTruncated,
+    });
+  } else if (hasPackedProv || hasPackedRep) {
+    throw new Error("Manifest packs only one of provenance/report without the other");
+  }
+
   if (!isPlainObject(uploadResults)) {
     throw new Error("uploadResults must be a plain object keyed by part_01..part_03");
   }
 
-  const parts = manifest.parts ?? [];
-  if (parts.length > limits.maxParts) {
-    throw new Error(`Manifest part count (${parts.length}) exceeds limits.maxParts (${limits.maxParts})`);
-  }
-
-  // Reject unexpected extra upload slots (e.g., part_04 or an extra succeeded upload for an unused slot).
+  const parts = manifest.parts;
   const expectedSlots = new Set(parts.map((_, idx) => `part_${String(idx + 1).padStart(2, "0")}`));
   for (const [slotKey, stepVal] of Object.entries(uploadResults)) {
-    if (!/^part_\d{2}$/.test(slotKey)) continue;
-    if (!expectedSlots.has(slotKey) && stepVal?.outcome === "success") {
-      throw new Error(`Unexpected uploaded slot beyond manifest parts: ${slotKey}`);
+    const slotMatch = /^part_(\d{2})$/.exec(slotKey);
+    if (slotMatch) {
+      const slotNumber = Number.parseInt(slotMatch[1], 10);
+      if (slotNumber < 1 || slotNumber > remoteProfileLimits.maxParts) {
+        throw new Error(
+          `Unexpected uploaded slot beyond maxParts=${remoteProfileLimits.maxParts}: ${slotKey}`,
+        );
+      }
+      if (!isPlainObject(stepVal)) {
+        throw new Error(`uploadResults[${slotKey}] must be a plain object`);
+      }
+      if (stepVal.outcome !== undefined && !allowedStepOutcomes.has(stepVal.outcome)) {
+        throw new Error(`Invalid upload outcome for ${slotKey}: ${String(stepVal.outcome)}`);
+      }
+      if (!expectedSlots.has(slotKey)) {
+        const hasOutputs = isPlainObject(stepVal.outputs) && Object.keys(stepVal.outputs).length > 0;
+        if (stepVal.outcome !== "skipped" || hasOutputs) {
+          throw new Error(`Unexpected uploaded slot beyond manifest parts: ${slotKey}`);
+        }
+      }
+      continue;
+    }
+    throw new Error(`Invalid upload slot key in uploadResults: ${slotKey}`);
+  }
+
+  if (!manifest.uploadAllowed || manifest.indexOverflow) {
+    for (const [slotKey, stepVal] of Object.entries(uploadResults)) {
+      if (stepVal?.outcome === "success") {
+        throw new Error(
+          `Cannot record successful upload for ${slotKey} when manifest.uploadAllowed is false or indexOverflow is true`,
+        );
+      }
     }
   }
 
@@ -1396,10 +1871,17 @@ export async function finalizeDiagnosticUploads(
   }
 
   if (browserOutcome !== undefined) {
-    manifest.outcomes.browserOutcome = String(browserOutcome);
-    if (browserOutcome !== "success") {
-      if (manifest.testComplete === true || manifest.reportSummary?.verdict === "diagnostic-passed") {
-        manifest.errors.push(`Contradictory browser step outcome: ${String(browserOutcome)}`);
+    manifest.outcomes.browserOutcome = browserOutcome;
+    if (browserOutcome === "success") {
+      if (manifest.reportSummary.verdict !== "diagnostic-passed") {
+        manifest.errors.push(
+          `Contradictory browserOutcome=success for non-passing diagnostic report (${manifest.reportSummary.verdict})`,
+        );
+        manifest.testComplete = false;
+      }
+    } else {
+      if (manifest.testComplete === true || manifest.reportSummary.verdict === "diagnostic-passed") {
+        manifest.errors.push(`Contradictory browser step outcome: ${browserOutcome}`);
       }
       manifest.testComplete = false;
     }
@@ -1412,37 +1894,54 @@ export async function finalizeDiagnosticUploads(
     !manifest.budgetExceeded &&
     !manifest.indexOverflow &&
     !manifest.indexTruncated;
-  manifest.outcomes.upload = allPartsUploaded ? "complete" : parts.some(p => p.uploaded) ? "incomplete" : "failed";
+  manifest.outcomes.upload =
+    parts.length === 0
+      ? "not-run"
+      : allPartsUploaded && !manifest.indexTruncated && !manifest.indexOverflow
+        ? "complete"
+        : parts.some(p => p.uploaded)
+          ? "incomplete"
+          : "failed";
 
-  // Check reserved transport total again after finalization.
+  // Check reserved transport bounds against effective reconciled limits after finalization.
   const payloadBytes = parts.reduce((sum, p) => sum + p.size, 0);
-  const reservedTransport =
-    payloadBytes +
-    limits.maxFinalIndexBytes +
-    (parts.length + 1) * limits.maxOuterZipOverheadPerArtifactBytes;
-  if (reservedTransport > limits.maxReservedTransportBytes || reservedTransport >= limits.maxActualZipTotalBytes) {
-    manifest.budgetExceeded = true;
-    manifest.uploadComplete = false;
-    manifest.errors.push(`Post-finalize reserved transport (${reservedTransport} B) exceeds limit`);
+  for (const activeLim of [declaredLimits, effectiveLimits]) {
+    const reservedTransport =
+      payloadBytes +
+      activeLim.maxFinalIndexBytes +
+      (parts.length + 1) * activeLim.maxOuterZipOverheadPerArtifactBytes;
+    if (reservedTransport > activeLim.maxReservedTransportBytes || reservedTransport >= activeLim.maxActualZipTotalBytes) {
+      manifest.budgetExceeded = true;
+      manifest.uploadComplete = false;
+      manifest.errors.push(`Post-finalize reserved transport (${reservedTransport} B) exceeds limit`);
+      break;
+    }
   }
+
+  manifest.partial =
+    manifest.omitted.length > 0 ||
+    manifest.missing.length > 0 ||
+    !manifest.packComplete ||
+    !manifest.uploadComplete ||
+    manifest.budgetExceeded ||
+    manifest.indexTruncated ||
+    manifest.indexOverflow;
 
   // Re-check final index size AFTER receipts & error lines are added (without extra headroom now).
-  const indexMeta = await saveBoundedDiagnosticIndex(resolvedPack, manifest, limits, {
+  const indexMeta = await saveBoundedDiagnosticIndex(resolvedPack, manifest, effectiveLimits, {
     reserveReceiptHeadroom: false,
   });
-
-  if (indexMeta.truncated || indexMeta.overflow) {
-    manifest.uploadComplete = false;
-    manifest.outcomes.upload = allPartsUploaded ? "incomplete" : manifest.outcomes.upload;
-  }
 
   const ok =
     manifest.testComplete === true &&
     manifest.packComplete === true &&
     manifest.uploadComplete === true &&
+    manifest.uploadAllowed === true &&
     !manifest.budgetExceeded &&
     !manifest.indexTruncated &&
     !manifest.indexOverflow &&
+    manifest.missing.length === 0 &&
+    !manifest.omitted.some(o => o.reason !== "omitted-by-policy") &&
     manifest.errors.length === 0;
 
   return {
@@ -1500,7 +1999,37 @@ function validateApiArtifacts(apiMetadata, expectedIdentity) {
   return { byId, byName };
 }
 
-function validateManifestShapeAndInventory(manifest, expectedIdentity, limits) {
+function verifyDeclaredPartSliceCoverage(manifest, partName, partSize, headerEnd) {
+  const allPartSlices = [];
+  for (const obj of manifest.objects) {
+    for (const sl of obj.slices ?? []) {
+      if (sl.part === partName) allPartSlices.push(sl);
+    }
+  }
+  if (allPartSlices.length === 0) {
+    throw new Error(`Unreferenced declared part in manifest (no object slices): ${partName}`);
+  }
+  const sortedAll = [...allPartSlices].sort((a, b) => a.offset - b.offset);
+  let fullCursor = headerEnd;
+  for (const slice of sortedAll) {
+    if (slice.offset < fullCursor) {
+      throw new Error(`Overlapping payload byte ranges in ${partName}`);
+    }
+    if (slice.offset !== fullCursor) {
+      throw new Error(`Gap/unreferenced payload bytes in ${partName} at offset ${fullCursor}..${slice.offset}`);
+    }
+    fullCursor = slice.offset + slice.length;
+  }
+  if (fullCursor !== partSize) {
+    throw new Error(`Unreferenced trailing payload bytes in ${partName}: ${fullCursor} != ${partSize}`);
+  }
+}
+
+function validateManifestShapeAndInventory(
+  manifest,
+  expectedIdentity,
+  { callerLimitOverrides, allowEmptyPartsOnFailure = false, allowOverflowIndex = false } = {},
+) {
   if (!isPlainObject(manifest)) {
     throw new Error("Diagnostic manifest must be a plain object");
   }
@@ -1510,7 +2039,7 @@ function validateManifestShapeAndInventory(manifest, expectedIdentity, limits) {
   if (manifest.mode !== diagnosticMode) {
     throw new Error(`Diagnostic manifest mode must equal ${diagnosticMode}`);
   }
-  if (manifest.acceptanceEligible !== false) {
+  if (manifest.acceptanceEligible !== false || manifest.notAcceptanceReason !== notAcceptanceReason) {
     throw new Error("Diagnostic manifest acceptanceEligible must strictly be false");
   }
   validateDiagnosticIdentity(manifest.identity, "manifest.identity");
@@ -1523,31 +2052,169 @@ function validateManifestShapeAndInventory(manifest, expectedIdentity, limits) {
       `Diagnostic manifest traceTier/policy (${String(manifest.traceTier)}/${String(manifest.policy)}) mismatch identity (${tierSpec.traceTier}/${tierSpec.packPolicy})`,
     );
   }
+
+  const { declaredLimits, effectiveLimits } = reconcileDiagnosticLimits(manifest.limits, callerLimitOverrides);
+
+  for (const flagKey of [
+    "packComplete",
+    "testComplete",
+    "uploadComplete",
+    "uploadAllowed",
+    "partial",
+    "budgetExceeded",
+    "indexTruncated",
+    "indexOverflow",
+    "truncatedInventoryOmitted",
+  ]) {
+    if (typeof manifest[flagKey] !== "boolean") {
+      throw new Error(`Diagnostic manifest missing boolean flag: ${flagKey}`);
+    }
+  }
+  if (!Array.isArray(manifest.errors) || manifest.errors.some(e => typeof e !== "string")) {
+    throw new Error("Diagnostic manifest.errors must be an array of strings");
+  }
+
+  const indexOh = justifyOuterZipOverhead("manifest.json", declaredLimits.maxFinalIndexBytes, {
+    compressionLevel: 0,
+    maxOverheadBytes: effectiveLimits.maxOuterZipOverheadPerArtifactBytes,
+  });
+  if (!indexOh.justified) {
+    throw new Error(indexOh.reason ?? "Cannot justify outer ZIP overhead for manifest.json");
+  }
   if (
     !isPlainObject(manifest.indexArtifact) ||
     manifest.indexArtifact.receiptEmbedded !== false ||
     Object.hasOwn(manifest.indexArtifact, "receipt") ||
     manifest.indexArtifact.name !== expectedIndexArtifactName(expectedIdentity) ||
-    manifest.indexArtifact.file !== "manifest.json"
+    manifest.indexArtifact.file !== "manifest.json" ||
+    manifest.indexArtifact.retentionDays !== effectiveLimits.retentionDays
   ) {
     throw new Error("Diagnostic manifest indexArtifact metadata invalid or self-embeds receipt");
   }
+
+  const summary = manifest.reportSummary;
   if (
-    !isPlainObject(manifest.reportSummary) ||
-    manifest.reportSummary.schema !== diagnosticReportSchema ||
-    typeof manifest.reportSummary.provenanceSha256 !== "string" ||
-    !sha256Pattern.test(manifest.reportSummary.provenanceSha256) ||
-    typeof manifest.reportSummary.reportSha256 !== "string" ||
-    !sha256Pattern.test(manifest.reportSummary.reportSha256)
+    !isPlainObject(summary) ||
+    summary.schema !== diagnosticReportSchema ||
+    typeof summary.reportPhase !== "string" ||
+    !reportPhases.has(summary.reportPhase) ||
+    typeof summary.verdict !== "string" ||
+    !diagnosticVerdicts.has(summary.verdict) ||
+    typeof summary.testOutcome !== "string" ||
+    !testOutcomes.has(summary.testOutcome) ||
+    typeof summary.playwrightStatus !== "string" ||
+    !playwrightStatuses.has(summary.playwrightStatus) ||
+    typeof summary.refCheck !== "string" ||
+    !refCheckOutcomes.has(summary.refCheck) ||
+    (summary.exitStatus !== null && (!Number.isSafeInteger(summary.exitStatus) || summary.exitStatus < 0)) ||
+    (summary.signal !== null && (typeof summary.signal !== "string" || !signalPattern.test(summary.signal))) ||
+    typeof summary.provenanceSha256 !== "string" ||
+    !sha256Pattern.test(summary.provenanceSha256) ||
+    typeof summary.reportSha256 !== "string" ||
+    !sha256Pattern.test(summary.reportSha256) ||
+    !Number.isSafeInteger(summary.expectedCount) ||
+    summary.expectedCount < 0 ||
+    !Number.isSafeInteger(summary.resultCount) ||
+    summary.resultCount < 0 ||
+    summary.attachmentScope !== "path-backed-only" ||
+    !Array.isArray(summary.reportedAttachments)
   ) {
-    throw new Error("Diagnostic manifest reportSummary missing required verification metadata");
+    throw new Error("Diagnostic manifest reportSummary missing or malformed verification metadata");
+  }
+  for (let i = 0; i < summary.reportedAttachments.length; i++) {
+    const att = summary.reportedAttachments[i];
+    if (
+      !isPlainObject(att) ||
+      typeof att.name !== "string" ||
+      typeof att.contentType !== "string" ||
+      typeof att.path !== "string"
+    ) {
+      throw new Error(`Invalid manifest.reportSummary.reportedAttachments[${i}]`);
+    }
+    safeDiagnosticPath(att.path, `reportSummary.reportedAttachments[${i}].path`);
+  }
+
+  const outcomes = manifest.outcomes;
+  if (
+    !isPlainObject(outcomes) ||
+    typeof outcomes.test !== "string" ||
+    !testOutcomes.has(outcomes.test) ||
+    typeof outcomes.verdict !== "string" ||
+    !diagnosticVerdicts.has(outcomes.verdict) ||
+    typeof outcomes.reportPhase !== "string" ||
+    !reportPhases.has(outcomes.reportPhase) ||
+    typeof outcomes.refCheck !== "string" ||
+    !refCheckOutcomes.has(outcomes.refCheck) ||
+    typeof outcomes.pack !== "string" ||
+    !packOutcomes.has(outcomes.pack) ||
+    typeof outcomes.upload !== "string" ||
+    !uploadOutcomes.has(outcomes.upload) ||
+    (outcomes.browserOutcome !== undefined &&
+      (typeof outcomes.browserOutcome !== "string" || !allowedStepOutcomes.has(outcomes.browserOutcome)))
+  ) {
+    throw new Error("Diagnostic manifest.outcomes invalid or missing typed fields");
+  }
+  if (
+    outcomes.verdict !== summary.verdict ||
+    outcomes.test !== summary.testOutcome ||
+    outcomes.reportPhase !== summary.reportPhase ||
+    outcomes.refCheck !== summary.refCheck
+  ) {
+    throw new Error("Diagnostic manifest.outcomes contradicts manifest.reportSummary");
+  }
+  const derivedTestComplete =
+    summary.verdict === "diagnostic-passed" &&
+    (outcomes.browserOutcome === undefined || outcomes.browserOutcome === "success");
+  if (manifest.testComplete !== derivedTestComplete) {
+    throw new Error(
+      `Diagnostic manifest testComplete (${manifest.testComplete}) contradicts outcomes/verdict (${derivedTestComplete})`,
+    );
   }
 
   if (!Array.isArray(manifest.entries) || !Array.isArray(manifest.objects) || !Array.isArray(manifest.parts)) {
     throw new Error("Diagnostic manifest missing entries, objects, or parts arrays");
   }
-  if (manifest.parts.length === 0 || manifest.parts.length > limits.maxParts) {
-    throw new Error(`Diagnostic manifest part count (${manifest.parts.length}) invalid (1..${limits.maxParts})`);
+  if (!Array.isArray(manifest.omitted) || !Array.isArray(manifest.missing)) {
+    throw new Error("Diagnostic manifest missing omitted or missing arrays");
+  }
+
+  if (manifest.indexOverflow) {
+    if (!allowOverflowIndex) {
+      throw new Error("Cannot restore from an overflowed diagnostic index (inventory omitted)");
+    }
+    if (
+      manifest.packComplete !== false ||
+      manifest.uploadComplete !== false ||
+      manifest.uploadAllowed !== false ||
+      manifest.indexTruncated !== true ||
+      manifest.budgetExceeded !== true ||
+      manifest.partial !== true ||
+      manifest.entries.length !== 0 ||
+      manifest.objects.length !== 0
+    ) {
+      throw new Error("Diagnostic manifest indexOverflow state has inconsistent flags or non-empty inventory");
+    }
+  }
+  if (manifest.indexTruncated) {
+    if (
+      manifest.packComplete !== false ||
+      manifest.uploadComplete !== false ||
+      manifest.budgetExceeded !== true ||
+      manifest.partial !== true ||
+      manifest.truncatedInventoryOmitted !== true
+    ) {
+      throw new Error("Diagnostic manifest indexTruncated state has inconsistent flags");
+    }
+  }
+
+  if (manifest.parts.length === 0) {
+    if (!allowEmptyPartsOnFailure || manifest.packComplete || manifest.uploadAllowed || manifest.uploadComplete) {
+      throw new Error(`Diagnostic manifest part count (${manifest.parts.length}) invalid`);
+    }
+  } else if (manifest.parts.length > effectiveLimits.maxParts) {
+    throw new Error(
+      `Diagnostic manifest part count (${manifest.parts.length}) exceeds effective maxParts (${effectiveLimits.maxParts})`,
+    );
   }
 
   const entryMap = new Map();
@@ -1594,10 +2261,30 @@ function validateManifestShapeAndInventory(manifest, expectedIdentity, limits) {
     if (object.encoding !== "gzip" && object.encoding !== "identity") {
       throw new Error(`Invalid object encoding: ${String(object.encoding)}`);
     }
+    if (!Number.isSafeInteger(object.compressedSize) || object.compressedSize < 0) {
+      throw new Error(`Invalid object compressedSize: ${object.id}`);
+    }
+    if (object.encoding === "identity" && object.compressedSize !== object.size) {
+      throw new Error(`Identity object compressedSize (${object.compressedSize}) != size (${object.size}): ${object.id}`);
+    }
     if (!Array.isArray(object.slices) || object.slices.length === 0) {
       throw new Error(`Object missing slices: ${object.id}`);
     }
     objectMap.set(object.id, object);
+  }
+
+  const referencedObjectIds = new Set();
+  for (const entry of manifest.entries) {
+    const object = objectMap.get(entry.object);
+    if (!object || object.sha256 !== entry.sha256 || object.size !== entry.size || object.tier !== entry.tier) {
+      throw new Error(`Invalid or missing object reference for entry ${entry.path}: ${entry.object}`);
+    }
+    referencedObjectIds.add(object.id);
+  }
+  for (const objectId of objectMap.keys()) {
+    if (!referencedObjectIds.has(objectId)) {
+      throw new Error(`Orphan object in manifest not referenced by any entry: ${objectId}`);
+    }
   }
 
   const partMap = new Map();
@@ -1628,13 +2315,31 @@ function validateManifestShapeAndInventory(manifest, expectedIdentity, limits) {
     if (typeof part.sha256 !== "string" || !sha256Pattern.test(part.sha256)) {
       throw new Error(`Invalid part sha256 for ${name}`);
     }
-    if (!Number.isSafeInteger(part.size) || part.size <= 0 || part.size > limits.maxTotalPayloadBytes) {
-      throw new Error(`Invalid part size for ${name}: ${String(part.size)}`);
+    if (!Number.isSafeInteger(part.size) || part.size <= 0 || part.size > effectiveLimits.maxPartBytes) {
+      throw new Error(`Invalid part size for ${name}: ${String(part.size)} (maxPartBytes=${effectiveLimits.maxPartBytes})`);
     }
-    if (!Number.isSafeInteger(part.headerBytes) || part.headerBytes <= 0 || part.headerBytes > maxPartHeaderBytes) {
+    if (!Number.isSafeInteger(part.headerBytes) || part.headerBytes <= 0 || part.headerBytes > maxPartHeaderBytes || part.headerBytes > part.size) {
       throw new Error(`Invalid part headerBytes for ${name}`);
     }
+    const recomputedOh = justifyOuterZipOverhead(file, part.size, {
+      compressionLevel: 0,
+      maxOverheadBytes: effectiveLimits.maxOuterZipOverheadPerArtifactBytes,
+    });
+    if (!recomputedOh.justified) {
+      throw new Error(recomputedOh.reason ?? `Cannot justify outer ZIP overhead for ${file}`);
+    }
+    if (part.outerZipOverheadUpperBoundBytes !== recomputedOh.upperBoundBytes) {
+      throw new Error(
+        `Part outerZipOverheadUpperBoundBytes (${String(part.outerZipOverheadUpperBoundBytes)}) mismatches recomputed APPNOTE bound (${recomputedOh.upperBoundBytes}) for ${name}`,
+      );
+    }
+    if (typeof part.uploaded !== "boolean") {
+      throw new Error(`Part uploaded flag must be boolean for ${name}`);
+    }
     if (part.uploaded === true) {
+      if (part.uploadStatus !== "uploaded") {
+        throw new Error(`Part uploadStatus must be 'uploaded' when uploaded=true for ${name}`);
+      }
       const rid = part.receipt?.artifactId;
       const rdig = part.receipt?.digest;
       if (typeof rid !== "string" || !positiveIntStringPattern.test(rid) || typeof rdig !== "string" || !sha256Pattern.test(rdig)) {
@@ -1644,24 +2349,186 @@ function validateManifestShapeAndInventory(manifest, expectedIdentity, limits) {
         throw new Error(`Duplicate upload receipt artifactId: ${rid}`);
       }
       seenReceiptIds.add(rid);
+    } else if (part.receipt !== null && part.receipt !== undefined) {
+      throw new Error(`Unuploaded part ${name} cannot carry a receipt`);
     }
     seenSlots.add(part.slot);
     seenFiles.add(file);
-    partMap.set(name, part);
+    partMap.set(name, { ...part, recomputedOverheadUpperBoundBytes: recomputedOh.upperBoundBytes });
+  }
+
+  // Validate object <-> part slices, compressedSize = sum(slices), and complete contiguous coverage of all declared parts.
+  for (const object of manifest.objects) {
+    let sliceTotal = 0;
+    for (const slice of object.slices) {
+      if (!isPlainObject(slice) || typeof slice.part !== "string") {
+        throw new Error(`Invalid slice in object ${object.id}`);
+      }
+      const part = partMap.get(slice.part);
+      if (!part || part.tier !== object.tier) {
+        throw new Error(`Missing or mismatched tier part ${slice.part} for object ${object.id}`);
+      }
+      if (
+        !Number.isSafeInteger(slice.offset) ||
+        slice.offset < part.headerBytes ||
+        !Number.isSafeInteger(slice.length) ||
+        slice.length < 0 ||
+        slice.offset + slice.length > part.size
+      ) {
+        throw new Error(`Slice bounds out of range in ${part.name} for object ${object.id}`);
+      }
+      sliceTotal += slice.length;
+    }
+    if (sliceTotal !== object.compressedSize) {
+      throw new Error(
+        `Object compressedSize (${object.compressedSize}) does not equal sum of slice lengths (${sliceTotal}) for ${object.id}`,
+      );
+    }
+  }
+  for (const part of manifest.parts) {
+    if (!manifest.indexTruncated || (!manifest.indexOverflow && part.tier === "tier1-triage")) {
+      verifyDeclaredPartSliceCoverage(manifest, part.name, part.size, part.headerBytes);
+    }
+  }
+
+  const omittedMap = new Map();
+  for (let i = 0; i < manifest.omitted.length; i++) {
+    const om = manifest.omitted[i];
+    if (!isPlainObject(om)) throw new Error(`Invalid manifest.omitted[${i}]`);
+    safeDiagnosticPath(om.path, `manifest.omitted[${i}].path`);
+    if (entryMap.has(om.path)) throw new Error(`Path appears in both entries and omitted: ${om.path}`);
+    if (omittedMap.has(om.path)) throw new Error(`Duplicate omitted path: ${om.path}`);
+    if (!tierOrder.includes(om.tier)) throw new Error(`Invalid omitted tier for ${om.path}: ${String(om.tier)}`);
+    if (!Number.isSafeInteger(om.size) || om.size < 0) throw new Error(`Invalid omitted size for ${om.path}`);
+    if (typeof om.sha256 !== "string" || !sha256Pattern.test(om.sha256)) {
+      throw new Error(`Invalid omitted sha256 for ${om.path}`);
+    }
+    if (om.reason === "omitted-by-policy") {
+      if (tierAllowedByPackPolicy(om.tier, tierSpec.packPolicy)) {
+        throw new Error(`Forbidden omitted-by-policy for allowed tier ${om.tier}: ${om.path}`);
+      }
+    } else if (om.reason === "truncated-budget") {
+      if (!tierAllowedByPackPolicy(om.tier, tierSpec.packPolicy) || !manifest.budgetExceeded || manifest.packComplete) {
+        throw new Error(`Invalid truncated-budget omission metadata for ${om.path}`);
+      }
+    } else {
+      throw new Error(`Invalid omission reason for ${om.path}: ${String(om.reason)}`);
+    }
+    omittedMap.set(om.path, om);
+  }
+
+  const missingMap = new Map();
+  for (let i = 0; i < manifest.missing.length; i++) {
+    const miss = manifest.missing[i];
+    if (!isPlainObject(miss)) throw new Error(`Invalid manifest.missing[${i}]`);
+    safeDiagnosticPath(miss.path, `manifest.missing[${i}].path`);
+    if (entryMap.has(miss.path) || omittedMap.has(miss.path) || missingMap.has(miss.path)) {
+      throw new Error(`Duplicate or conflicting missing path: ${miss.path}`);
+    }
+    if (miss.reason !== "missing-on-disk") {
+      throw new Error(`Invalid missing reason for ${miss.path}: ${String(miss.reason)}`);
+    }
+    missingMap.set(miss.path, miss);
+  }
+
+  if (!manifest.indexTruncated) {
+    for (const att of summary.reportedAttachments) {
+      if (!entryMap.has(att.path) && !omittedMap.has(att.path) && !missingMap.has(att.path)) {
+        throw new Error(`Reported attachment missing from manifest inventory closure: ${att.path}`);
+      }
+    }
   }
 
   const tier1PartBytes = manifest.parts
     .filter(p => p.tier === "tier1-triage")
     .reduce((sum, p) => sum + p.size, 0);
-  const totalPartBytes = manifest.parts.reduce((sum, p) => sum + p.size, 0);
-  if (tier1PartBytes > limits.maxTier1PayloadBytes) {
-    throw new Error(`Manifest Tier-1 parts (${tier1PartBytes} B) exceed limit (${limits.maxTier1PayloadBytes} B)`);
+  const tier2PartBytes = manifest.parts
+    .filter(p => p.tier === "tier2-bounded-trace")
+    .reduce((sum, p) => sum + p.size, 0);
+  const totalPartBytes = tier1PartBytes + tier2PartBytes;
+  if (tier1PartBytes > effectiveLimits.maxTier1PayloadBytes) {
+    throw new Error(`Manifest Tier-1 parts (${tier1PartBytes} B) exceed limit (${effectiveLimits.maxTier1PayloadBytes} B)`);
   }
-  if (totalPartBytes > limits.maxTotalPayloadBytes) {
-    throw new Error(`Manifest total parts (${totalPartBytes} B) exceed limit (${limits.maxTotalPayloadBytes} B)`);
+  if (totalPartBytes > effectiveLimits.maxTotalPayloadBytes) {
+    throw new Error(`Manifest total parts (${totalPartBytes} B) exceed limit (${effectiveLimits.maxTotalPayloadBytes} B)`);
   }
 
-  return { entryMap, objectMap, partMap };
+  // Validate manifest.totals against actual recomputed inventory and declared limits.
+  const totals = manifest.totals;
+  if (!isPlainObject(totals)) throw new Error("Diagnostic manifest missing totals object");
+  const expectedPackedOriginalBytes = manifest.entries.reduce((s, e) => s + e.size, 0);
+  const expectedOmittedBytes = manifest.omitted.reduce((s, o) => s + o.size, 0);
+  const expectedReservedOverhead = (manifest.parts.length + 1) * declaredLimits.maxOuterZipOverheadPerArtifactBytes;
+  const expectedReservedTransport = totalPartBytes + declaredLimits.maxFinalIndexBytes + expectedReservedOverhead;
+  if (
+    totals.packedFiles !== manifest.entries.length ||
+    totals.uniquePackedFiles !== manifest.objects.length ||
+    totals.packedOriginalBytes !== expectedPackedOriginalBytes ||
+    totals.tier1PayloadBytes !== tier1PartBytes ||
+    totals.tier2PayloadBytes !== tier2PartBytes ||
+    totals.payloadBytes !== totalPartBytes ||
+    totals.omittedFiles !== manifest.omitted.length ||
+    totals.missingFiles !== manifest.missing.length ||
+    totals.reservedFinalIndexBytes !== declaredLimits.maxFinalIndexBytes ||
+    totals.reservedOuterZipOverheadBytes !== expectedReservedOverhead ||
+    totals.reservedTransportBytes !== expectedReservedTransport ||
+    totals.maxActualZipTotalBytes !== declaredLimits.maxActualZipTotalBytes ||
+    !Number.isSafeInteger(totals.observedFiles) ||
+    !Number.isSafeInteger(totals.observedBytes)
+  ) {
+    throw new Error("Diagnostic manifest.totals mismatch recomputed inventory or limits");
+  }
+  if (!manifest.indexTruncated) {
+    if (
+      totals.observedFiles !== manifest.entries.length + manifest.omitted.length ||
+      totals.observedBytes !== expectedPackedOriginalBytes + expectedOmittedBytes
+    ) {
+      throw new Error("Diagnostic manifest.totals observed counts mismatch entries + omitted");
+    }
+  } else if (
+    totals.observedFiles < manifest.entries.length + manifest.omitted.length ||
+    totals.observedBytes < expectedPackedOriginalBytes + expectedOmittedBytes
+  ) {
+    throw new Error("Diagnostic manifest.totals observed counts smaller than packed + omitted");
+  }
+
+  // Enforce effective reconciled reservation bounds whenever pack/upload claims readiness.
+  const effectiveReservedOverhead = (manifest.parts.length + 1) * effectiveLimits.maxOuterZipOverheadPerArtifactBytes;
+  const effectiveReservedTransport = totalPartBytes + effectiveLimits.maxFinalIndexBytes + effectiveReservedOverhead;
+  if (manifest.packComplete || manifest.uploadAllowed || manifest.uploadComplete) {
+    if (
+      effectiveReservedTransport > effectiveLimits.maxReservedTransportBytes ||
+      effectiveReservedTransport >= effectiveLimits.maxActualZipTotalBytes
+    ) {
+      throw new Error(
+        `Manifest reserved transport (${effectiveReservedTransport} B) violates effective limits (reserved<=${effectiveLimits.maxReservedTransportBytes}, actual<${effectiveLimits.maxActualZipTotalBytes})`,
+      );
+    }
+  }
+  if (manifest.packComplete) {
+    if (
+      manifest.parts.length === 0 ||
+      manifest.budgetExceeded ||
+      manifest.missing.length > 0 ||
+      manifest.omitted.some(o => o.reason !== "omitted-by-policy") ||
+      manifest.outcomes.pack !== "complete" ||
+      (!manifest.uploadComplete && manifest.outcomes.upload === "not-run" && manifest.errors.length > 0)
+    ) {
+      throw new Error("Diagnostic manifest claims packComplete=true despite incomplete/error state");
+    }
+  }
+  if (manifest.uploadComplete) {
+    if (
+      !manifest.packComplete ||
+      !manifest.parts.every(p => p.uploaded === true) ||
+      manifest.outcomes.upload !== "complete" ||
+      manifest.errors.length > 0
+    ) {
+      throw new Error("Diagnostic manifest claims uploadComplete=true despite incomplete pack or part upload");
+    }
+  }
+
+  return { declaredLimits, effectiveLimits, entryMap, objectMap, partMap, omittedMap, missingMap };
 }
 
 async function verifyPartHeader(partPath, part, expectedIdentity) {
@@ -1717,7 +2584,7 @@ export async function restoreDiagnosticEvidence({
   allowLocalUnuploaded = false,
   limits: limitOverrides,
 }) {
-  const limits = resolveEffectiveLimits(limitOverrides);
+  const callerLimits = resolveEffectiveLimits(limitOverrides);
   validateExpectedIdentity(expectedIdentity);
 
   const isRemote = expectedIdentity.executionType === "remote";
@@ -1791,11 +2658,19 @@ export async function restoreDiagnosticEvidence({
         );
       }
 
+      const initialIndexOh = justifyOuterZipOverhead("manifest.json", callerLimits.maxFinalIndexBytes, {
+        compressionLevel: 0,
+        maxOverheadBytes: callerLimits.maxOuterZipOverheadPerArtifactBytes,
+      });
+      if (!initialIndexOh.justified) {
+        throw new Error(initialIndexOh.reason ?? "Cannot justify index ZIP overhead");
+      }
+
       const extractedManifestPath = join(tempExtractDir, "manifest.json");
       const indexZipRes = await verifyAndExtractSingleFileZip(resolvedIndexZip, extractedManifestPath, {
         expectedFileName: "manifest.json",
-        maxZipBytes: limits.maxFinalIndexBytes + limits.maxOuterZipOverheadPerArtifactBytes,
-        maxUncompressedBytes: limits.maxFinalIndexBytes,
+        maxZipBytes: callerLimits.maxFinalIndexBytes + initialIndexOh.upperBoundBytes,
+        maxUncompressedBytes: callerLimits.maxFinalIndexBytes,
       });
 
       zipVerification.indexZip = {
@@ -1803,6 +2678,7 @@ export async function restoreDiagnosticEvidence({
         name: apiIndex.name,
         zipSize: indexZipRes.zipSize,
         zipSha256: indexZipRes.zipSha256,
+        uncompressedSize: indexZipRes.uncompressedSize,
         entryCrc32: indexZipRes.crc32,
         fullCrcVerified: true,
       };
@@ -1818,15 +2694,37 @@ export async function restoreDiagnosticEvidence({
     }
 
     const indexDigest = await digestRegularFile(workingIndexPath, "diagnostic index");
-    if (indexDigest.size > limits.maxFinalIndexBytes) {
-      throw new Error(`Diagnostic index size (${indexDigest.size}) exceeds limit (${limits.maxFinalIndexBytes})`);
+    if (indexDigest.size > callerLimits.maxFinalIndexBytes) {
+      throw new Error(`Diagnostic index size (${indexDigest.size}) exceeds limit (${callerLimits.maxFinalIndexBytes})`);
     }
     const manifest = JSON.parse(await readFile(workingIndexPath, "utf8"));
-    if (manifest.indexOverflow) {
-      throw new Error("Cannot restore from an overflowed diagnostic index (inventory omitted)");
-    }
+    const { effectiveLimits, entryMap, objectMap, partMap, omittedMap, missingMap } =
+      validateManifestShapeAndInventory(manifest, expectedIdentity, {
+        callerLimitOverrides: limitOverrides,
+        allowEmptyPartsOnFailure: false,
+        allowOverflowIndex: false,
+      });
 
-    const { entryMap, objectMap, partMap } = validateManifestShapeAndInventory(manifest, expectedIdentity, limits);
+    if (indexDigest.size > effectiveLimits.maxFinalIndexBytes) {
+      throw new Error(
+        `Diagnostic index size (${indexDigest.size}) exceeds effective maxFinalIndexBytes (${effectiveLimits.maxFinalIndexBytes})`,
+      );
+    }
+    if (zipVerification.indexZip) {
+      const reconciledIndexOh = justifyOuterZipOverhead("manifest.json", effectiveLimits.maxFinalIndexBytes, {
+        compressionLevel: 0,
+        maxOverheadBytes: effectiveLimits.maxOuterZipOverheadPerArtifactBytes,
+      });
+      if (!reconciledIndexOh.justified) {
+        throw new Error(reconciledIndexOh.reason ?? "Cannot justify reconciled index ZIP overhead");
+      }
+      const maxIndexZipBytes = indexDigest.size + reconciledIndexOh.upperBoundBytes;
+      if (zipVerification.indexZip.zipSize > maxIndexZipBytes) {
+        throw new Error(
+          `Index ZIP size (${zipVerification.indexZip.zipSize}) exceeds recomputed APPNOTE bound (${maxIndexZipBytes})`,
+        );
+      }
+    }
 
     const isSubsetRestore = paths.length > 0 || tiers.length > 0;
     if (!isSubsetRestore) {
@@ -1835,9 +2733,9 @@ export async function restoreDiagnosticEvidence({
         (!allowLocalUnuploaded && manifest.uploadComplete !== true) ||
         manifest.budgetExceeded ||
         manifest.indexTruncated ||
-        (manifest.missing?.length ?? 0) > 0 ||
-        (manifest.errors?.length ?? 0) > 0 ||
-        (manifest.omitted ?? []).some(o => o.reason !== "omitted-by-policy")
+        manifest.missing.length > 0 ||
+        manifest.errors.length > 0 ||
+        manifest.omitted.some(o => o.reason !== "omitted-by-policy")
       ) {
         throw new Error("Full diagnostic bundle restore rejected: pack or upload is incomplete or has errors/budget omissions");
       }
@@ -1857,12 +2755,12 @@ export async function restoreDiagnosticEvidence({
       });
     } else if (tiers.length > 0) {
       const selectedTierSet = new Set(tiers);
-      for (const o of manifest.omitted ?? []) {
+      for (const o of manifest.omitted) {
         if (selectedTierSet.has(o.tier) && o.reason === "truncated-budget") {
           throw new Error(`Requested tier ${o.tier} suffered budget truncation (${o.path})`);
         }
       }
-      for (const miss of manifest.missing ?? []) {
+      for (const miss of manifest.missing) {
         if (selectedTierSet.has("tier1-triage")) {
           throw new Error(`Requested tier1-triage has missing attachment on disk: ${miss.path}`);
         }
@@ -1877,13 +2775,6 @@ export async function restoreDiagnosticEvidence({
         throw new Error("Manifest contains no entries to restore");
       }
     }
-
-    const requiresMetadataVerification =
-      paths.length === 0 ||
-      tiers.includes("tier1-triage") ||
-      selectedEntries.some(
-        e => e.path === diagnosticProvenanceFileName || e.path === diagnosticReportFileName,
-      );
 
     if (paths.length === 0 && (tiers.length === 0 || tiers.includes("tier1-triage"))) {
       if (!entryMap.has(diagnosticProvenanceFileName) || !entryMap.has(diagnosticReportFileName)) {
@@ -1904,22 +2795,7 @@ export async function restoreDiagnosticEvidence({
       neededObjects.add(object.id);
 
       for (const slice of object.slices) {
-        if (!isPlainObject(slice) || typeof slice.part !== "string") {
-          throw new Error(`Invalid slice in object ${object.id}`);
-        }
         const part = partMap.get(slice.part);
-        if (!part || part.tier !== object.tier) {
-          throw new Error(`Missing or mismatched tier part ${slice.part} for object ${object.id}`);
-        }
-        if (
-          !Number.isSafeInteger(slice.offset) ||
-          slice.offset < part.headerBytes ||
-          !Number.isSafeInteger(slice.length) ||
-          slice.length < 0 ||
-          slice.offset + slice.length > part.size
-        ) {
-          throw new Error(`Slice bounds out of range in ${part.name} for object ${object.id}`);
-        }
         if (!allowLocalUnuploaded && part.uploaded !== true) {
           throw new Error(`Needed part ${part.name} was not uploaded (receipt missing or upload failed)`);
         }
@@ -1929,8 +2805,16 @@ export async function restoreDiagnosticEvidence({
       }
     }
 
+    if (!isSubsetRestore) {
+      if (neededObjects.size !== manifest.objects.length || neededPartNames.size !== manifest.parts.length) {
+        throw new Error(
+          `Full restore coverage incomplete: objects=${neededObjects.size}/${manifest.objects.length}, parts=${neededPartNames.size}/${manifest.parts.length}`,
+        );
+      }
+    }
+
     // If ZIP-backed / remote, verify API metadata and extract + CRC-32 verify every needed part ZIP,
-    // and check total bundle ZIP size < limits.maxActualZipTotalBytes (< 50 MiB).
+    // and check total bundle ZIP size < effectiveLimits.maxActualZipTotalBytes (< 50 MiB).
     if (zipsDir !== undefined) {
       const resolvedZipsDir = resolve(zipsDir);
       const api = validateApiArtifacts(apiMetadata, expectedIdentity);
@@ -1943,11 +2827,13 @@ export async function restoreDiagnosticEvidence({
         const apiCandidate = api.byName.get(part.name);
         if (apiCandidate) {
           totalBundleZipBytes += apiCandidate.size_in_bytes;
+        } else if (!isSubsetRestore) {
+          throw new Error(`Missing API metadata for declared part ${part.name} during full restore`);
         }
       }
-      if (totalBundleZipBytes >= limits.maxActualZipTotalBytes) {
+      if (totalBundleZipBytes >= effectiveLimits.maxActualZipTotalBytes) {
         throw new Error(
-          `Actual bundle ZIP total (${totalBundleZipBytes} B) violates < ${limits.maxActualZipTotalBytes} B limit`,
+          `Actual bundle ZIP total (${totalBundleZipBytes} B) violates < ${effectiveLimits.maxActualZipTotalBytes} B limit`,
         );
       }
 
@@ -1966,10 +2852,11 @@ export async function restoreDiagnosticEvidence({
         if (apiPart.sha256Hex !== part.receipt.digest) {
           throw new Error(`API digest (${apiPart.sha256Hex}) mismatches receipt digest (${part.receipt.digest}) for ${partName}`);
         }
-        const maxPartZipBytes = part.size + (part.outerZipOverheadUpperBoundBytes ?? limits.maxOuterZipOverheadPerArtifactBytes);
+        // Recompute APPNOTE overhead bound rather than trusting manifest.part.outerZipOverheadUpperBoundBytes.
+        const maxPartZipBytes = part.size + part.recomputedOverheadUpperBoundBytes;
         if (apiPart.size_in_bytes > maxPartZipBytes) {
           throw new Error(
-            `API ZIP size (${apiPart.size_in_bytes}) exceeds justified bound (${maxPartZipBytes}) for ${partName}`,
+            `API ZIP size (${apiPart.size_in_bytes}) exceeds justified APPNOTE bound (${maxPartZipBytes}) for ${partName}`,
           );
         }
 
@@ -2002,7 +2889,7 @@ export async function restoreDiagnosticEvidence({
         zipVerification.partZips.reduce((sum, item) => sum + item.zipSize, 0);
     }
 
-    // Verify part files (.bin), headers, and byte ranges.
+    // Verify needed part files (.bin), headers, and byte ranges.
     for (const partName of neededPartNames) {
       const part = partMap.get(partName);
       const partPath = join(workingPartsDir, part.file);
@@ -2012,29 +2899,8 @@ export async function restoreDiagnosticEvidence({
       }
       const headerEnd = await verifyPartHeader(partPath, part, expectedIdentity);
 
-      // Verify contiguous non-overlapping coverage across ALL declared slices for this part
-      // whenever the manifest inventory for this part's tier is present (even in --path restores).
-      const allPartSlices = [];
-      for (const obj of manifest.objects) {
-        for (const sl of obj.slices ?? []) {
-          if (sl.part === partName) allPartSlices.push(sl);
-        }
-      }
       if (!manifest.indexTruncated || part.tier === "tier1-triage") {
-        const sortedAll = [...allPartSlices].sort((a, b) => a.offset - b.offset);
-        let fullCursor = headerEnd;
-        for (const slice of sortedAll) {
-          if (slice.offset < fullCursor) {
-            throw new Error(`Overlapping payload byte ranges in ${partName}`);
-          }
-          if (slice.offset !== fullCursor) {
-            throw new Error(`Gap/unreferenced payload bytes in ${partName} at offset ${fullCursor}..${slice.offset}`);
-          }
-          fullCursor = slice.offset + slice.length;
-        }
-        if (fullCursor !== part.size) {
-          throw new Error(`Unreferenced trailing payload bytes in ${partName}: ${fullCursor} != ${part.size}`);
-        }
+        verifyDeclaredPartSliceCoverage(manifest, partName, part.size, headerEnd);
       }
 
       const selectedSlices = selectedSlicesByPart.get(partName);
@@ -2051,6 +2917,16 @@ export async function restoreDiagnosticEvidence({
     // Create fresh output directory (EEXIST fails immediately without deleting existing data).
     await mkdir(resolvedOutput);
     const realOutput = await realpath(resolvedOutput);
+
+    let metadataVerification = {
+      provenanceVerified: false,
+      reportVerified: false,
+      reportAttachmentClosureVerified: false,
+      attachmentScope: "path-backed-only",
+      status: "unavailable-not-selected",
+      note: "Diagnostic provenance/report were not selected; report-level verification was not performed",
+    };
+    let verifiedReportMeta = null;
 
     try {
       const restoredByObject = new Map();
@@ -2106,45 +2982,88 @@ export async function restoreDiagnosticEvidence({
         restoredByObject.set(entry.object, target);
       }
 
-      if (requiresMetadataVerification) {
-        const provEntry = selectedEntries.find(e => e.path === diagnosticProvenanceFileName);
-        if (provEntry) {
-          const provPath = join(resolvedOutput, diagnosticProvenanceFileName);
-          const provDigest = await digestRegularFile(provPath, "restored provenance");
-          if (manifest.reportSummary?.provenanceSha256 && provDigest.sha256 !== manifest.reportSummary.provenanceSha256) {
-            throw new Error("Restored diagnostic provenance SHA-256 mismatches manifest.reportSummary.provenanceSha256");
-          }
-          const restoredProv = loadDiagnosticProvenance(provPath);
-          assertIdentityMatchesExpected(restoredProv, expectedIdentity, {
-            requiredExecutionType: expectedIdentity.executionType,
-          });
-        }
+      const provEntry = selectedEntries.find(e => e.path === diagnosticProvenanceFileName);
+      const repEntry = selectedEntries.find(e => e.path === diagnosticReportFileName);
 
-        const repEntry = selectedEntries.find(e => e.path === diagnosticReportFileName);
-        if (repEntry) {
-          const repPath = join(resolvedOutput, diagnosticReportFileName);
-          const repDigest = await digestRegularFile(repPath, "restored report");
-          if (manifest.reportSummary?.reportSha256 && repDigest.sha256 !== manifest.reportSummary.reportSha256) {
-            throw new Error("Restored diagnostic report SHA-256 mismatches manifest.reportSummary.reportSha256");
-          }
-          const restoredReport = loadDiagnosticReport(repPath, {
-            expectedIdentity,
-            requiredExecutionType: expectedIdentity.executionType,
-            verifyStoredVerdict: true,
-          });
-          const restoredEval = evaluateDiagnosticReport(restoredReport, {
-            expectedIdentity,
-            requiredExecutionType: expectedIdentity.executionType,
-            verifyStoredVerdict: true,
-          });
-          if (
-            manifest.reportSummary &&
-            (restoredEval.verdict !== manifest.reportSummary.verdict ||
-              restoredEval.testOutcome !== manifest.reportSummary.testOutcome)
-          ) {
-            throw new Error("Restored diagnostic report verdict mismatches manifest.reportSummary");
-          }
+      if (provEntry && repEntry) {
+        const provPath = join(resolvedOutput, diagnosticProvenanceFileName);
+        const repPath = join(resolvedOutput, diagnosticReportFileName);
+        const provDigest = await digestRegularFile(provPath, "restored provenance");
+        const repDigest = await digestRegularFile(repPath, "restored report");
+        const provenanceObj = loadDiagnosticProvenance(provPath);
+        const reportObj = loadDiagnosticReport(repPath, {
+          expectedIdentity,
+          requiredExecutionType: expectedIdentity.executionType,
+          verifyStoredVerdict: true,
+        });
+        verifiedReportMeta = verifyReportAndAttachmentClosure({
+          provenanceObj,
+          provenanceSha256: provDigest.sha256,
+          reportObj,
+          reportSha256: repDigest.sha256,
+          manifest,
+          expectedIdentity,
+          entryMap,
+          omittedMap,
+          missingMap,
+          checkAttachmentClosure: !manifest.indexTruncated,
+        });
+        metadataVerification = {
+          provenanceVerified: true,
+          reportVerified: true,
+          reportAttachmentClosureVerified: verifiedReportMeta.reportAttachmentClosureVerified,
+          attachmentScope: "path-backed-only",
+          status: verifiedReportMeta.reportAttachmentClosureVerified
+            ? "verified"
+            : "partial-truncated-index",
+          note: verifiedReportMeta.reportAttachmentClosureVerified
+            ? null
+            : "Index was truncated before upload; report verdict/outcomes verified, full attachment closure unavailable",
+        };
+      } else if (provEntry) {
+        const provPath = join(resolvedOutput, diagnosticProvenanceFileName);
+        const provDigest = await digestRegularFile(provPath, "restored provenance");
+        if (provDigest.sha256 !== manifest.reportSummary.provenanceSha256) {
+          throw new Error("Restored diagnostic provenance SHA-256 mismatches manifest.reportSummary.provenanceSha256");
         }
+        const restoredProv = loadDiagnosticProvenance(provPath);
+        assertIdentityMatchesExpected(restoredProv, expectedIdentity, {
+          requiredExecutionType: expectedIdentity.executionType,
+        });
+        metadataVerification = {
+          provenanceVerified: true,
+          reportVerified: false,
+          reportAttachmentClosureVerified: false,
+          attachmentScope: "path-backed-only",
+          status: "partial-metadata-only",
+          note: "Diagnostic report was not selected; report-level verification was not performed",
+        };
+      } else if (repEntry) {
+        const repPath = join(resolvedOutput, diagnosticReportFileName);
+        const repDigest = await digestRegularFile(repPath, "restored report");
+        if (repDigest.sha256 !== manifest.reportSummary.reportSha256) {
+          throw new Error("Restored diagnostic report SHA-256 mismatches manifest.reportSummary.reportSha256");
+        }
+        const restoredReport = loadDiagnosticReport(repPath, {
+          expectedIdentity,
+          requiredExecutionType: expectedIdentity.executionType,
+          verifyStoredVerdict: true,
+        });
+        const restoredEval = evaluateDiagnosticReport(restoredReport, {
+          expectedIdentity,
+          requiredExecutionType: expectedIdentity.executionType,
+          verifyStoredVerdict: true,
+        });
+        assertReportMatchesManifestSummary(restoredReport, restoredEval, manifest);
+        verifiedReportMeta = { report: restoredReport, evaluation: restoredEval };
+        metadataVerification = {
+          provenanceVerified: false,
+          reportVerified: true,
+          reportAttachmentClosureVerified: false,
+          attachmentScope: "path-backed-only",
+          status: "partial-metadata-only",
+          note: "Diagnostic provenance was not selected; full provenance cross-check was not performed",
+        };
       }
     } catch (error) {
       await rm(resolvedOutput, { recursive: true, force: true }).catch(() => {});
@@ -2156,15 +3075,20 @@ export async function restoreDiagnosticEvidence({
       !manifest.uploadComplete ||
       manifest.budgetExceeded ||
       manifest.indexTruncated ||
-      (manifest.missing?.length ?? 0) > 0 ||
-      (manifest.omitted?.length ?? 0) > 0;
+      manifest.missing.length > 0 ||
+      manifest.omitted.length > 0;
 
     const partial =
       isSubsetRestore ||
-      (manifest.omitted?.length ?? 0) > 0 ||
-      (manifest.missing?.length ?? 0) > 0 ||
+      manifest.omitted.length > 0 ||
+      manifest.missing.length > 0 ||
       !manifest.packComplete ||
       !manifest.uploadComplete;
+
+    const verifiedTestComplete = verifiedReportMeta
+      ? verifiedReportMeta.evaluation.verdict === "diagnostic-passed" &&
+        (manifest.outcomes.browserOutcome === undefined || manifest.outcomes.browserOutcome === "success")
+      : manifest.testComplete;
 
     return {
       diagnosticOnly: true,
@@ -2179,11 +3103,20 @@ export async function restoreDiagnosticEvidence({
       omitted: manifest.omitted,
       missing: manifest.missing,
       zipVerification,
+      metadataVerification,
       bundleStatus: {
-        verdict: manifest.outcomes?.verdict ?? manifest.reportSummary?.verdict ?? null,
-        testOutcome: manifest.outcomes?.test ?? manifest.reportSummary?.testOutcome ?? null,
+        source: verifiedReportMeta ? "verified-restored-report" : "manifest-unverified-report",
+        verdict: verifiedReportMeta ? verifiedReportMeta.evaluation.verdict : manifest.outcomes.verdict,
+        testOutcome: verifiedReportMeta ? verifiedReportMeta.evaluation.testOutcome : manifest.outcomes.test,
+        reportPhase: verifiedReportMeta ? verifiedReportMeta.report.reportPhase : manifest.outcomes.reportPhase,
+        refCheck: verifiedReportMeta ? verifiedReportMeta.report.outcomes.refCheck : manifest.outcomes.refCheck,
+        exitStatus: verifiedReportMeta ? verifiedReportMeta.report.outcomes.exitStatus : manifest.reportSummary.exitStatus,
+        signal: verifiedReportMeta ? verifiedReportMeta.report.outcomes.signal : manifest.reportSummary.signal,
+        browserOutcome: manifest.outcomes.browserOutcome ?? null,
+        packOutcome: manifest.outcomes.pack,
+        uploadOutcome: manifest.outcomes.upload,
         packComplete: manifest.packComplete,
-        testComplete: manifest.testComplete,
+        testComplete: verifiedTestComplete,
         uploadComplete: manifest.uploadComplete,
         budgetExceeded: manifest.budgetExceeded,
         indexTruncated: manifest.indexTruncated,
@@ -2303,7 +3236,7 @@ export async function runDiagnosticEvidenceCli(argv, env = process.env) {
     const [packDir, ...opts] = rest;
     if (!packDir || packDir.startsWith("--")) {
       throw new Error(
-        "Usage: evidence.mjs finalize PACK_DIR [--expected-identity FILE] [--upload-results FILE] [--browser-outcome STR] [--github-step-summary FILE]",
+        "Usage: evidence.mjs finalize PACK_DIR --expected-identity FILE [--upload-results FILE] [--browser-outcome STR] [--github-step-summary FILE]",
       );
     }
     let expectedIdentityPath;
@@ -2330,9 +3263,12 @@ export async function runDiagnosticEvidenceCli(argv, env = process.env) {
       }
     }
 
-    const expectedIdentity = expectedIdentityPath
-      ? JSON.parse(await readFile(resolve(expectedIdentityPath), "utf8"))
-      : undefined;
+    if (!expectedIdentityPath) {
+      throw new Error("Usage: evidence.mjs finalize PACK_DIR --expected-identity FILE [--upload-results FILE] [--browser-outcome STR] [--github-step-summary FILE]");
+    }
+    assertIndependentExpectedIdentityPath(expectedIdentityPath, resolve(packDir));
+
+    const expectedIdentity = JSON.parse(await readFile(resolve(expectedIdentityPath), "utf8"));
     const uploadResults = uploadResultsPath
       ? JSON.parse(await readFile(resolve(uploadResultsPath), "utf8"))
       : env.UPLOAD_RESULTS
