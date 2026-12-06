@@ -74,6 +74,18 @@ The output is written to `out/`. This project deploys to Netlify using `netlify.
 npx netlify-cli deploy --dir=out --prod
 ```
 
+## Diagnostic CI
+
+Targeted diagnostics run independently from `CI` and `CI fast` (`mode: "diagnostic-only"`, `acceptanceEligible: false`) and never satisfy Full CI acceptance or `scripts/ci-readiness.mjs`:
+
+```sh
+# List the live Playwright inventory and run a single local Tier-1 diagnostic case
+node scripts/ci-diagnostic/runner.mjs --list-inventory
+node scripts/ci-diagnostic/runner.mjs --case 'player-startup.spec.ts::recovers canonical startup notifications delivered before wrapper hydration::chromium' --trace-tier tier1 --allow-dirty --output /tmp/amfv-diag-out
+```
+
+Remote diagnostics use the separate manual workflow `.github/workflows/ci-diagnostic.yml` (`CI diagnostic`, `workflow_dispatch`-only) fixed to a single `case_selector` and `tier1` for exact `head_sha` and `base_sha`. Remote dispatch requires the workflow to be present on `codex/modern-amfv` and separate M1 owner execution approval; local/fixture tests do not certify remote GitHub runner transport or API ZIP sizes. See `docs/ci-operation.md` for details.
+
 ## Credits
 
 *A Mind Forever Voyaging* was written by Steve Meretzky and published by Infocom in 1985. The historical source archive comes from [the-infocom-files/amfv](https://github.com/the-infocom-files/amfv). The original package scans are preserved by [The Infocom Gallery](https://gallery.guetech.org/amfv/amfv.html) and the [Museum of Computer Adventure Game History](https://www.mocagh.org/loadpage.php?getgame=amfv). The browser interpreter is [Parchment](https://github.com/curiousdannii/parchment), maintained by Dannii Willis and contributors.
