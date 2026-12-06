@@ -1,0 +1,233 @@
+name: CI diagnostic
+run-name: Diagnostic Tier-1 ${{ inputs.head_sha }} / ${{ inputs.base_sha }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      head_sha:
+        description: 'Target PR head: full 40-character SHA (select that PR branch above)'
+        type: string
+        required: true
+      base_sha:
+        description: 'Target base branch: full 40-character SHA, already included in head'
+        type: string
+        required: true
+      case_selector:
+        description: 'Single exact Playwright case ID (<specId>:<project>) or file::title::project'
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-diagnostic-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  REVIEWED_HEAD: ${{ inputs.head_sha }}
+  REVIEWED_BASE: ${{ inputs.base_sha }}
+  DIAGNOSTIC_WORKFLOW_PATH: .github/workflows/ci-diagnostic.yml
+  DIAGNOSTIC_TRACE_TIER: tier1
+  DIAGNOSTIC_CASE_SELECTOR: ${{ inputs.case_selector }}
+
+jobs:
+  diagnostic-e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Initialize diagnostic workspace and start clock
+        id: job_start
+        timeout-minutes: 1
+        shell: bash
+        run: |
+          started_at_ms="$(date +%s%3N)"
+          diag_root="${RUNNER_TEMP}/amfv-ci-diagnostic-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          mkdir "${diag_root}"
+          mkdir "${diag_root}/state"
+          printf '{"jobStartMs":%s}\n' "$started_at_ms" > "${diag_root}/state/job-start.json"
+          {
+            echo "started_at_ms=${started_at_ms}"
+            echo "diag_root=${diag_root}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Checkout comparison history
+        id: checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Node.js
+        id: setup_node
+        uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        with:
+          node-version: '22'
+          package-manager-cache: false
+
+      - name: Verify target head, base, and workflow context at start
+        id: start_ref
+        timeout-minutes: 2
+        env:
+          DIAG_ROOT: ${{ steps.job_start.outputs.diag_root }}
+          DIAG_JOB_START_MS: ${{ steps.job_start.outputs.started_at_ms }}
+        run: node scripts/ci-diagnostic/workflow-action.mjs start-ref
+
+      - name: Set up npm
+        id: bootstrap_npm
+        timeout-minutes: 2
+        env:
+          DIAG_ROOT: ${{ steps.job_start.outputs.diag_root }}
+          DIAG_JOB_START_MS: ${{ steps.job_start.outputs.started_at_ms }}
+        run: |
+          node scripts/ci-diagnostic/workflow-action.mjs mark --phase bootstrapNpm --edge start
+          rc=0
+          bash scripts/bootstrap-npm.sh || rc=$?
+          node scripts/ci-diagnostic/workflow-action.mjs mark --phase bootstrapNpm --edge end --exit-code "$rc"
+          exit "$rc"
+
+      - name: Install dependencies
+        id: npm_ci
+        timeout-minutes: 5
+        env:
+          DIAG_ROOT: ${{ steps.job_start.outputs.diag_root }}
+          DIAG_JOB_START_MS: ${{ steps.job_start.outputs.started_at_ms }}
+        run: |
+          node scripts/ci-diagnostic/workflow-action.mjs mark --phase npmCi --edge start
+          rc=0
+          npm ci || rc=$?
+          node scripts/ci-diagnostic/workflow-action.mjs mark --phase npmCi --edge end --exit-code "$rc"
+          exit "$rc"
+
+      - name: Install Chromium
+        id: install_chromium
+        timeout-minutes: 5
+        env:
+          DIAG_ROOT: ${{ steps.job_start.outputs.diag_root }}
+          DIAG_JOB_START_MS: ${{ steps.job_start.outputs.started_at_ms }}
+        run: |
+          node scripts/ci-diagnostic/workflow-action.mjs mark --phase installChromium --edge start
+          rc=0
+          npx playwright install --with-deps chromium || rc=$?
+          node scripts/ci-diagnostic/workflow-action.mjs mark --phase installChromium --edge end --exit-code "$rc"
+          exit "$rc"
+
+      - name: Verify setup budget and prepare independent diagnostic identity
+        id: prepare
+        timeout-minutes: 2
+        env:
+          DIAG_ROOT: ${{ steps.job_start.outputs.diag_root }}
+          DIAG_JOB_START_MS: ${{ steps.job_start.outputs.started_at_ms }}
+        run: node scripts/ci-diagnostic/workflow-action.mjs prepare
+
+      - name: Run single-case Tier-1 diagnostic test
+        id: browser
+        if: ${{ steps.prepare.outputs.browser_allowed == 'true' }}
+        timeout-minutes: 12
+        env:
+          DIAG_ROOT: ${{ steps.job_start.outputs.diag_root }}
+          DIAG_JOB_START_MS: ${{ steps.job_start.outputs.started_at_ms }}
+          DIAG_RESULTS_DIR: ${{ steps.prepare.outputs.results_dir }}
+        run: |
+          node scripts/ci-diagnostic/workflow-action.mjs mark --phase browser --edge start
+          rc=0
+          node scripts/ci-diagnostic/runner.mjs \
+            --case "$DIAGNOSTIC_CASE_SELECTOR" \
+            --trace-tier tier1 \
+            --global-timeout-ms 600000 \
+            --output "$DIAG_RESULTS_DIR" || rc=$?
+          node scripts/ci-diagnostic/workflow-action.mjs mark --phase browser --edge end --exit-code "$rc"
+          exit "$rc"
+
+      - name: Pack bounded Tier-1 diagnostic evidence
+        id: pack
+        if: ${{ !cancelled() && steps.prepare.outputs.browser_allowed == 'true' }}
+        timeout-minutes: 2
+        env:
+          DIAG_ROOT: ${{ steps.job_start.outputs.diag_root }}
+          DIAG_RESULTS_DIR: ${{ steps.prepare.outputs.results_dir }}
+          DIAG_PACK_DIR: ${{ steps.prepare.outputs.pack_dir }}
+          DIAG_EXPECTED_IDENTITY: ${{ steps.prepare.outputs.expected_identity_path }}
+        run: |
+          node scripts/ci-diagnostic/workflow-action.mjs pack \
+            --results-dir "$DIAG_RESULTS_DIR" \
+            --pack-dir "$DIAG_PACK_DIR" \
+            --expected-identity "$DIAG_EXPECTED_IDENTITY"
+
+      - name: Upload bounded payload 01 (Tier-1)
+        id: part_01
+        if: ${{ !cancelled() && steps.pack.outputs.upload_allowed == 'true' && steps.pack.outputs.part_01_name != '' && steps.pack.outputs.part_01_path != '' }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: ${{ steps.pack.outputs.part_01_name }}
+          path: ${{ steps.pack.outputs.part_01_path }}
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+      - name: Upload bounded payload 02 (Tier-1)
+        id: part_02
+        if: ${{ !cancelled() && steps.pack.outputs.upload_allowed == 'true' && steps.pack.outputs.part_02_name != '' && steps.pack.outputs.part_02_path != '' }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: ${{ steps.pack.outputs.part_02_name }}
+          path: ${{ steps.pack.outputs.part_02_path }}
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+      - name: Upload bounded payload 03 (Tier-1)
+        id: part_03
+        if: ${{ !cancelled() && steps.pack.outputs.upload_allowed == 'true' && steps.pack.outputs.part_03_name != '' && steps.pack.outputs.part_03_path != '' }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: ${{ steps.pack.outputs.part_03_name }}
+          path: ${{ steps.pack.outputs.part_03_path }}
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+      - name: Finalize diagnostic upload receipts and check browser outcome
+        id: finalize
+        if: ${{ !cancelled() && steps.pack.outputs.index_name != '' && steps.pack.outputs.index_path != '' }}
+        timeout-minutes: 2
+        env:
+          DIAG_ROOT: ${{ steps.job_start.outputs.diag_root }}
+          DIAG_PACK_DIR: ${{ steps.prepare.outputs.pack_dir }}
+          DIAG_EXPECTED_IDENTITY: ${{ steps.prepare.outputs.expected_identity_path }}
+          BROWSER_OUTCOME: ${{ steps.browser.outcome }}
+          STEPS_JSON: ${{ toJSON(steps) }}
+        run: |
+          node scripts/ci-diagnostic/workflow-action.mjs finalize \
+            --pack-dir "$DIAG_PACK_DIR" \
+            --expected-identity "$DIAG_EXPECTED_IDENTITY"
+
+      - name: Upload diagnostic index last (including partial or failure receipts)
+        id: upload_index
+        if: ${{ !cancelled() && steps.finalize.outputs.index_ready == 'true' && steps.pack.outputs.index_name != '' && steps.pack.outputs.index_path != '' }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: ${{ steps.pack.outputs.index_name }}
+          path: ${{ steps.pack.outputs.index_path }}
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+      - name: Verify target head and base at end
+        id: end_ref
+        if: ${{ !cancelled() && steps.start_ref.outcome == 'success' }}
+        timeout-minutes: 2
+        env:
+          DIAG_ROOT: ${{ steps.job_start.outputs.diag_root }}
+          UPLOAD_INDEX_OUTCOME: ${{ steps.upload_index.outcome }}
+        run: node scripts/ci-diagnostic/workflow-action.mjs end-ref
+
+      - name: Publish diagnostic summary (measured vs estimated vs unmeasured)
+        id: summary
+        if: ${{ always() && steps.checkout.outcome == 'success' && steps.setup_node.outcome == 'success' }}
+        timeout-minutes: 1
+        env:
+          DIAG_ROOT: ${{ steps.job_start.outputs.diag_root }}
+          JOB_STATUS: ${{ job.status }}
+          STEPS_JSON: ${{ toJSON(steps) }}
+        run: node scripts/ci-diagnostic/workflow-action.mjs summary
