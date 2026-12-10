@@ -117,6 +117,41 @@ test("partition covers each test once and includes newly added specs", () => {
   assert.throws(() => assertPartition(all, [[all[0]], [all[0]], [all[1]]]));
 });
 
+test("Full CI preserves in-progress runs and contract while Fast CI keeps update cancellation", () => {
+  const full = readFileSync(new URL("../../.github/workflows/ci.yml", import.meta.url), "utf8");
+  const fast = readFileSync(new URL("../../.github/workflows/ci-fast.yml", import.meta.url), "utf8");
+  const fullConcurrency = full.match(/^concurrency:\n((?: {2}.*\n)+)/m)?.[1];
+  const fastConcurrency = fast.match(/^concurrency:\n((?: {2}.*\n)+)/m)?.[1];
+  assert.ok(fullConcurrency);
+  assert.ok(fastConcurrency);
+  assert.match(fullConcurrency, /^ {2}group: \$\{\{ github\.workflow \}\}-\$\{\{ github\.ref \}\}$/m);
+  assert.match(fullConcurrency, /^ {2}cancel-in-progress: false$/m);
+  assert.doesNotMatch(fullConcurrency, /^ {2}queue:/m);
+  assert.match(fastConcurrency, /^ {2}group: \$\{\{ github\.workflow \}\}-\$\{\{ github\.event_name \}\}-\$\{\{ github\.event\.pull_request\.number \|\| github\.ref \}\}$/m);
+  assert.match(fastConcurrency, /^ {2}cancel-in-progress: true$/m);
+
+  assert.match(full, /^name: CI$/m);
+  assert.match(full, /^run-name: Full CI \$\{\{ inputs\.head_sha \}\} \/ \$\{\{ inputs\.base_sha \}\}$/m);
+  assert.match(full, /^on:\n {2}workflow_dispatch:\n {4}inputs:\n/m);
+  assert.match(full, /^permissions:\n {2}contents: read$/m);
+  for (const input of ["head_sha", "base_sha", "save_evidence"]) {
+    assert.match(full, new RegExp(`^ {6}${input}:$`, "m"), input);
+  }
+  const jobsStart = full.indexOf("\njobs:\n");
+  assert.ok(jobsStart >= 0);
+  const jobsSection = full.slice(jobsStart + "\njobs:\n".length);
+  const jobMatches = [...jobsSection.matchAll(/^ {2}([a-z0-9-]+):\n/gm)];
+  const jobIds = jobMatches.map(m => m[1]);
+  assert.deepEqual(jobIds, ["changes", "verify", "browser-e2e", "ci-gate"]);
+  const timeouts = Object.fromEntries(jobMatches.map((m, i) => {
+    const start = m.index;
+    const end = i + 1 < jobMatches.length ? jobMatches[i + 1].index : jobsSection.length;
+    const block = jobsSection.slice(start, end);
+    return [m[1], Number(block.match(/^ {4}timeout-minutes: (\d+)$/m)?.[1])];
+  }));
+  assert.deepEqual(timeouts, { changes: 5, verify: 20, "browser-e2e": 35, "ci-gate": 5 });
+});
+
 test("browser budget leaves time for teardown and bounded evidence upload", () => {
   const workflow = readFileSync(new URL("../../.github/workflows/ci.yml", import.meta.url), "utf8");
   const browserJob = workflow.match(/^ {2}browser-e2e:\n([\s\S]*?)(?=^ {2}\S)/m)?.[1];
