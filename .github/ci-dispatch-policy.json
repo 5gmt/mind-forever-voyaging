@@ -1,0 +1,44 @@
+{
+  "schema": "ci-dispatch-policy-v1",
+  "repository": "5gmt/mind-forever-voyaging",
+  "repository_id": 1329439134,
+  "target_branch": "codex/modern-amfv",
+  "workflow_path": ".github/workflows/ci.yml",
+  "state_branch": "ci-dispatch-state",
+  "state_file": "dispatch-ledger.json",
+  "api_base_url": "https://api.github.com",
+  "api_version": "2026-03-10",
+  "mode": "full-no-evidence-v1",
+  "save_evidence": false,
+  "max_approval_age_hours": 24,
+  "max_dispatches_per_approval": 1,
+  "max_concurrent_auto_full_runs": 1,
+  "max_cas_attempts": 3,
+  "max_reconcile_seconds": 300,
+  "allowed_review_states": [
+    "COMMENTED",
+    "APPROVED"
+  ],
+  "allowed_author_associations": [
+    "OWNER",
+    "MEMBER",
+    "COLLABORATOR"
+  ],
+  "allowed_repository_permissions": [
+    "admin",
+    "maintain",
+    "write"
+  ],
+  "excluded_paths": [
+    ".github/**",
+    "scripts/**",
+    "tests/ci/**",
+    "package.json",
+    "package-lock.json",
+    ".npmrc",
+    "playwright.config.*",
+    "next.config.*",
+    "eslint.config.*",
+    "tsconfig*.json"
+  ]
+}
