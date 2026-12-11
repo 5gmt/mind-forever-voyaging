@@ -72,8 +72,34 @@ Full中は証拠に関係するcommitを追加せず、結果の追記はPR本�
 また既定の `queue`（`single`）のため、進行中 1 件に加えて pending 1 件が待機している状態へさらに後続 run が入ると、既存の pending 1 件が cancel・置換される挙動が残る。
 `scripts/lint-workflows.sh` の公式 `rhysd/actionlint` 固定を維持しており（2026-12-10 時点で公式リリースは `concurrency.queue` 未対応）、将来の `queue: max` 採用は upstream 対応後に別途判断する。
 `CI fast`（`ci-fast.yml`）の更新追従用 `cancel-in-progress: true` は維持する。通常 CI（`CI fast`）と手動 Full（`CI`）は別 group のため互いを cancel しない。
-[#158](https://github.com/5gmt/mind-forever-voyaging/issues/158) のコメント起点 Full 起動経路はまだ未実装・無効であり、現行の Full 起動は引き続きレビュー担当の手動 `workflow_dispatch` のみ（設計と段階順は [Full CI コメント起動計画](plans/full-ci-comment-dispatch.md) を参照）。
+[#158](https://github.com/5gmt/mind-forever-voyaging/issues/158) のコメント起点 Full 起動経路は **実装済み・未有効化**（状態 branch `ci-dispatch-state` は未初期化）であり、C1-4 の実 API 確認と限定受入が完了するまで、現行の Full 起動は引き続きレビュー担当の手動 `workflow_dispatch` のみ（設計と段階順は [Full CI コメント起動計画](plans/full-ci-comment-dispatch.md) を参照）。
 ForkのPRはfast検証まで行えるが、手動Fullはbase repository内のレビュー用branchへ取り込んでから行う。
+
+## 事前承認済み Full CI のコメント起動（#158 / C1・未有効化）
+
+default branch 上の `.github/workflows/ci-dispatch.yml`（`CI dispatch`）と `scripts/ci-dispatch/`・`.github/ci-dispatch-policy.json` は、事前承認済みの通常 PR に対して一回限りで `CI`（`save_evidence=false` 固定）を起動する制御経路である。**初期状態では状態 branch `ci-dispatch-state` は未初期化であり、受付は常に無効（fail-closed、書込み 0 件・POST 0 件）** で停止する。コード統合によって自動初期化や自動有効化は行わない。
+
+### 信頼境界と既定の除外条件
+
+- 入口は `issue_comment: types: [created]` のみとし、job 起動前の粗い filter（PR かつ `/amfv full run ` 開始）の後に `scripts/ci-dispatch/cli.mjs` が Actions 環境（`GITHUB_REPOSITORY` / `GITHUB_REPOSITORY_ID` / `GITHUB_WORKFLOW_REF` / `GITHUB_REF` / `GITHUB_SHA`）・event repository / `default_branch`・clean checkout（`HEAD === GITHUB_SHA`）・policy 生 bytes SHA-256・`ci.yml` の `cancel-in-progress: false` を厳格照合する。PR コードの checkout・依存導入・script 実行・cache 利用は一切行わない。
+- concurrency は正式 Full とは別の repository 固定 group（`ci-dispatch-controller-${{ github.repository }}`）に `cancel-in-progress: false`・既定 `queue`（`single`）を設定する。job 上限 10 分、実行 step 上限 8 分、送信応答不明時の read-only GET 照合は最大 5 分（`max_reconcile_seconds: 300`）。
+- 権限は top-level `permissions: {}`、job 単位で `contents: write`（状態 branch の非 force 更新用）・`actions: write`（単発 `workflow_dispatch` POST / run 照合用）・`pull-requests: read`・`issues: read` に限定し、コメント投稿権限や長期 PAT を追加しない。
+- 対象は同一リポジトリ・open・mergeable・固定 target（`codex/modern-amfv`）・base 包含済み・既存分類が `full` の通常 PR に限る。`.github/**`・`scripts/**`・`tests/ci/**`・`package.json`・`package-lock.json`・`.npmrc`・`playwright.config.*`・`next.config.*`・`eslint.config.*`・`tsconfig*.json` への追加・変更・削除・rename 前後、symlink（`120000`）、gitlink/submodule（`160000`）、不変 tree 取得の truncation や REST 突合不一致はすべて自動起動対象外（手動 `workflow_dispatch` へ戻す）。`save_evidence=true` が必要な PR も初回から手動経路を使う。
+
+### 役割別の運用手順（C1-4 有効化後に適用）
+
+- **レビュー担当**:
+  - PR の最終 head / current base と差分を確認したうえで、既存 COMMENTED / APPROVED review 本文に専用 marker（`<!-- amfv-ci-approval:v1 ... -->`）の厳格 JSON を記載する（`decision: "authorize-full-once"`、有効期限は `submitted_at` から最大 24 時間、`evidence_required: false`、`max_dispatches: 1`、`policy_digest` は default branch の `.github/ci-dispatch-policy.json` 生 bytes SHA-256）。自然文の承認表現は解析しない。
+  - 承認の取り下げは既存 review の編集ではなく、専用 marker（`<!-- amfv-ci-approval-cancel:v1 ... -->`、`decision: "revoke-approval"`、`target_review_id` 指定）を持つ新規 review で行う。
+  - 同一 tuple の既存 run が終端失敗した後に再実行を認める場合は、原因調査後に直前の最新終端 run の `updated_at` より後に提出した新規 review で `previous_run_id` を明示する。
+- **調整担当**:
+  - 手動 Full の並走がないこと、PR の head / target base が凍結されていることを確認し、本文全体が `/amfv full run review=<review_id> digest=<raw_utf8_sha256>` と完全一致する新規コメントを 1 回投稿する（引用・前後文・編集は不可）。
+  - controller の job summary は承認判定・消費判定・dispatch 判定・run 照合・次の手動操作を分離出力し、**dispatch 成功であっても `Full CI passed: false` / `Merge approved: false`** として扱う。実 Full run 完了後は従来どおり `node scripts/ci-readiness.mjs --pr NUMBER` と独立レビューで受入を判定する。
+- **復旧担当（失効・取消・pending 置換・応答不明時）**:
+  - 承認消費前に pending 置換等で controller が cancel された場合と、承認消費後・POST 応答不明の場合を区別する。永続台帳で未消費を確定できない限り再要求を許さない。
+  - 送信応答不明（`dispatch-uncertain`）・GET 照合不一致（`dispatched-run-unverified`）・消費後 POST 前中断（`aborted-before-post`）では自動再送せず、消費済み記録と予約枠を保持したまま停止する。候補 run が 0 件でも未送信確定とみなさず、1 件でも手動起動との帰属を自動断定しない。旧 controller の終了・Actions 候補 run・手動操作有無・残余リスクを監査した個別判断として復旧を記録する（404・期限切れ・新承認だけで枠を解除せず、状態 branch 喪失時の盲目的な再初期化も禁止）。
+  - 受付停止は非 force 更新で `activation.status = "disabled"` を記録し、既存の消費履歴・run ID・予約を消さず、進行中の controller / Full を自動 cancel しない。
+- **C1-4 移行前提**: 状態 branch `ci-dispatch-state` の disabled 初期化、隔離 fixture での実 GitHub API 権限・非 force 競合確認、および通常 PR 1 件に限定した `pilot_restriction` 付き初回起動は、対象・回数・予算を特定した個別の実行承認後に実施する。
 
 ## ブラウザー検証の分配
 

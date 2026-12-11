@@ -11,7 +11,7 @@
 既存レビューに exact PR / head / base / mode を示す機械可読な実行承認欄を追加し、別の調整担当による PR コメントを合図として、default branch 上の起動制御（controller）が照合・一回限りの承認消費を経て正式 Full（`save_evidence=false` 固定）を `workflow_dispatch` で起動する **C1** を採択する。
 
 - コメント単独では承認にならない。承認契約と原子的消費を省いた単純な slash command、自然文の自動承認解釈は採択しない。
-- **現在の状態（C1-1）**: `.github/workflows/ci.yml` の競合設定と運用前提のみを先行整備する段階であり、**コメント起動経路・承認契約・永続台帳・状態 branch は未実装・未初期化・無効**である。現行の正式 Full 起動は引き続きレビュー担当の手動 `workflow_dispatch` のみ。
+- **現在の状態（C1-1 統合済み・C1-2/C1-3 実装済み・未有効化）**: `.github/workflows/ci.yml` の競合設定（C1-1 / PR #159 統合済み）に続き、委譲ポリシー（`.github/ci-dispatch-policy.json`）、承認・取消・コメント parser と不変 diff 検証（`scripts/ci-dispatch/contract.mjs`）、永続台帳の純粋状態遷移（`scripts/ci-dispatch/state.mjs`）、固定 API クライアント・非 force CAS・at-most-once 制御（`scripts/ci-dispatch/github.mjs`）、default-branch 信頼実行 CLI（`scripts/ci-dispatch/cli.mjs`）、および無効既定の controller workflow（`.github/workflows/ci-dispatch.yml`）と信頼境界試験（`tests/ci/dispatch-*.test.mjs`）を実装した。**状態 branch（`ci-dispatch-state`）は未初期化・受付状態は未有効化**であり、現行の正式 Full 起動は引き続きレビュー担当の手動 `workflow_dispatch` のみ。実 API 境界確認・状態 branch 初期化・通常 PR 1 件の限定有効化は C1-4 の個別承認まで実施しない。
 
 ### 全段階共通の固定条件
 

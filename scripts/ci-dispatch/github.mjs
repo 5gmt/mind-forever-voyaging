@@ -252,7 +252,12 @@ export function createGitHubDispatchClient({
         : (error.timedOut || controller.signal.aborted)
           ? "request-timeout"
           : "network-transport-error";
-      const err = new Error(sanitizeBoundedReason(`GitHub ${method} ${path} transport/timeout error: ${error.message}`));
+      const safeDetail = reasonCode === "response-body-limit-exceeded"
+        ? `response body exceeded maximum ${maxResponseBytes} bytes`
+        : reasonCode === "request-timeout"
+          ? `request timed out after ${effectiveTimeoutMs}ms`
+          : "network transport error";
+      const err = new Error(`GitHub ${method} ${path} failed (${reasonCode}: ${safeDetail})`);
       err.networkError = true;
       err.timedOut = Boolean(error.timedOut || controller.signal.aborted);
       err.bodyLimitExceeded = Boolean(error.bodyLimitExceeded);
@@ -376,11 +381,23 @@ export function createGitHubDispatchClient({
       const encoded = branchName.split("/").map(encodeURIComponent).join("/");
       const res = await apiRequest("GET", `${repoPrefix}/git/ref/heads/${encoded}`, opts);
       const returnedRef = res.json?.ref;
+      const objectType = res.json?.object?.type;
       const sha = res.json?.object?.sha;
-      if (returnedRef !== undefined && returnedRef !== `refs/heads/${branchName}`) {
-        throw new Error("Branch ref response identity mismatch from GitHub API");
+      if (returnedRef !== `refs/heads/${branchName}`) {
+        const err = new Error("Branch ref response identity mismatch from GitHub API");
+        err.reasonCode = "branch-ref-identity-mismatch";
+        throw err;
       }
-      if (!isSha(sha)) throw new Error("Invalid branch SHA from GitHub API");
+      if (objectType !== "commit") {
+        const err = new Error("Branch ref response object type must be commit");
+        err.reasonCode = "branch-ref-non-commit";
+        throw err;
+      }
+      if (!isSha(sha)) {
+        const err = new Error("Invalid branch SHA from GitHub API");
+        err.reasonCode = "invalid-branch-sha";
+        throw err;
+      }
       return sha;
     },
 
@@ -574,29 +591,65 @@ export function createGitHubDispatchClient({
     // Git Data API methods for non-force fast-forward CAS on the data-only state branch.
     async readLedger(opts = {}) {
       const encoded = policy.state_branch.split("/").map(encodeURIComponent).join("/");
-      const refRes = await apiRequest("GET", `${repoPrefix}/git/ref/heads/${encoded}`, opts);
+      const refRes = await apiRequest("GET", `${repoPrefix}/git/ref/heads/${encoded}`, {
+        ...opts,
+        allowStatuses: [200, 404],
+      });
+      if (refRes.status === 404) {
+        const err = new Error(`State branch ${policy.state_branch} is uninitialized (HTTP 404)`);
+        err.stateUninitialized = true;
+        err.status = 404;
+        err.reasonCode = "state-branch-uninitialized";
+        throw err;
+      }
+      if (refRes.json?.ref !== `refs/heads/${policy.state_branch}` || refRes.json?.object?.type !== "commit") {
+        const err = new Error("State branch ref response identity/type mismatch");
+        err.reasonCode = "state-ref-identity-mismatch";
+        throw err;
+      }
       const commitSha = refRes.json?.object?.sha;
-      if (!isSha(commitSha)) throw new Error("State branch ref did not return a valid commit SHA");
+      if (!isSha(commitSha)) {
+        const err = new Error("State branch ref did not return a valid commit SHA");
+        err.reasonCode = "state-ref-invalid-sha";
+        throw err;
+      }
 
       const commitRes = await apiRequest("GET", `${repoPrefix}/git/commits/${commitSha}`, opts);
+      if (commitRes.json?.sha !== commitSha) {
+        const err = new Error("State branch commit SHA identity mismatch");
+        err.reasonCode = "state-commit-identity-mismatch";
+        throw err;
+      }
       const treeSha = commitRes.json?.tree?.sha;
-      if (!isSha(treeSha)) throw new Error("State branch commit missing tree SHA");
+      if (!isSha(treeSha)) {
+        const err = new Error("State branch commit missing tree SHA");
+        err.reasonCode = "state-commit-missing-tree";
+        throw err;
+      }
 
       const treeRes = await apiRequest("GET", `${repoPrefix}/git/trees/${treeSha}`, opts);
-      if (treeRes.json?.truncated === true || !Array.isArray(treeRes.json?.tree)) {
-        throw new Error("State branch tree is missing or truncated");
+      if (treeRes.json?.sha !== treeSha || treeRes.json?.truncated !== false || !Array.isArray(treeRes.json?.tree)) {
+        const err = new Error("State branch tree is missing, mismatched, or truncated");
+        err.reasonCode = "state-tree-invalid";
+        throw err;
       }
       if (treeRes.json.tree.length !== 1) {
-        throw new Error(`State branch must contain exactly one data file (found ${treeRes.json.tree.length})`);
+        const err = new Error(`State branch must contain exactly one data file (found ${treeRes.json.tree.length})`);
+        err.reasonCode = "state-tree-not-single-file";
+        throw err;
       }
       const entry = treeRes.json.tree[0];
       if (entry.path !== policy.state_file || entry.type !== "blob" || entry.mode !== "100644" || !isSha(entry.sha)) {
-        throw new Error("State branch tree violates data-only single-file contract");
+        const err = new Error("State branch tree violates data-only single-file contract");
+        err.reasonCode = "state-tree-contract-violation";
+        throw err;
       }
 
       const blobRes = await apiRequest("GET", `${repoPrefix}/git/blobs/${entry.sha}`, opts);
-      if (blobRes.json?.encoding !== "base64" || typeof blobRes.json?.content !== "string") {
-        throw new Error("State branch blob missing base64 content");
+      if (blobRes.json?.sha !== entry.sha || blobRes.json?.encoding !== "base64" || typeof blobRes.json?.content !== "string") {
+        const err = new Error("State branch blob missing valid SHA or base64 content");
+        err.reasonCode = "state-blob-invalid";
+        throw err;
       }
       const rawText = Buffer.from(blobRes.json.content.replace(/\n/g, ""), "base64").toString("utf8");
       const ledger = parseLedgerJson(rawText, policy);
@@ -1012,10 +1065,19 @@ export async function runDispatchController({
       currentCommitSha = readRes.commitSha;
       currentLedger = readRes.ledger;
     } catch (error) {
+      if (error?.stateUninitialized) {
+        return buildResult({
+          ok: false,
+          code: "state-branch-uninitialized",
+          reason: `State branch ${policy.state_branch} is uninitialized; controller stops fail-closed without creating refs`,
+          nextManualAction: "Keep controller disabled until C1-4 explicitly initializes the data-only state branch; use manual workflow_dispatch.",
+        });
+      }
+      const safeCode = classifySafeErrorReason(error, "ledger-unreadable");
       return buildResult({
         ok: false,
         code: "ledger-unreadable",
-        reason: `Failed to read/validate state branch ledger: ${error.message}`,
+        reason: `Failed to read/validate state branch ledger (${safeCode})`,
         nextManualAction: "Stop and audit state branch before any dispatch; never reinitialize blindly.",
       });
     }
@@ -1024,7 +1086,7 @@ export async function runDispatchController({
       return buildResult({
         ok: false,
         code: "controller-disabled",
-        reason: `Controller activation is ${currentLedger.activation.status}`,
+        reason: "Controller activation status is disabled",
         nextManualAction: "Controller is disabled; use manual workflow_dispatch if Full CI is needed.",
       });
     }
@@ -1073,7 +1135,7 @@ export async function runDispatchController({
           return buildResult({
             ok: false,
             code: "slot-release-cas-uncertain",
-            reason: `Uncertain ref update while releasing terminal slot: ${releaseCas.error}`,
+            reason: "Uncertain ref update while releasing terminal slot",
             nextManualAction: "Inspect state branch commit history before retrying.",
           });
         }
@@ -1089,7 +1151,7 @@ export async function runDispatchController({
       return buildResult({
         ok: false,
         code: "github-verification-fetch-failed",
-        reason: `Failed to fetch PR/review/diff metadata: ${error.message}`,
+        reason: `Failed to fetch PR/review/diff metadata (${classifySafeErrorReason(error, "github-fetch-error")})`,
         nextManualAction: "Inspect GitHub API availability; approval was not consumed.",
       });
     }
@@ -1125,7 +1187,7 @@ export async function runDispatchController({
       return buildResult({
         ok: false,
         code: "runs-list-fetch-failed",
-        reason: `Failed to list Full CI runs: ${error.message}`,
+        reason: `Failed to list Full CI runs (${classifySafeErrorReason(error, "runs-list-error")})`,
         nextManualAction: "Inspect GitHub Actions API availability; approval was not consumed.",
       });
     }
@@ -1409,14 +1471,14 @@ export async function runDispatchController({
           postStartedAt: null,
           postFinishedAt: null,
           now: now(),
-          reason: `${prePostError.code}: ${prePostError.reason}`,
+          reason: prePostError.code,
           candidateRunIds: [],
         });
         const note = recordAuditObservation(updated, policy, {
           invocationId,
           now: now(),
           event: "aborted-before-post-zero-dispatches",
-          reason: prePostError.reason,
+          reason: prePostError.code,
         });
         const cas = await ledgerStore.compareAndSwapLedger({
           expectedParentSha: latestForAbort.commitSha,
@@ -1433,7 +1495,7 @@ export async function runDispatchController({
     return buildResult({
       ok: false,
       code: prePostError.code,
-      reason: prePostError.reason,
+      reason: prePostError.code,
       approvalDecision: "revoked-or-invalidated-before-post",
       consumptionDecision: "consumed-permanent",
       dispatchDecision: "aborted-before-post",
@@ -1498,7 +1560,7 @@ export async function runDispatchController({
           identityVerified = true;
           recordedAttempt = 1;
         } else {
-          identityError = `${idCheck.code}: ${idCheck.reason}`;
+          identityError = idCheck.code;
           if (isPositiveSafeInteger(getRes.run.run_attempt)) recordedAttempt = getRes.run.run_attempt;
         }
       }

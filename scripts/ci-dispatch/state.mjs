@@ -926,6 +926,7 @@ export function evaluateExistingRunsGate({
   }
 
   const fullRuns = [];
+  let observedWorkflowId = null;
   for (const r of visibleFullRuns) {
     if (!r || typeof r !== "object" || Array.isArray(r)) {
       return {
@@ -948,6 +949,31 @@ export function evaluateExistingRunsGate({
         reason: "Visible workflow run entry is missing required id, status, path, event, head_sha, or run_attempt",
       };
     }
+    if (r.path !== policy.workflow_path) {
+      return {
+        ok: false,
+        code: "unexpected-workflow-run-path",
+        reason: `Dedicated Full workflow runs listing contained unexpected workflow path for run ${r.id}`,
+      };
+    }
+    if (r.workflow_id !== undefined) {
+      if (!isPositiveSafeInteger(r.workflow_id)) {
+        return {
+          ok: false,
+          code: "malformed-run-entry",
+          reason: `Visible workflow run ${r.id} has invalid workflow_id`,
+        };
+      }
+      if (observedWorkflowId === null) {
+        observedWorkflowId = r.workflow_id;
+      } else if (r.workflow_id !== observedWorkflowId) {
+        return {
+          ok: false,
+          code: "inconsistent-workflow-id",
+          reason: `Dedicated Full workflow runs listing returned conflicting workflow_id values (${observedWorkflowId} vs ${r.workflow_id})`,
+        };
+      }
+    }
     if (r.repository !== undefined) {
       if (
         !r.repository ||
@@ -962,9 +988,7 @@ export function evaluateExistingRunsGate({
         };
       }
     }
-    if (r.path === policy.workflow_path) {
-      fullRuns.push(r);
-    }
+    fullRuns.push(r);
   }
 
   const nonTerminal = fullRuns.filter(r => r.status !== "completed");
@@ -972,7 +996,7 @@ export function evaluateExistingRunsGate({
     return {
       ok: false,
       code: "busy-existing-full-run",
-      reason: `Another Full CI run is currently non-terminal (${nonTerminal.map(r => `${r.id}:${r.status}`).join(", ")})`,
+      reason: `Another Full CI run is currently non-terminal (run IDs: ${nonTerminal.map(r => r.id).join(", ")})`,
       activeRunIds: nonTerminal.map(r => r.id),
     };
   }
@@ -1000,7 +1024,7 @@ export function evaluateExistingRunsGate({
     return {
       ok: false,
       code: "ambiguous-same-head-run-title",
-      reason: `Latest Full run ${latest.id} for head ${tuple.head.slice(0, 7)} targets a different base/title (${sanitizeBoundedReason(latest.display_title, 100)})`,
+      reason: `Latest Full run ${latest.id} for head ${tuple.head.slice(0, 7)} targets a different base/title`,
       existingRunId: latest.id,
     };
   }
