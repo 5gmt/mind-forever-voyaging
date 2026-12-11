@@ -1049,6 +1049,56 @@ test("P1-B: unresolved 422 gates delayed sibling mutations and root-ref uncertai
     assert.ok(out.report.cas.candidateA?.uncertain && out.report.cas.candidateB?.uncertain);
   }
 
+  // 2b. Staggered sibling with GET cap reached EXACTLY on 422 verification under a fixed test clock:
+  //     must settle promptly (zero microtask spin / no hang), latch halt immediately, retain both outcomes,
+  //     issue ZERO further outgoing mutations and ZERO retries.
+  {
+    let seenCasCommits = 0;
+    let aHit422 = false;
+    let mutationsAfterA422 = 0;
+    const server = createSimulatedGitHubServer({
+      patchMode: "patch-422-unadvanced",
+      onMutation: async ({ method, path }) => {
+        if (aHit422) mutationsAfterA422 += 1;
+        if (method === "POST" && path.endsWith("/git/commits")) {
+          seenCasCommits += 1;
+          // Delay Candidate B so Candidate A reaches PATCH 422 first and exhausts GET cap on 422 verify,
+          // then Candidate B attempts PATCH and must promptly observe latched halt without spinning.
+          if (seenCasCommits === 3) await new Promise(r => setTimeout(r, 20));
+        }
+        if (method === "PATCH" && path.endsWith(`/git/refs/heads/${FIXTURE_STATE_BRANCH}`)) {
+          aHit422 = true;
+        }
+        return null;
+      },
+    });
+    const start = Date.now();
+    const out = await runDispatchProbe({
+      env: makeProbeEnv(),
+      repoRoot: REPO_ROOT,
+      fetchImpl: server.fetchImpl,
+      verifyCheckout: trustedOk,
+      maxGetRequests: 19, // Exact GETs consumed up to CAS start; 20th GET is A's 422 verification!
+      clockMs: () => Date.parse("2026-12-11T00:00:00Z"), // Fixed clock: would loop forever if gate were never cleared!
+      writeSummary: () => {},
+    });
+    const elapsedMs = Date.now() - start;
+    assert.ok(elapsedMs < 1000, `Expected prompt settlement on exhausted 422 GET budget, took ${elapsedMs}ms`);
+    assert.equal(out.exitCode, 1);
+    assert.equal(out.report.code, "cas-outcome-uncertain");
+    assert.equal(out.report.guardCounters.mutationsHalted, true);
+    assert.equal(out.report.guardCounters.haltReason, "probe-ref-patch-422-verify-budget-exhausted");
+    assert.equal(out.report.guardCounters.getCount, 19);
+    assert.equal(server.patchCount, 1);
+    assert.equal(mutationsAfterA422, 0);
+    assert.equal(server.deleteCalls, 0);
+    assert.ok(out.report.cas.candidateA?.uncertain && out.report.cas.candidateB?.uncertain);
+    assert.equal(out.report.cas.finalFixtureState, "unknown");
+    assert.ok(out.report.cas.finalReadError);
+    assert.ok(out.report.requestLog.some(e => e.decision === "uncertain:verify-422-get-budget-exceeded"));
+    assert.ok(out.report.requestLog.some(e => e.decision === "blocked:probe-get-budget-exceeded"));
+  }
+
   // 3. Root-ref creation uncertainty preserves all observed root object SHAs and performs bounded read-only GET reconciliation (no retry/DELETE).
   for (const [failureMode, expectedState] of [
     ["500-created", "exists"],

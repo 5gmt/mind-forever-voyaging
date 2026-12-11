@@ -348,7 +348,7 @@ export function createGuardedProbeFetch({
   let forbiddenRequestsBlocked = 0;
   let mutationsHalted = false;
   let haltReason = null;
-  let pending422VerifyPromise = null;
+  const pending422Verifications = new Set();
   let seq = 0;
 
   function latchHalt(reasonCode) {
@@ -562,6 +562,25 @@ export function createGuardedProbeFetch({
    *   outgoing mutation can be issued!
    */
   function start422Verification(patchHeaders) {
+    // Handle exhausted GET budget or expired deadline synchronously without publishing a pending gate.
+    if (deadlineMs - clockMs() <= 0) {
+      latchHalt("probe-deadline-exceeded");
+      const deadlineErr = makeGuardError("probe-deadline-exceeded", "Probe shared absolute deadline exceeded before 422 verification", {
+        deadlineExceeded: true,
+        timedOut: true,
+      });
+      recordAudit({ method: "GET", path: fixtureRefGetPath, status: 0, ok: false, decision: "uncertain:verify-422-deadline-exceeded" });
+      cached422GetResults.push({ ok: false, error: deadlineErr });
+      return Promise.resolve();
+    }
+    if (getCount + 1 > maxGetRequests) {
+      latchHalt("probe-ref-patch-422-verify-budget-exhausted");
+      const budgetErr = makeGuardError("probe-get-budget-exceeded", `Probe GET request cap (${maxGetRequests}) exceeded during 422 verification`);
+      recordAudit({ method: "GET", path: fixtureRefGetPath, status: 0, ok: false, decision: "uncertain:verify-422-get-budget-exceeded" });
+      cached422GetResults.push({ ok: false, error: budgetErr });
+      return Promise.resolve();
+    }
+
     const verifyHeaders = {
       Accept: "application/vnd.github+json",
       "X-GitHub-Api-Version": EXPECTED_API_VERSION,
@@ -574,15 +593,10 @@ export function createGuardedProbeFetch({
       verifyHeaders.Authorization = authHeader;
     }
 
-    const promise = (async () => {
-      if (getCount + 1 > maxGetRequests) {
-        latchHalt("probe-ref-patch-422-verify-budget-exhausted");
-        const budgetErr = makeGuardError("probe-get-budget-exceeded", `Probe GET request cap (${maxGetRequests}) exceeded during 422 verification`);
-        recordAudit({ method: "GET", path: fixtureRefGetPath, status: 0, ok: false, decision: "uncertain:verify-422-get-budget-exceeded" });
-        cached422GetResults.push({ ok: false, error: budgetErr });
-        return;
-      }
-      getCount += 1;
+    getCount += 1;
+    let settled = false;
+    let promise;
+    promise = (async () => {
       try {
         const vRes = await executeBoundedFetch({
           url: `${EXPECTED_API_BASE_URL}${fixtureRefGetPath}`,
@@ -644,18 +658,19 @@ export function createGuardedProbeFetch({
         });
         cached422GetResults.push({ ok: false, error });
       } finally {
-        if (pending422VerifyPromise === promise) {
-          pending422VerifyPromise = null;
-        }
+        settled = true;
+        pending422Verifications.delete(promise);
       }
     })();
 
-    pending422VerifyPromise = promise;
+    if (!settled) {
+      pending422Verifications.add(promise);
+    }
     return promise;
   }
 
   async function waitForPending422Verification(auditMethod) {
-    while (pending422VerifyPromise !== null) {
+    while (!mutationsHalted && pending422Verifications.size > 0) {
       const waitRemaining = deadlineMs - clockMs();
       if (waitRemaining <= 0) {
         latchHalt("probe-deadline-exceeded");
@@ -666,10 +681,11 @@ export function createGuardedProbeFetch({
           uncertain: true,
         });
       }
+      const batch = [...pending422Verifications];
       let waitTimer = null;
       try {
         await Promise.race([
-          pending422VerifyPromise,
+          Promise.all(batch),
           new Promise((_, rejectWait) => {
             waitTimer = setTimeout(() => {
               latchHalt("probe-deadline-exceeded");
@@ -815,9 +831,15 @@ export function createGuardedProbeFetch({
       }
     }
 
-    // Mutation path: gate behind any unresolved 422 verification first!
-    await waitForPending422Verification(auditMethod);
-
+    // Mutation path: fail immediately if already halted; otherwise wait for any pending 422
+    // verification and recheck synchronously at admission before any outgoing mutation.
+    if (mutationsHalted) {
+      recordAudit({ method: auditMethod, path: "<blocked:mutations-halted>", status: 0, ok: false, decision: `blocked:mutations-halted:${haltReason}` });
+      throw makeGuardError("probe-mutations-halted", `Probe halted further mutations after ${haltReason}`, { uncertain: true });
+    }
+    while (!mutationsHalted && pending422Verifications.size > 0) {
+      await waitForPending422Verification(auditMethod);
+    }
     if (mutationsHalted) {
       recordAudit({ method: auditMethod, path: "<blocked:mutations-halted>", status: 0, ok: false, decision: `blocked:mutations-halted:${haltReason}` });
       throw makeGuardError("probe-mutations-halted", `Probe halted further mutations after ${haltReason}`, { uncertain: true });
