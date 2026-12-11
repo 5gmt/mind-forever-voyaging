@@ -6,10 +6,6 @@ on:
 
 permissions: {}
 
-concurrency:
-  group: ci-dispatch-controller-${{ github.repository }}
-  cancel-in-progress: false
-
 jobs:
   dispatch-full:
     # Coarse pre-filter only; strict authorization and exact command parsing run inside cli.mjs.
@@ -20,6 +16,9 @@ jobs:
         github.event.issue.pull_request != null &&
         startsWith(github.event.comment.body, '/amfv full run ')
       }}
+    concurrency:
+      group: ci-dispatch-controller-${{ github.repository }}
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -47,4 +46,5 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITHUB_REPOSITORY_ID: ${{ github.repository_id }}
+          GITHUB_WORKFLOW_SHA: ${{ github.workflow_sha }}
         run: node scripts/ci-dispatch/cli.mjs

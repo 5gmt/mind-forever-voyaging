@@ -60,6 +60,7 @@ function makeActionsEnv(overrides = {}) {
     GITHUB_REPOSITORY_ID: String(policy.repository_id),
     GITHUB_REF: `refs/heads/${policy.target_branch}`,
     GITHUB_WORKFLOW_REF: `${policy.repository}/${EXPECTED_DISPATCH_WORKFLOW_PATH}@refs/heads/${policy.target_branch}`,
+    GITHUB_WORKFLOW_SHA: BASE,
     GITHUB_SHA: BASE,
     GITHUB_RUN_ID: "77001",
     GITHUB_RUN_ATTEMPT: "1",
@@ -154,7 +155,7 @@ function makeRestFile(filename = "app/localization.ts", sha = BLOB_NEW) {
   };
 }
 
-test("ci-dispatch.yml enforces issue_comment created, separate Option C concurrency, least permissions, SHA-pinned trusted checkout, and no PR execution", () => {
+test("ci-dispatch.yml enforces issue_comment created, job-scoped Option C concurrency, least permissions, SHA-pinned trusted checkout, workflow SHA binding, and no PR execution", () => {
   const dispatchYml = readFileSync(resolve(REPO_ROOT, ".github/workflows/ci-dispatch.yml"), "utf8");
   const fullYml = readFileSync(resolve(REPO_ROOT, ".github/workflows/ci.yml"), "utf8");
 
@@ -169,12 +170,13 @@ test("ci-dispatch.yml enforces issue_comment created, separate Option C concurre
   const permPairs = [...jobPerms.matchAll(/^ {6}([a-z-]+): ([a-z]+)$/gm)].map(([, k, v]) => `${k}:${v}`);
   assert.deepEqual(permPairs.sort(), ["actions:write", "contents:write", "issues:read", "pull-requests:read"]);
 
-  // Separate repository-fixed concurrency group with Option C (cancel-in-progress: false, default queue).
-  const conc = dispatchYml.match(/^concurrency:\n((?: {2}.*\n)+)/m)?.[1];
+  // Job-scoped repository-fixed concurrency group with Option C (so skipped ordinary comments don't displace pending eligible runs).
+  assert.doesNotMatch(dispatchYml, /^concurrency:/m);
+  const conc = dispatchYml.match(/^ {4}concurrency:\n((?: {6}.*\n)+)/m)?.[1];
   assert.ok(conc);
-  assert.match(conc, /^ {2}group: ci-dispatch-controller-\$\{\{ github\.repository \}\}$/m);
-  assert.match(conc, /^ {2}cancel-in-progress: false$/m);
-  assert.doesNotMatch(conc, /^ {2}queue:/m);
+  assert.match(conc, /^ {6}group: ci-dispatch-controller-\$\{\{ github\.repository \}\}$/m);
+  assert.match(conc, /^ {6}cancel-in-progress: false$/m);
+  assert.doesNotMatch(conc, /^ {6}queue:/m);
 
   // Coarse pre-filter excludes non-PR issues and ordinary comments.
   assert.match(dispatchYml, /github\.event_name == 'issue_comment'/);
@@ -196,6 +198,7 @@ test("ci-dispatch.yml enforces issue_comment created, separate Option C concurre
   assert.match(dispatchYml, /persist-credentials: false/);
   assert.match(dispatchYml, /package-manager-cache: false/);
   assert.match(dispatchYml, /node-version: '22'/);
+  assert.match(dispatchYml, /GITHUB_WORKFLOW_SHA: \$\{\{ github\.workflow_sha \}\}/);
 
   // Never interpolate untrusted comment/PR strings in run:, never run npm ci/install, no continue-on-error.
   const runLines = [...dispatchYml.matchAll(/^\s+run:.*$/gm)].map(m => m[0]);
@@ -207,16 +210,17 @@ test("ci-dispatch.yml enforces issue_comment created, separate Option C concurre
   assert.equal(checkFullWorkflowCancelInProgressFalse(fullYml.replace("cancel-in-progress: false", "cancel-in-progress: true")), false);
 });
 
-test("validateActionsEnvironment and verifyTrustedCheckout fail closed on mismatched repo, workflow ref, SHA, dirty tree, or non-PR issue", t => {
+test("validateActionsEnvironment and verifyTrustedCheckout fail closed on mismatched repo, workflow ref/SHA, dirty tree, or non-PR issue", t => {
   const { command } = makeApprovalArtifacts();
   const validEnv = makeActionsEnv();
   const validEvent = makeCommentEvent({ body: command });
 
   const ok = validateActionsEnvironment({ env: validEnv, eventPayload: validEvent, policy });
   assert.equal(ok.ok, true);
+  assert.equal(ok.workflowSha, BASE);
   assert.equal(ok.invocationId, "gh-77001-1");
 
-  // Environment trust-boundary violations.
+  // Environment trust-boundary violations (including missing/invalid/mismatched GITHUB_WORKFLOW_SHA).
   for (const [label, envPatch, expectedCode] of [
     ["not actions", { GITHUB_ACTIONS: "false" }, "not-github-actions"],
     ["wrong event", { GITHUB_EVENT_NAME: "pull_request" }, "unexpected-event-name"],
@@ -225,6 +229,9 @@ test("validateActionsEnvironment and verifyTrustedCheckout fail closed on mismat
     ["wrong ref", { GITHUB_REF: "refs/heads/feat/pr" }, "env-ref-mismatch"],
     ["wrong workflow ref", { GITHUB_WORKFLOW_REF: `${policy.repository}/.github/workflows/ci-dispatch.yml@refs/heads/feat/pr` }, "env-workflow-ref-mismatch"],
     ["bad sha", { GITHUB_SHA: "not-a-sha" }, "env-sha-invalid"],
+    ["missing workflow sha", { GITHUB_WORKFLOW_SHA: undefined }, "env-workflow-sha-invalid"],
+    ["invalid workflow sha", { GITHUB_WORKFLOW_SHA: "not-a-sha" }, "env-workflow-sha-invalid"],
+    ["mismatched workflow sha", { GITHUB_WORKFLOW_SHA: HEAD }, "env-workflow-sha-mismatch"],
     ["bad run attempt", { GITHUB_RUN_ATTEMPT: "0" }, "env-run-id-invalid"],
   ]) {
     assert.equal(
@@ -713,4 +720,225 @@ test("C1-2 carry-over checks: strict getBranchSha/readLedger ref & object type, 
       assert.equal(allSurfaces.includes(forbidden), false, `must not leak ${forbidden}`);
     }
   }
+});
+
+test("runDispatchCli never fabricates not-consumed or postCount=0 on unexpected controller exceptions while preserving genuine zero on disabled/404", async t => {
+  const trustedCheckoutOk = () => ({
+    ok: true,
+    headSha: BASE,
+    policy,
+    policyDigest,
+    workflowCancelInProgressFalse: true,
+  });
+
+  const makeEnabledFixture = async (reviewId, suffix) => {
+    const bareRepoDir = mkdtempSync(join(tmpdir(), `amfv-cli-p1-${suffix}-`));
+    t.after(() => rmSync(bareRepoDir, { recursive: true, force: true }));
+    execFileSync("git", ["init", "--bare", "--quiet", bareRepoDir], { stdio: "ignore" });
+    const store = createBareGitLedgerStore({ bareRepoDir, policy });
+    const init = store.initDisabledLedger({ policyDigest, adoptedSourceSha: BASE, now: "2026-12-10T09:00:00Z" });
+    const enabled = enableLedger(init.ledger, policy, { policyDigest, adoptedSourceSha: BASE, now: "2026-12-10T09:30:00Z" });
+    assert.equal((await store.compareAndSwapLedger({ expectedParentSha: init.commitSha, nextLedger: enabled, message: "enable" })).ok, true);
+    const { review, command } = makeApprovalArtifacts({ pr: 160, head: HEAD, base: BASE, reviewId });
+    return { store, review, command };
+  };
+
+  const makeHealthyMock = (review, { onDispatch }) => ({
+    async getTargetBranchSha() { return BASE; },
+    async getBranchSha() { return HEAD; },
+    async getPullRequest() { return makePrObject(160, HEAD, BASE); },
+    async isBaseIncluded() { return true; },
+    async getImmutableDiff() {
+      return diffImmutableGitTrees({
+        baseSha: BASE,
+        headSha: HEAD,
+        baseTree: [{ path: "app/localization.ts", mode: "100644", type: "blob", sha: BLOB_OLD }],
+        headTree: [{ path: "app/localization.ts", mode: "100644", type: "blob", sha: BLOB_NEW }],
+        baseTruncated: false,
+        headTruncated: false,
+      });
+    },
+    async listPullRequestReviews() { return { reviews: [review], complete: true }; },
+    async listPullRequestFiles() { return { files: [makeRestFile("app/localization.ts", BLOB_NEW)], complete: true }; },
+    async getUserRepositoryPermission() { return "admin"; },
+    async listFullWorkflowRuns() { return { runs: [], complete: true }; },
+    async listWorkflowRunAttemptJobs() { return { jobs: [], complete: true }; },
+    async getWorkflowRun(runId) {
+      return {
+        ok: true,
+        status: 200,
+        run: {
+          id: runId,
+          repository: { id: policy.repository_id, full_name: policy.repository },
+          path: policy.workflow_path,
+          workflow_id: 330896169,
+          event: "workflow_dispatch",
+          head_sha: HEAD,
+          head_branch: "feat/normal-app-change",
+          display_title: fullRunTitle(HEAD, BASE),
+          status: "queued",
+          conclusion: null,
+          run_attempt: 1,
+          created_at: "2026-12-10T11:01:00Z",
+          run_started_at: "2026-12-10T11:01:05Z",
+        },
+        error: null,
+      };
+    },
+    async dispatchWorkflow() {
+      return onDispatch();
+    },
+  });
+
+  // 1. Unexpected exception AFTER confirmed CAS and AFTER actual dispatchWorkflow POST (e.g., now() throws right after POST).
+  {
+    const { store, review, command } = await makeEnabledFixture(8911, "post-post");
+    let observedPostCalls = 0;
+    let dispatched = false;
+    const github = makeHealthyMock(review, {
+      onDispatch: () => {
+        observedPostCalls += 1;
+        dispatched = true;
+        return { ok: true, status: 200, workflowRunId: 880911 };
+      },
+    });
+    const out = await runDispatchCli({
+      env: makeActionsEnv(),
+      repoRoot: REPO_ROOT,
+      eventPayload: makeCommentEvent({ body: command }),
+      github,
+      ledgerStore: store,
+      verifyCheckout: trustedCheckoutOk,
+      now: () => {
+        if (dispatched) throw new Error("clock-failure-after-post");
+        return "2026-12-10T11:01:00Z";
+      },
+      writeSummary: () => {},
+    });
+    assert.equal(observedPostCalls, 1);
+    assert.equal(out.exitCode, 1);
+    assert.equal(out.stdoutRecord.ciPassed, false);
+    assert.equal(out.stdoutRecord.mergeApproved, false);
+    // Durable consumption remains in bare ledger (no rollback/reset).
+    const persisted = store.readLedger().ledger;
+    assert.ok(persisted.consumed_reviews["8911"]);
+    assert.ok(persisted.active_slot);
+    // Must NEVER report not-consumed or postCount=0 after POST!
+    assert.equal(out.result.consumptionDecision, "consumed-permanent");
+    assert.equal(out.result.dispatchDecision, "uncertain-after-post-attempt");
+    assert.equal(out.result.postCount, 1);
+    assert.equal(out.stdoutRecord.postCount, 1);
+    assert.equal(out.result.runId, 880911);
+    assert.doesNotMatch(out.summaryMarkdown, /`not-consumed`/);
+    assert.doesNotMatch(out.summaryMarkdown, /POST count \| `0`/);
+    assert.match(out.summaryMarkdown, /POST count \| `1`/);
+    assert.match(out.summaryMarkdown, /Full CI passed \| `false`/);
+    assert.match(out.summaryMarkdown, /Merge approved \| `false`/);
+  }
+
+  // 2. Unexpected exception AFTER confirmed CAS consumption and BEFORE POST (postStartedAt now() throws).
+  {
+    const { store, review, command } = await makeEnabledFixture(8912, "post-consume");
+    let observedPostCalls = 0;
+    let nowCalls = 0;
+    const github = makeHealthyMock(review, {
+      onDispatch: () => {
+        observedPostCalls += 1;
+        return { ok: true, status: 200, workflowRunId: 880912 };
+      },
+    });
+    const out = await runDispatchCli({
+      env: makeActionsEnv(),
+      repoRoot: REPO_ROOT,
+      eventPayload: makeCommentEvent({ body: command }),
+      github,
+      ledgerStore: store,
+      verifyCheckout: trustedCheckoutOk,
+      now: () => {
+        nowCalls += 1;
+        // 1: first snapshot, 2: consumeApprovalAndReserve, 3: second snapshot, 4: final clock check, 5: postStartedAt (right before POST)
+        if (nowCalls === 5) throw new Error("clock-failure-after-consume-before-post");
+        return "2026-12-10T11:01:00Z";
+      },
+      writeSummary: () => {},
+    });
+    assert.equal(observedPostCalls, 0);
+    assert.equal(out.exitCode, 1);
+    assert.ok(store.readLedger().ledger.consumed_reviews["8912"]);
+    assert.equal(out.result.consumptionDecision, "consumed-permanent");
+    assert.equal(out.result.dispatchDecision, "unknown-inspect-ledger-and-runs");
+    assert.equal(out.result.postCount, null);
+    assert.equal(out.stdoutRecord.postCount, null);
+    assert.match(out.summaryMarkdown, /POST count \| `unknown \(inspect ledger and runs\)`/);
+    assert.doesNotMatch(out.summaryMarkdown, /`not-consumed`/);
+  }
+
+  // 3. Unexpected exception BEFORE consumption (e.g., clock throws during consumeApprovalAndReserve):
+  // real ledger has 0 consumption and 0 POSTs, while CLI stays conservative (unknown, NOT fabricated 0/not-consumed).
+  {
+    const { store, review, command } = await makeEnabledFixture(8913, "pre-consume");
+    let observedPostCalls = 0;
+    let nowCalls = 0;
+    const github = makeHealthyMock(review, {
+      onDispatch: () => {
+        observedPostCalls += 1;
+        return { ok: true, status: 200, workflowRunId: 880913 };
+      },
+    });
+    const out = await runDispatchCli({
+      env: makeActionsEnv(),
+      repoRoot: REPO_ROOT,
+      eventPayload: makeCommentEvent({ body: command }),
+      github,
+      ledgerStore: store,
+      verifyCheckout: trustedCheckoutOk,
+      now: () => {
+        nowCalls += 1;
+        // 1: first snapshot; 2: inside consumeApprovalAndReserve before CAS
+        if (nowCalls === 2) throw new Error("unexpected-clock-error-before-cas");
+        return "2026-12-10T11:01:00Z";
+      },
+      writeSummary: () => {},
+    });
+    assert.equal(observedPostCalls, 0);
+    assert.equal(Object.keys(store.readLedger().ledger.consumed_reviews).length, 0);
+    assert.equal(store.readLedger().ledger.active_slot, null);
+    assert.equal(out.exitCode, 1);
+    assert.equal(out.result.consumptionDecision, "unknown-inspect-ledger");
+    assert.equal(out.result.dispatchDecision, "unknown-inspect-ledger-and-runs");
+    assert.equal(out.result.postCount, null);
+    assert.equal(out.stdoutRecord.postCount, null);
+    assert.match(out.summaryMarkdown, /POST count \| `unknown \(inspect ledger and runs\)`/);
+  }
+
+  // 4. Normal disabled and uninitialized 404 preserve genuine postCount=0 and not-consumed.
+  {
+    const { command } = makeApprovalArtifacts({ pr: 160, head: HEAD, base: BASE, reviewId: 8914 });
+    const client404 = createGitHubDispatchClient({
+      policy,
+      token: "ghs_test_token",
+      fetchImpl: async url => {
+        if (url.endsWith(`/git/ref/heads/${policy.state_branch}`)) return makeResponse(404, { message: "Not Found" });
+        throw new Error(`Unexpected ${url}`);
+      },
+    });
+    const out404 = await runDispatchCli({
+      env: makeActionsEnv(),
+      repoRoot: REPO_ROOT,
+      eventPayload: makeCommentEvent({ body: command }),
+      github: client404,
+      ledgerStore: client404,
+      verifyCheckout: trustedCheckoutOk,
+      writeSummary: () => {},
+    });
+    assert.equal(out404.exitCode, 1);
+    assert.equal(out404.result.code, "state-branch-uninitialized");
+    assert.equal(out404.stdoutRecord.postCount, 0);
+    assert.equal(out404.stdoutRecord.consumptionDecision, "not-consumed");
+    assert.match(out404.summaryMarkdown, /POST count \| `0`/);
+  }
+
+  // 5. Direct formatter defense: missing/null postCount never defaults to 0.
+  assert.equal(formatSafeStdoutRecord({ code: "controller-unexpected-error" }).postCount, null);
+  assert.match(formatStepSummary({ code: "controller-unexpected-error" }), /POST count \| `unknown \(inspect ledger and runs\)`/);
 });

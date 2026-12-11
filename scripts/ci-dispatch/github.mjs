@@ -937,8 +937,10 @@ export async function runDispatchController({
   reconcilePollIntervalMs = 0,
   workflowCancelInProgressFalse = true,
   hooks = {},
+  observed = null,
 }) {
   let postCount = 0;
+  const track = observed && typeof observed === "object" ? observed : {};
 
   const buildResult = ({
     ok,
@@ -1239,6 +1241,7 @@ export async function runDispatchController({
       });
     }
 
+    track.casAttempted = true;
     const casRes = await ledgerStore.compareAndSwapLedger({
       expectedParentSha: currentCommitSha,
       nextLedger: reserveRes.ledger,
@@ -1247,6 +1250,8 @@ export async function runDispatchController({
     });
 
     if (casRes.ok) {
+      track.consumptionConfirmed = true;
+      track.ledgerCommitSha = casRes.commitSha;
       consumedState = {
         commitSha: casRes.commitSha,
         ledger: reserveRes.ledger,
@@ -1520,7 +1525,12 @@ export async function runDispatchController({
   let dispatchError = null;
   try {
     postCount += 1;
+    track.postAttempted = true;
+    track.postCount = postCount;
     dispatchResponse = await github.dispatchWorkflow(consumedState.verification.postInputs);
+    if (dispatchResponse?.ok && isPositiveSafeInteger(dispatchResponse.workflowRunId)) {
+      track.runId = dispatchResponse.workflowRunId;
+    }
   } catch (error) {
     dispatchError = error;
   }

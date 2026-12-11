@@ -147,6 +147,17 @@ export function validateActionsEnvironment({ env, eventPayload, policy }) {
   if (!isSha(trustedDefaultSha)) {
     return { ok: false, code: "env-sha-invalid", reason: "GITHUB_SHA is missing or invalid" };
   }
+  const workflowSha = env.GITHUB_WORKFLOW_SHA;
+  if (!isSha(workflowSha)) {
+    return { ok: false, code: "env-workflow-sha-invalid", reason: "GITHUB_WORKFLOW_SHA is missing or invalid" };
+  }
+  if (workflowSha !== trustedDefaultSha) {
+    return {
+      ok: false,
+      code: "env-workflow-sha-mismatch",
+      reason: "GITHUB_WORKFLOW_SHA does not match trusted default-branch GITHUB_SHA",
+    };
+  }
   const controllerRunId = parsePositiveDecimalEnv(env.GITHUB_RUN_ID);
   const controllerRunAttempt = parsePositiveDecimalEnv(env.GITHUB_RUN_ATTEMPT);
   if (!controllerRunId || !controllerRunAttempt) {
@@ -179,6 +190,7 @@ export function validateActionsEnvironment({ env, eventPayload, policy }) {
   return {
     ok: true,
     trustedDefaultSha,
+    workflowSha,
     controllerRunId,
     controllerRunAttempt,
     invocationId: `gh-${controllerRunId}-${controllerRunAttempt}`,
@@ -187,10 +199,15 @@ export function validateActionsEnvironment({ env, eventPayload, policy }) {
   };
 }
 
+function normalizeObservedPostCount(value) {
+  return Number.isSafeInteger(value) && value >= 0 ? value : null;
+}
+
 /**
  * Formats a controlled, safe job summary without ever interpolating untrusted
  * comment/review/PR/HTTP body text or secrets. Separates dispatch outcome from
- * Full CI pass and merge approval.
+ * Full CI pass and merge approval, and reports unknown POST count explicitly
+ * rather than defaulting to 0.
  */
 export function formatStepSummary(result, context = {}) {
   const safeCode = typeof result?.code === "string" && /^[a-z0-9][a-z0-9._:-]{0,80}$/.test(result.code)
@@ -199,20 +216,22 @@ export function formatStepSummary(result, context = {}) {
   const candidates = Array.isArray(result?.candidateRunIds) && result.candidateRunIds.length > 0
     ? result.candidateRunIds.filter(isPositiveSafeInteger).join(", ")
     : "none";
+  const postCount = normalizeObservedPostCount(result?.postCount);
+  const postCountDisplay = postCount === null ? "unknown (inspect ledger and runs)" : String(postCount);
   const lines = [
     "## Guarded Full CI Dispatch Controller (#158)",
     "",
     "| Field | Value |",
     "| --- | --- |",
     `| Result code | \`${safeCode}\` |`,
-    `| Approval decision | \`${String(result?.approvalDecision ?? "rejected")}\` |`,
-    `| Consumption decision | \`${String(result?.consumptionDecision ?? "not-consumed")}\` |`,
-    `| Dispatch decision | \`${String(result?.dispatchDecision ?? "not-dispatched")}\` |`,
-    `| Run verification | \`${String(result?.runVerification ?? "not-applicable")}\` |`,
-    `| POST count | \`${Number.isSafeInteger(result?.postCount) ? result.postCount : 0}\` |`,
+    `| Approval decision | \`${String(result?.approvalDecision ?? "unknown-inspect-ledger-and-runs")}\` |`,
+    `| Consumption decision | \`${String(result?.consumptionDecision ?? "unknown-inspect-ledger")}\` |`,
+    `| Dispatch decision | \`${String(result?.dispatchDecision ?? "unknown-inspect-ledger-and-runs")}\` |`,
+    `| Run verification | \`${String(result?.runVerification ?? "unknown-inspect-ledger-and-runs")}\` |`,
+    `| POST count | \`${postCountDisplay}\` |`,
     `| Dispatched run ID | \`${isPositiveSafeInteger(result?.runId) ? result.runId : "none"}\` |`,
     `| Unattributed candidate runs | \`${candidates}\` |`,
-    `| Ledger commit SHA | \`${isSha(result?.ledgerCommitSha) ? result.ledgerCommitSha : "unchanged"}\` |`,
+    `| Ledger commit SHA | \`${isSha(result?.ledgerCommitSha) ? result.ledgerCommitSha : "unchanged-or-unknown"}\` |`,
     `| Persist error code | \`${typeof result?.persistError === "string" && /^[a-z0-9][a-z0-9._:-]{0,63}$/.test(result.persistError) ? result.persistError : "none"}\` |`,
     `| PR number | \`${isPositiveSafeInteger(context.prNumber) ? context.prNumber : "unknown"}\` |`,
     `| Comment ID | \`${isPositiveSafeInteger(context.commentId) ? context.commentId : "unknown"}\` |`,
@@ -236,13 +255,13 @@ export function formatSafeStdoutRecord(result, context = {}) {
   return {
     ok: Boolean(result?.ok),
     code: safeCode,
-    approvalDecision: result?.approvalDecision ?? "rejected",
-    consumptionDecision: result?.consumptionDecision ?? "not-consumed",
-    dispatchDecision: result?.dispatchDecision ?? "not-dispatched",
-    runVerification: result?.runVerification ?? "not-applicable",
+    approvalDecision: result?.approvalDecision ?? "unknown-inspect-ledger-and-runs",
+    consumptionDecision: result?.consumptionDecision ?? "unknown-inspect-ledger",
+    dispatchDecision: result?.dispatchDecision ?? "unknown-inspect-ledger-and-runs",
+    runVerification: result?.runVerification ?? "unknown-inspect-ledger-and-runs",
     ciPassed: false,
     mergeApproved: false,
-    postCount: Number.isSafeInteger(result?.postCount) ? result.postCount : 0,
+    postCount: normalizeObservedPostCount(result?.postCount),
     runId: isPositiveSafeInteger(result?.runId) ? result.runId : null,
     candidateRunIds: Array.isArray(result?.candidateRunIds) ? result.candidateRunIds.filter(isPositiveSafeInteger) : [],
     ledgerCommitSha: isSha(result?.ledgerCommitSha) ? result.ledgerCommitSha : null,
@@ -274,6 +293,37 @@ function makeEarlyFailure(code, nextManualAction) {
     runId: null,
     candidateRunIds: [],
     ledgerCommitSha: null,
+    persistError: null,
+  };
+}
+
+/**
+ * Conservative failure record for ANY unexpected exception after entering
+ * runDispatchController. Never fabricates `not-consumed` or `postCount: 0`
+ * from the absence of a normal return value; preserves observed consumption /
+ * POST counts when known and uses `null` / `unknown-*` otherwise.
+ */
+function makeUnexpectedControllerFailure(code, observed = {}) {
+  const consumptionConfirmed = observed.consumptionConfirmed === true;
+  const postAttempted = observed.postAttempted === true;
+  const observedPosts = Number.isSafeInteger(observed.postCount) && observed.postCount > 0
+    ? observed.postCount
+    : null;
+  return {
+    ok: false,
+    code,
+    reason: code,
+    approvalDecision: consumptionConfirmed ? "approved" : "unknown-inspect-ledger-and-runs",
+    consumptionDecision: consumptionConfirmed ? "consumed-permanent" : "unknown-inspect-ledger",
+    dispatchDecision: postAttempted ? "uncertain-after-post-attempt" : "unknown-inspect-ledger-and-runs",
+    runVerification: "unknown-inspect-ledger-and-runs",
+    ciPassed: false,
+    mergeApproved: false,
+    nextManualAction: "Controller threw an unexpected error after entry; audit state branch ledger and Actions runs manually before any recovery or re-request. Do NOT assume unconsumed or zero POSTs.",
+    postCount: postAttempted ? observedPosts : null,
+    runId: isPositiveSafeInteger(observed.runId) ? observed.runId : null,
+    candidateRunIds: [],
+    ledgerCommitSha: isSha(observed.ledgerCommitSha) ? observed.ledgerCommitSha : null,
     persistError: null,
   };
 }
@@ -402,7 +452,15 @@ export async function runDispatchCli({
     if (!store) store = created;
   }
 
-  // 7. Execute guarded at-most-once controller flow.
+  // 7. Execute guarded at-most-once controller flow with synchronous phase tracking.
+  const observed = {
+    casAttempted: false,
+    consumptionConfirmed: false,
+    postAttempted: false,
+    postCount: 0,
+    runId: null,
+    ledgerCommitSha: null,
+  };
   let controllerResult;
   try {
     controllerResult = await runDispatchController({
@@ -411,7 +469,7 @@ export async function runDispatchCli({
       trustedDefaultSha: envCheck.trustedDefaultSha,
       controllerRunId: envCheck.controllerRunId,
       controllerRunAttempt: envCheck.controllerRunAttempt,
-      controllerSourceSha: envCheck.trustedDefaultSha,
+      controllerSourceSha: envCheck.workflowSha,
       invocationId: envCheck.invocationId,
       commentEvent: parsedEvent,
       github: client,
@@ -420,13 +478,11 @@ export async function runDispatchCli({
       sleep,
       reconcilePollIntervalMs,
       workflowCancelInProgressFalse: checkoutCheck.workflowCancelInProgressFalse,
+      observed,
     });
   } catch (error) {
     const safeCode = classifySafeErrorReason(error, "controller-unexpected-error");
-    controllerResult = makeEarlyFailure(
-      safeCode,
-      "Controller encountered an unexpected runtime error; inspect state branch and Actions runs before manual action.",
-    );
+    controllerResult = makeUnexpectedControllerFailure(safeCode, observed);
   }
 
   return finalize(controllerResult, context);
