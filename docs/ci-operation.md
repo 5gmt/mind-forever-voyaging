@@ -67,7 +67,12 @@ Fullは開始時と終了時にcheckout、PR branchの現行head、target branch
 選択branchを間違えた場合や、実行中にhead /baseが進んだ場合は受入成功にならない。
 Full中は証拠に関係するcommitを追加せず、結果の追記はPR本文・レビューコメントで行う。
 更新が必要ならそのheadを再レビューしてFullを起動する。
-同一branchの手動実行は古い手動実行をcancelする。通常CIと手動Fullは互いをcancelしない。
+`CI`（`ci.yml`）の concurrency は同一 branch（`${{ github.workflow }}-${{ github.ref }}`）に対し `cancel-in-progress: false` とし、`queue` は既定値（`single`: 進行中 1 件 + pending 最大 1 件）を使用する。
+同じ新設定を持つ Full run 同士では、後続 run が進行中の Full を自動 cancel しない。ただし旧設定（`cancel-in-progress: true`）の run と混在する間はこの抑止を保証できない。
+また既定の `queue`（`single`）のため、進行中 1 件に加えて pending 1 件が待機している状態へさらに後続 run が入ると、既存の pending 1 件が cancel・置換される挙動が残る。
+`scripts/lint-workflows.sh` の公式 `rhysd/actionlint` 固定を維持しており（2026-12-10 時点で公式リリースは `concurrency.queue` 未対応）、将来の `queue: max` 採用は upstream 対応後に別途判断する。
+`CI fast`（`ci-fast.yml`）の更新追従用 `cancel-in-progress: true` は維持する。通常 CI（`CI fast`）と手動 Full（`CI`）は別 group のため互いを cancel しない。
+[#158](https://github.com/5gmt/mind-forever-voyaging/issues/158) のコメント起点 Full 起動経路はまだ未実装・無効であり、現行の Full 起動は引き続きレビュー担当の手動 `workflow_dispatch` のみ（設計と段階順は [Full CI コメント起動計画](plans/full-ci-comment-dispatch.md) を参照）。
 ForkのPRはfast検証まで行えるが、手動Fullはbase repository内のレビュー用branchへ取り込んでから行う。
 
 ## ブラウザー検証の分配
