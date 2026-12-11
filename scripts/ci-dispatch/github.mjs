@@ -2,19 +2,23 @@ import { execFileSync } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fullRunTitle } from "../ci-readiness.mjs";
+import { fullRunTitle, latestRun } from "../ci-readiness.mjs";
 import { isSha } from "../ci-reviewed-ref.mjs";
 import {
   EXPECTED_API_BASE_URL,
   EXPECTED_API_VERSION,
+  diffImmutableGitTrees,
   isPositiveSafeInteger,
   parseDispatchComment,
+  parseRawGitDiffTreeZ,
   parseStrictIsoUtc,
   parseStrictJson,
+  sanitizeBoundedReason,
   verifyApprovalAndRequest,
 } from "./contract.mjs";
 import {
   assertControllerAttemptAllowed,
+  checkPriorTerminalReapproval,
   consumeApprovalAndReserve,
   createDisabledLedger,
   evaluateExistingRunsGate,
@@ -33,6 +37,7 @@ const MAX_REVIEW_PAGES = 10;
 const MAX_FILE_PAGES = 30;
 const MAX_RUN_PAGES = 5;
 const MAX_JOB_PAGES = 5;
+const DEFAULT_MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
 const CANDIDATE_WINDOW_LEAD_MS = 60_000;
 const CANDIDATE_WINDOW_LAG_MS = 300_000;
 
@@ -54,11 +59,82 @@ function assertFixedApiUrl(baseUrl, path) {
   return url.toString();
 }
 
+/**
+ * Reads response body while holding the active AbortSignal timeout and enforcing
+ * a hard byte ceiling so slow or unbounded response bodies cannot escape budget.
+ */
+async function readResponseTextBounded(response, maxBytes, signal) {
+  if (signal?.aborted) {
+    throw signal.reason instanceof Error ? signal.reason : new Error("Request aborted");
+  }
+
+  const raceAbort = promise => new Promise((resolve, reject) => {
+    const onAbort = () => reject(signal.reason instanceof Error ? signal.reason : new Error("Request timed out during body read"));
+    if (signal?.aborted) return onAbort();
+    signal?.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      val => { signal?.removeEventListener("abort", onAbort); resolve(val); },
+      err => { signal?.removeEventListener("abort", onAbort); reject(err); },
+    );
+  });
+
+  if (response.body && typeof response.body.getReader === "function") {
+    const reader = response.body.getReader();
+    const chunks = [];
+    let total = 0;
+    try {
+      while (true) {
+        const { done, value } = await raceAbort(reader.read());
+        if (done) break;
+        const buf = Buffer.from(value);
+        total += buf.byteLength;
+        if (total > maxBytes) {
+          try { await reader.cancel(); } catch { /* Best-effort stream cancel on cap overflow. */ }
+          const err = new Error(`Response body exceeded maximum ${maxBytes} bytes`);
+          err.bodyLimitExceeded = true;
+          throw err;
+        }
+        chunks.push(buf);
+      }
+      return Buffer.concat(chunks, total).toString("utf8");
+    } finally {
+      try { reader.releaseLock(); } catch { /* Lock already released. */ }
+    }
+  }
+
+  const text = await raceAbort(response.text());
+  if (Buffer.byteLength(text, "utf8") > maxBytes) {
+    const err = new Error(`Response body exceeded maximum ${maxBytes} bytes`);
+    err.bodyLimitExceeded = true;
+    throw err;
+  }
+  return text;
+}
+
+/**
+ * Reads an immutable raw Git diff between exact (baseSha, headSha) directly
+ * from Git objects (`git diff-tree -r --raw --no-renames -z`) without checking
+ * out or executing any PR code.
+ */
+export function readImmutableGitDiff({ gitDir, baseSha, headSha }) {
+  if (!isSha(baseSha) || !isSha(headSha)) {
+    return { ok: false, complete: false, code: "invalid-diff-shas", reason: "Invalid baseSha or headSha" };
+  }
+  const rawOutput = execFileSync(
+    "git",
+    ["--git-dir", gitDir, "diff-tree", "-r", "--raw", "--no-renames", "-z", baseSha, headSha],
+    { encoding: "utf8", maxBuffer: 16 * 1024 * 1024, stdio: ["ignore", "pipe", "pipe"] },
+  );
+  return parseRawGitDiffTreeZ({ baseSha, headSha, rawOutput });
+}
+
 export function createGitHubDispatchClient({
   policy,
   token,
   fetchImpl = fetch,
   requestTimeoutMs = 15_000,
+  maxResponseBytes = DEFAULT_MAX_RESPONSE_BYTES,
+  clockMs = () => Date.now(),
 }) {
   if (!token || typeof token !== "string") {
     throw new Error("GitHub client requires a non-empty token");
@@ -72,7 +148,19 @@ export function createGitHubDispatchClient({
   const workflowFile = policy.workflow_path.split("/").pop();
   const repoPrefix = `/repos/${policy.repository}`;
 
-  async function apiRequest(method, path, { body = undefined, allowStatuses = [200] } = {}) {
+  async function apiRequest(method, path, { body = undefined, allowStatuses = [200], deadlineMs = null } = {}) {
+    let effectiveTimeoutMs = requestTimeoutMs;
+    if (deadlineMs !== null) {
+      const remaining = deadlineMs - clockMs();
+      if (remaining <= 0) {
+        const err = new Error(`GitHub ${method} ${path} skipped: reconciliation deadline exhausted`);
+        err.deadlineExceeded = true;
+        err.uncertain = method !== "GET";
+        throw err;
+      }
+      effectiveTimeoutMs = Math.min(requestTimeoutMs, remaining);
+    }
+
     const url = assertFixedApiUrl(policy.api_base_url, path);
     const headers = {
       Accept: "application/vnd.github+json",
@@ -83,8 +171,13 @@ export function createGitHubDispatchClient({
     if (body !== undefined) headers["Content-Type"] = "application/json";
 
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(new Error(`Request timed out after ${requestTimeoutMs}ms`)), requestTimeoutMs);
+    const timer = setTimeout(
+      () => controller.abort(new Error(`Request timed out after ${effectiveTimeoutMs}ms`)),
+      effectiveTimeoutMs,
+    );
+
     let response;
+    let text;
     try {
       // Never follow redirects automatically so Authorization headers cannot leak to other hosts.
       response = await fetchImpl(url, {
@@ -94,28 +187,32 @@ export function createGitHubDispatchClient({
         redirect: "manual",
         signal: controller.signal,
       });
+
+      if (response.status >= 300 && response.status < 400) {
+        const err = new Error(`GitHub ${method} ${path} rejected HTTP redirect (${response.status})`);
+        err.redirectRejected = true;
+        err.status = response.status;
+        err.uncertain = method !== "GET";
+        throw err;
+      }
+
+      // Hold the per-request timeout through the ENTIRE body read and enforce byte cap.
+      text = await readResponseTextBounded(response, maxResponseBytes, controller.signal);
     } catch (error) {
-      const err = new Error(`GitHub ${method} ${path} network/timeout error: ${error.message}`);
+      if (error.redirectRejected) throw error;
+      const err = new Error(sanitizeBoundedReason(`GitHub ${method} ${path} transport/timeout error: ${error.message}`));
       err.networkError = true;
+      err.bodyLimitExceeded = Boolean(error.bodyLimitExceeded);
       err.uncertain = true;
       throw err;
     } finally {
       clearTimeout(timer);
     }
 
-    if (response.status >= 300 && response.status < 400) {
-      const err = new Error(`GitHub ${method} ${path} rejected HTTP redirect (${response.status})`);
-      err.redirectRejected = true;
-      err.status = response.status;
-      err.uncertain = method !== "GET";
-      throw err;
-    }
-
-    const text = await response.text();
     let json = null;
     if (text.length > 0) {
       try {
-        json = parseStrictJson(text, { maxBytes: 4 * 1024 * 1024, maxDepth: 32 });
+        json = parseStrictJson(text, { maxBytes: maxResponseBytes, maxDepth: 32 });
       } catch {
         json = null;
       }
@@ -124,7 +221,6 @@ export function createGitHubDispatchClient({
     if (!allowStatuses.includes(response.status)) {
       const err = new Error(`GitHub ${method} ${path} failed with HTTP ${response.status}`);
       err.status = response.status;
-      err.body = json ?? text.slice(0, 500);
       err.uncertain = method !== "GET" && response.status >= 500;
       throw err;
     }
@@ -137,15 +233,28 @@ export function createGitHubDispatchClient({
     };
   }
 
-  async function paginateArray(path, maxPages) {
+  async function paginateArray(path, maxPages, { uniqueKey = null, deadlineMs = null } = {}) {
     const items = [];
+    const seen = new Set();
     for (let page = 1; page <= maxPages; page++) {
       const sep = path.includes("?") ? "&" : "?";
-      const res = await apiRequest("GET", `${path}${sep}per_page=100&page=${page}`);
+      const res = await apiRequest("GET", `${path}${sep}per_page=100&page=${page}`, { deadlineMs });
       if (!Array.isArray(res.json)) {
         return { items, complete: false, reason: `Expected array response for ${path}` };
       }
-      items.push(...res.json);
+      for (const item of res.json) {
+        if (!item || typeof item !== "object" || Array.isArray(item)) {
+          return { items, complete: false, reason: `Malformed item in ${path}` };
+        }
+        if (uniqueKey) {
+          const k = item[uniqueKey];
+          if (k === undefined || k === null || seen.has(k)) {
+            return { items, complete: false, reason: `Missing or duplicate ${uniqueKey} in ${path}` };
+          }
+          seen.add(k);
+        }
+        items.push(item);
+      }
       const next = hasNextLink(res.headers?.get?.("link"));
       if (!next && res.json.length < 100) {
         return { items, complete: true };
@@ -157,86 +266,151 @@ export function createGitHubDispatchClient({
     return { items, complete: false, reason: "Pagination loop exhausted" };
   }
 
-  async function paginateKeyed(path, key, maxPages) {
+  async function paginateKeyed(path, key, maxPages, { deadlineMs = null } = {}) {
     const items = [];
+    const seenIds = new Set();
+    let expectedTotal = null;
     for (let page = 1; page <= maxPages; page++) {
       const sep = path.includes("?") ? "&" : "?";
-      const res = await apiRequest("GET", `${path}${sep}per_page=100&page=${page}`);
+      const res = await apiRequest("GET", `${path}${sep}per_page=100&page=${page}`, { deadlineMs });
       const pageItems = res.json?.[key];
       const totalCount = res.json?.total_count;
       if (!Array.isArray(pageItems) || !Number.isInteger(totalCount) || totalCount < 0) {
         return { items, complete: false, reason: `Malformed paged response for ${path}` };
       }
-      items.push(...pageItems);
-      if (items.length >= totalCount) return { items, complete: true };
-      if (pageItems.length === 0) return { items, complete: false, reason: `Incomplete pagination for ${path}` };
+      if (expectedTotal === null) {
+        expectedTotal = totalCount;
+      } else if (totalCount !== expectedTotal) {
+        return { items, complete: false, reason: `total_count drifted during pagination of ${path} (${expectedTotal} -> ${totalCount})` };
+      }
+      for (const item of pageItems) {
+        if (!item || typeof item !== "object" || !isPositiveSafeInteger(item.id)) {
+          return { items, complete: false, reason: `Malformed entry without positive integer id in ${path}` };
+        }
+        if (seenIds.has(item.id)) {
+          return { items, complete: false, reason: `Duplicate id ${item.id} observed during pagination of ${path}` };
+        }
+        seenIds.add(item.id);
+        items.push(item);
+      }
+      const next = hasNextLink(res.headers?.get?.("link"));
+      if (items.length === expectedTotal && !next) {
+        return { items, complete: true };
+      }
+      if (items.length > expectedTotal) {
+        return { items, complete: false, reason: `Fetched item count (${items.length}) exceeded total_count (${expectedTotal}) for ${path}` };
+      }
+      if (pageItems.length === 0) {
+        return { items, complete: false, reason: `Incomplete pagination for ${path} (${items.length}/${expectedTotal})` };
+      }
     }
     return { items, complete: false, reason: `Pagination cap (${maxPages} pages) reached for ${path}` };
   }
 
   return {
-    async getPullRequest(prNumber) {
+    async getPullRequest(prNumber, opts = {}) {
       if (!isPositiveSafeInteger(prNumber)) throw new Error("Invalid PR number");
-      const res = await apiRequest("GET", `${repoPrefix}/pulls/${prNumber}`);
+      const res = await apiRequest("GET", `${repoPrefix}/pulls/${prNumber}`, opts);
       return res.json;
     },
 
-    async getTargetBranchSha() {
+    async getTargetBranchSha(opts = {}) {
       const encoded = policy.target_branch.split("/").map(encodeURIComponent).join("/");
-      const res = await apiRequest("GET", `${repoPrefix}/git/ref/heads/${encoded}`);
+      const res = await apiRequest("GET", `${repoPrefix}/git/ref/heads/${encoded}`, opts);
       const sha = res.json?.object?.sha;
       if (!isSha(sha)) throw new Error("Invalid target branch SHA from GitHub API");
       return sha;
     },
 
-    async isBaseIncluded(baseSha, headSha) {
+    async isBaseIncluded(baseSha, headSha, opts = {}) {
       if (!isSha(baseSha) || !isSha(headSha)) throw new Error("Invalid SHA for ancestry compare");
-      const res = await apiRequest("GET", `${repoPrefix}/compare/${baseSha}...${headSha}`);
+      const res = await apiRequest("GET", `${repoPrefix}/compare/${baseSha}...${headSha}`, opts);
       return (res.json?.status === "ahead" || res.json?.status === "identical") && res.json?.behind_by === 0;
     },
 
-    async listPullRequestReviews(prNumber) {
+    /**
+     * Fetches the two immutable Git trees for exact (baseSha, headSha) and
+     * computes a complete mode-preserving diff. Fails closed on tree truncation.
+     */
+    async getImmutableDiff(baseSha, headSha, opts = {}) {
+      if (!isSha(baseSha) || !isSha(headSha)) {
+        return { ok: false, complete: false, code: "invalid-diff-shas", reason: "Invalid baseSha or headSha" };
+      }
+      const [baseCommitRes, headCommitRes] = await Promise.all([
+        apiRequest("GET", `${repoPrefix}/git/commits/${baseSha}`, opts),
+        apiRequest("GET", `${repoPrefix}/git/commits/${headSha}`, opts),
+      ]);
+      const baseTreeSha = baseCommitRes.json?.tree?.sha;
+      const headTreeSha = headCommitRes.json?.tree?.sha;
+      if (!isSha(baseTreeSha) || !isSha(headTreeSha)) {
+        return { ok: false, complete: false, code: "invalid-tree", reason: "Commit tree SHA missing from GitHub API" };
+      }
+      const [baseTreeRes, headTreeRes] = await Promise.all([
+        apiRequest("GET", `${repoPrefix}/git/trees/${baseTreeSha}?recursive=1`, opts),
+        apiRequest("GET", `${repoPrefix}/git/trees/${headTreeSha}?recursive=1`, opts),
+      ]);
+      return diffImmutableGitTrees({
+        baseSha,
+        headSha,
+        baseTree: baseTreeRes.json?.tree,
+        headTree: headTreeRes.json?.tree,
+        baseTruncated: baseTreeRes.json?.truncated === true,
+        headTruncated: headTreeRes.json?.truncated === true,
+      });
+    },
+
+    async listPullRequestReviews(prNumber, opts = {}) {
       if (!isPositiveSafeInteger(prNumber)) throw new Error("Invalid PR number");
-      const res = await paginateArray(`${repoPrefix}/pulls/${prNumber}/reviews`, MAX_REVIEW_PAGES);
+      const res = await paginateArray(`${repoPrefix}/pulls/${prNumber}/reviews`, MAX_REVIEW_PAGES, {
+        uniqueKey: "id",
+        deadlineMs: opts.deadlineMs ?? null,
+      });
       return { reviews: res.items, complete: res.complete, reason: res.reason ?? null };
     },
 
-    async listPullRequestFiles(prNumber) {
+    async listPullRequestFiles(prNumber, opts = {}) {
       if (!isPositiveSafeInteger(prNumber)) throw new Error("Invalid PR number");
-      const res = await paginateArray(`${repoPrefix}/pulls/${prNumber}/files`, MAX_FILE_PAGES);
+      const res = await paginateArray(`${repoPrefix}/pulls/${prNumber}/files`, MAX_FILE_PAGES, {
+        uniqueKey: "filename",
+        deadlineMs: opts.deadlineMs ?? null,
+      });
       return { files: res.items, complete: res.complete, reason: res.reason ?? null };
     },
 
-    async getUserRepositoryPermission(login) {
+    async getUserRepositoryPermission(login, opts = {}) {
       if (typeof login !== "string" || !/^[A-Za-z0-9-]+(?:\[bot\])?$/.test(login)) {
         return "none";
       }
       const res = await apiRequest(
         "GET",
         `${repoPrefix}/collaborators/${encodeURIComponent(login)}/permission`,
-        { allowStatuses: [200, 404] },
+        { allowStatuses: [200, 404], deadlineMs: opts.deadlineMs ?? null },
       );
       if (res.status === 404) return "none";
       return typeof res.json?.permission === "string" ? res.json.permission : "none";
     },
 
-    async listFullWorkflowRuns() {
+    async listFullWorkflowRuns(opts = {}) {
       const res = await paginateKeyed(
         `${repoPrefix}/actions/workflows/${encodeURIComponent(workflowFile)}/runs`,
         "workflow_runs",
         MAX_RUN_PAGES,
+        { deadlineMs: opts.deadlineMs ?? null },
       );
       return { runs: res.items, complete: res.complete, reason: res.reason ?? null };
     },
 
-    async getWorkflowRun(runId) {
+    async getWorkflowRun(runId, opts = {}) {
       if (!isPositiveSafeInteger(runId)) throw new Error("Invalid workflow run ID");
-      const res = await apiRequest("GET", `${repoPrefix}/actions/runs/${runId}`, { allowStatuses: [200, 404] });
+      const res = await apiRequest("GET", `${repoPrefix}/actions/runs/${runId}`, {
+        allowStatuses: [200, 404],
+        deadlineMs: opts.deadlineMs ?? null,
+      });
       if (res.status === 404) return { ok: false, status: 404, run: null, error: "run-not-found-404" };
       return { ok: true, status: 200, run: res.json, error: null };
     },
 
-    async listWorkflowRunAttemptJobs(runId, runAttempt) {
+    async listWorkflowRunAttemptJobs(runId, runAttempt, opts = {}) {
       if (!isPositiveSafeInteger(runId) || !isPositiveSafeInteger(runAttempt)) {
         throw new Error("Invalid runId or runAttempt");
       }
@@ -244,6 +418,7 @@ export function createGitHubDispatchClient({
         `${repoPrefix}/actions/runs/${runId}/attempts/${runAttempt}/jobs`,
         "jobs",
         MAX_JOB_PAGES,
+        { deadlineMs: opts.deadlineMs ?? null },
       );
       return { jobs: res.items, complete: res.complete, reason: res.reason ?? null };
     },
@@ -268,7 +443,6 @@ export function createGitHubDispatchClient({
           save_evidence: "false",
         },
       };
-      // Explicitly verify return_run_details is NOT sent under API 2026-03-10.
       const res = await apiRequest(
         "POST",
         `${repoPrefix}/actions/workflows/${encodeURIComponent(workflowFile)}/dispatches`,
@@ -299,17 +473,17 @@ export function createGitHubDispatchClient({
     },
 
     // Git Data API methods for non-force fast-forward CAS on the data-only state branch.
-    async readLedger() {
+    async readLedger(opts = {}) {
       const encoded = policy.state_branch.split("/").map(encodeURIComponent).join("/");
-      const refRes = await apiRequest("GET", `${repoPrefix}/git/ref/heads/${encoded}`);
+      const refRes = await apiRequest("GET", `${repoPrefix}/git/ref/heads/${encoded}`, opts);
       const commitSha = refRes.json?.object?.sha;
       if (!isSha(commitSha)) throw new Error("State branch ref did not return a valid commit SHA");
 
-      const commitRes = await apiRequest("GET", `${repoPrefix}/git/commits/${commitSha}`);
+      const commitRes = await apiRequest("GET", `${repoPrefix}/git/commits/${commitSha}`, opts);
       const treeSha = commitRes.json?.tree?.sha;
       if (!isSha(treeSha)) throw new Error("State branch commit missing tree SHA");
 
-      const treeRes = await apiRequest("GET", `${repoPrefix}/git/trees/${treeSha}`);
+      const treeRes = await apiRequest("GET", `${repoPrefix}/git/trees/${treeSha}`, opts);
       if (treeRes.json?.truncated === true || !Array.isArray(treeRes.json?.tree)) {
         throw new Error("State branch tree is missing or truncated");
       }
@@ -321,7 +495,7 @@ export function createGitHubDispatchClient({
         throw new Error("State branch tree violates data-only single-file contract");
       }
 
-      const blobRes = await apiRequest("GET", `${repoPrefix}/git/blobs/${entry.sha}`);
+      const blobRes = await apiRequest("GET", `${repoPrefix}/git/blobs/${entry.sha}`, opts);
       if (blobRes.json?.encoding !== "base64" || typeof blobRes.json?.content !== "string") {
         throw new Error("State branch blob missing base64 content");
       }
@@ -371,18 +545,57 @@ export function createGitHubDispatchClient({
       if (!isSha(newCommitSha)) throw new Error("Failed to create ledger commit");
 
       const encoded = policy.state_branch.split("/").map(encodeURIComponent).join("/");
+      const expectedRef = `refs/heads/${policy.state_branch}`;
       try {
-        await apiRequest(
+        const patchRes = await apiRequest(
           "PATCH",
           `${repoPrefix}/git/refs/heads/${encoded}`,
           { body: { sha: newCommitSha, force: false }, allowStatuses: [200] },
         );
+        // Verify returned ref and SHA match the requested commit; treat malformed 200 as uncertain.
+        if (patchRes.json?.ref !== expectedRef || patchRes.json?.object?.sha !== newCommitSha) {
+          return {
+            ok: false,
+            commitSha: null,
+            conflict: false,
+            uncertain: true,
+            error: "PATCH ref returned malformed or mismatched ref/SHA",
+          };
+        }
         return { ok: true, commitSha: newCommitSha, conflict: false, uncertain: false };
       } catch (error) {
         if (error.status === 422) {
-          return { ok: false, commitSha: null, conflict: true, uncertain: false, error: error.message };
+          // Only classify HTTP 422 as a confirmed non-fast-forward conflict if the branch actually advanced.
+          try {
+            const currentRefRes = await apiRequest("GET", `${repoPrefix}/git/ref/heads/${encoded}`);
+            const currentSha = currentRefRes.json?.object?.sha;
+            if (isSha(currentSha) && currentSha !== expectedParentSha) {
+              return {
+                ok: false,
+                commitSha: null,
+                conflict: true,
+                uncertain: false,
+                error: "Ref advanced before non-fast-forward update",
+              };
+            }
+          } catch {
+            /* Failed verification of branch advancement stays uncertain. */
+          }
+          return {
+            ok: false,
+            commitSha: null,
+            conflict: false,
+            uncertain: true,
+            error: "HTTP 422 on ref PATCH without confirmed branch advancement",
+          };
         }
-        return { ok: false, commitSha: null, conflict: false, uncertain: true, error: error.message };
+        return {
+          ok: false,
+          commitSha: null,
+          conflict: false,
+          uncertain: true,
+          error: sanitizeBoundedReason(error.message),
+        };
       }
     },
   };
@@ -487,9 +700,9 @@ export function createBareGitLedgerStore({ bareRepoDir, policy }) {
       } catch (error) {
         const stderr = String(error.stderr ?? error.message ?? "");
         if (/non-fast-forward|fetch first|rejected/i.test(stderr)) {
-          return { ok: false, commitSha: null, conflict: true, uncertain: false, error: stderr.trim() };
+          return { ok: false, commitSha: null, conflict: true, uncertain: false, error: sanitizeBoundedReason(stderr) };
         }
-        return { ok: false, commitSha: null, conflict: false, uncertain: true, error: stderr.trim() };
+        return { ok: false, commitSha: null, conflict: false, uncertain: true, error: sanitizeBoundedReason(stderr) };
       } finally {
         rmSync(scratch, { recursive: true, force: true });
       }
@@ -513,10 +726,44 @@ function findCandidateRuns({ runs, policy, tuple, headRef, postStartedAtMs, post
     .filter(isPositiveSafeInteger);
 }
 
+async function fetchRunsGateState({ github, policy, tuple, prNumber }) {
+  const runsRes = await github.listFullWorkflowRuns();
+  const fullRuns = (runsRes.runs ?? []).filter(r => r && r.path === policy.workflow_path);
+  const headRuns = fullRuns.filter(r => r.head_sha === tuple.head && r.event === "workflow_dispatch");
+  const validTimedHeadRuns = headRuns.filter(r => r.run_started_at && !Number.isNaN(Date.parse(r.run_started_at)));
+  const latestHeadRun = latestRun(validTimedHeadRuns);
+  const expectedTitle = fullRunTitle(tuple.head, tuple.base);
+
+  let jobsRes = { jobs: [], complete: true };
+  if (
+    latestHeadRun &&
+    latestHeadRun.display_title === expectedTitle &&
+    latestHeadRun.status === "completed" &&
+    latestHeadRun.conclusion === "success"
+  ) {
+    try {
+      jobsRes = await github.listWorkflowRunAttemptJobs(latestHeadRun.id, latestHeadRun.run_attempt);
+    } catch {
+      jobsRes = { jobs: [], complete: false };
+    }
+  }
+
+  return evaluateExistingRunsGate({
+    policy,
+    tuple,
+    prNumber,
+    visibleFullRuns: runsRes.runs,
+    runsComplete: runsRes.complete,
+    latestTupleRunJobs: jobsRes.jobs,
+    jobsComplete: jobsRes.complete,
+  });
+}
+
 /**
  * Executes the guarded at-most-once Full CI dispatch controller flow.
  * Separates approval verification, atomic ledger consumption/reservation,
- * pre-POST re-verification, single POST execution, and post-POST run
+ * post-consumption revalidation (including visible runs + final ledger read +
+ * fresh clock right before POST), single POST execution, and post-POST run
  * verification without ever auto-retrying POST or elevating dispatch to CI pass.
  */
 export async function runDispatchController({
@@ -554,7 +801,7 @@ export async function runDispatchController({
   }) => ({
     ok,
     code,
-    reason,
+    reason: sanitizeBoundedReason(reason),
     approvalDecision,
     consumptionDecision,
     dispatchDecision,
@@ -566,7 +813,7 @@ export async function runDispatchController({
     runId,
     candidateRunIds,
     ledgerCommitSha,
-    persistError,
+    persistError: persistError ? sanitizeBoundedReason(persistError) : null,
   });
 
   // Rule 1: Controller rerun (run_attempt != 1) can NEVER POST, even if ledger has no consumption.
@@ -600,17 +847,18 @@ export async function runDispatchController({
     });
   }
 
-  // Helper to fetch and verify all live GitHub state needed for eligibility.
   async function loadAndVerifySnapshot(activationEnabledAt) {
     const prNumber = commentEvent?.issue?.number;
     const commenterLogin = commentEvent?.comment?.user?.login;
 
     const currentTargetSha = await github.getTargetBranchSha();
     const pullRequest = await github.getPullRequest(prNumber);
-    const [baseIncluded, reviewsRes, filesRes, commenterPerm] = await Promise.all([
-      isSha(pullRequest?.base?.sha) && isSha(pullRequest?.head?.sha)
-        ? github.isBaseIncluded(pullRequest.base.sha, pullRequest.head.sha)
-        : Promise.resolve(false),
+    const hasValidShas = isSha(pullRequest?.base?.sha) && isSha(pullRequest?.head?.sha);
+    const [baseIncluded, immutableDiff, reviewsRes, filesRes, commenterPerm] = await Promise.all([
+      hasValidShas ? github.isBaseIncluded(pullRequest.base.sha, pullRequest.head.sha) : Promise.resolve(false),
+      hasValidShas
+        ? github.getImmutableDiff(pullRequest.base.sha, pullRequest.head.sha)
+        : Promise.resolve({ ok: false, complete: false, code: "invalid-pr-shas", reason: "PR SHAs invalid" }),
       github.listPullRequestReviews(prNumber),
       github.listPullRequestFiles(prNumber),
       github.getUserRepositoryPermission(commenterLogin),
@@ -642,6 +890,7 @@ export async function runDispatchController({
       reviews: reviewsRes.reviews,
       reviewsComplete: reviewsRes.complete,
       reviewPermissionsByLogin,
+      immutableDiff,
       files: filesRes.files,
       filesComplete: filesRes.complete,
       workflowCancelInProgressFalse,
@@ -762,10 +1011,14 @@ export async function runDispatchController({
       mode: policy.mode,
     });
 
-    // Check visible Full CI runs across the repo (busy check + ci-readiness acceptance check).
-    let runsRes;
+    let existingRunsGate;
     try {
-      runsRes = await github.listFullWorkflowRuns();
+      existingRunsGate = await fetchRunsGateState({
+        github,
+        policy,
+        tuple,
+        prNumber: snapshot.pullRequest.number,
+      });
     } catch (error) {
       return buildResult({
         ok: false,
@@ -775,38 +1028,6 @@ export async function runDispatchController({
       });
     }
 
-    const expectedTitle = fullRunTitle(tuple.head, tuple.base);
-    const matchingSuccessCandidate = (runsRes.runs ?? [])
-      .filter(r =>
-        r &&
-        r.path === policy.workflow_path &&
-        r.event === "workflow_dispatch" &&
-        r.head_sha === tuple.head &&
-        r.display_title === expectedTitle,
-      )
-      .sort((a, b) => (Date.parse(b.run_started_at ?? b.created_at ?? 0) - Date.parse(a.run_started_at ?? a.created_at ?? 0)) || b.id - a.id)[0];
-
-    let jobsRes = { jobs: [], complete: true };
-    if (matchingSuccessCandidate && matchingSuccessCandidate.status === "completed" && matchingSuccessCandidate.conclusion === "success") {
-      try {
-        jobsRes = await github.listWorkflowRunAttemptJobs(
-          matchingSuccessCandidate.id,
-          matchingSuccessCandidate.run_attempt,
-        );
-      } catch {
-        jobsRes = { jobs: [], complete: false };
-      }
-    }
-
-    const existingRunsGate = evaluateExistingRunsGate({
-      policy,
-      tuple,
-      prNumber: snapshot.pullRequest.number,
-      visibleFullRuns: runsRes.runs,
-      runsComplete: runsRes.complete,
-      latestTupleRunJobs: jobsRes.jobs,
-      jobsComplete: jobsRes.complete,
-    });
     if (!existingRunsGate.ok) {
       return buildResult({
         ok: false,
@@ -829,6 +1050,7 @@ export async function runDispatchController({
       commentId: v.command.commentId,
       reviewId: v.review.id,
       reviewBodyDigest: v.review.bodyDigest,
+      reviewSubmittedAtMs: v.review.submittedAtMs,
       approval: v.approval,
       tuple,
       headRef: v.headRef,
@@ -864,7 +1086,9 @@ export async function runDispatchController({
       consumedState = {
         commitSha: casRes.commitSha,
         ledger: reserveRes.ledger,
+        priorLedgerTuple: currentLedger.tuples[tupleKey(tuple)] ?? null,
         activationGeneration: reserveRes.activationGeneration,
+        activationEnabledAt: currentLedger.activation.enabled_at,
         verification: v,
         tuple,
       };
@@ -909,38 +1133,95 @@ export async function runDispatchController({
     });
   }
 
-  // Rule 2: Pre-POST re-verification (never revert consumption on failure!).
+  // Rule 2: Post-consumption full revalidation (PR/review/diff, visible runs, prior terminal run,
+  // AND final ledger generation/slot + fresh clock check immediately before POST).
+  // Never revert consumption on failure!
   let prePostError = null;
   try {
-    const latestLedgerRes = await ledgerStore.readLedger();
-    if (
-      latestLedgerRes.ledger.activation.status !== "enabled" ||
-      latestLedgerRes.ledger.activation.generation !== consumedState.activationGeneration ||
-      latestLedgerRes.ledger.activation.policy_digest !== policyDigest ||
-      latestLedgerRes.ledger.active_slot?.invocation_id !== invocationId
+    // 2a. Re-fetch PR, target SHA, immutable diff, reviews, permissions, cancellation.
+    const recheck = await loadAndVerifySnapshot(consumedState.activationEnabledAt);
+    if (!recheck.verification.ok) {
+      prePostError = {
+        code: `pre-post-${recheck.verification.code}`,
+        reason: `Pre-POST re-verification failed: ${recheck.verification.reason}`,
+      };
+    } else if (
+      recheck.pullRequest.head.sha !== consumedState.tuple.head ||
+      recheck.currentTargetSha !== consumedState.tuple.base ||
+      recheck.verification.headRef !== consumedState.verification.headRef
     ) {
       prePostError = {
-        code: "pre-post-activation-or-slot-changed",
-        reason: "Controller activation status/generation/policy or active slot changed before POST",
+        code: "pre-post-tuple-moved",
+        reason: "PR head/base/ref moved between consumption and POST",
       };
-    } else {
-      consumedState.commitSha = latestLedgerRes.commitSha;
-      consumedState.ledger = latestLedgerRes.ledger;
-      const recheck = await loadAndVerifySnapshot(latestLedgerRes.ledger.activation.enabled_at);
-      if (!recheck.verification.ok) {
+    }
+
+    // 2b. Re-check repo-wide visible Full runs + latest relevant run/attempt + prior terminal binding!
+    if (!prePostError) {
+      const freshRunsGate = await fetchRunsGateState({
+        github,
+        policy,
+        tuple: consumedState.tuple,
+        prNumber: consumedState.tuple.pr,
+      });
+      if (!freshRunsGate.ok) {
         prePostError = {
-          code: `pre-post-${recheck.verification.code}`,
-          reason: `Pre-POST re-verification failed: ${recheck.verification.reason}`,
+          code: `pre-post-${freshRunsGate.code}`,
+          reason: `Pre-POST visible runs recheck failed: ${freshRunsGate.reason}`,
         };
-      } else if (
-        recheck.pullRequest.head.sha !== consumedState.tuple.head ||
-        recheck.currentTargetSha !== consumedState.tuple.base ||
-        recheck.verification.headRef !== consumedState.verification.headRef
+      } else {
+        const freshPriorCheck = checkPriorTerminalReapproval({
+          existingTuple: consumedState.priorLedgerTuple,
+          latestVisibleRun: freshRunsGate.latestVisibleRun,
+          approval: consumedState.verification.approval,
+          reviewSubmittedAtMs: consumedState.verification.review.submittedAtMs,
+        });
+        if (!freshPriorCheck.ok) {
+          prePostError = {
+            code: `pre-post-${freshPriorCheck.code}`,
+            reason: `Pre-POST prior run binding changed: ${freshPriorCheck.reason}`,
+          };
+        }
+      }
+    }
+
+    if (hooks.afterPrePostChecksBeforeFinalLedgerRead) {
+      await hooks.afterPrePostChecksBeforeFinalLedgerRead({
+        commitSha: consumedState.commitSha,
+        ledger: consumedState.ledger,
+        invocationId,
+      });
+    }
+
+    // 2c. Final admission gate IMMEDIATELY before POST: re-read ledger + check fresh clock!
+    if (!prePostError) {
+      const finalLedgerRes = await ledgerStore.readLedger();
+      consumedState.commitSha = finalLedgerRes.commitSha;
+      consumedState.ledger = finalLedgerRes.ledger;
+      if (
+        finalLedgerRes.ledger.activation.status !== "enabled" ||
+        finalLedgerRes.ledger.activation.generation !== consumedState.activationGeneration ||
+        finalLedgerRes.ledger.activation.policy_digest !== policyDigest ||
+        finalLedgerRes.ledger.active_slot?.invocation_id !== invocationId ||
+        finalLedgerRes.ledger.active_slot?.status !== "reserved-pre-dispatch"
       ) {
         prePostError = {
-          code: "pre-post-tuple-moved",
-          reason: "PR head/base/ref moved between consumption and POST",
+          code: "pre-post-activation-or-slot-changed",
+          reason: "Controller activation status/generation/policy or active slot changed before POST",
         };
+      } else {
+        const finalNowMs = parseStrictIsoUtc(now(), "now");
+        if (finalNowMs >= consumedState.verification.expiresAtMs) {
+          prePostError = {
+            code: "pre-post-approval-expired",
+            reason: "Approval expired before final POST admission",
+          };
+        } else if (consumedState.verification.command.createdAtMs > finalNowMs) {
+          prePostError = {
+            code: "pre-post-comment-in-future",
+            reason: "Comment timestamp exceeds current clock at final POST admission",
+          };
+        }
       }
     }
   } catch (error) {
@@ -954,27 +1235,30 @@ export async function runDispatchController({
     // Keep consumption permanent and mark slot uncertain/aborted for explicit recovery audit.
     let persistError = null;
     try {
-      const updated = recordDispatchUncertain(consumedState.ledger, policy, {
-        invocationId,
-        postStartedAt: null,
-        postFinishedAt: null,
-        now: now(),
-        reason: `${prePostError.code}: ${prePostError.reason}`,
-        candidateRunIds: [],
-      });
-      const note = recordAuditObservation(updated, policy, {
-        invocationId,
-        now: now(),
-        event: "aborted-before-post-zero-dispatches",
-        reason: prePostError.reason,
-      });
-      const cas = await ledgerStore.compareAndSwapLedger({
-        expectedParentSha: consumedState.commitSha,
-        nextLedger: note,
-        message: `ci-dispatch: abort before POST (${prePostError.code})`,
-      });
-      if (cas.ok) consumedState.commitSha = cas.commitSha;
-      else persistError = cas.error ?? "pre-post-abort-cas-failed";
+      const latestForAbort = await ledgerStore.readLedger();
+      if (latestForAbort.ledger.active_slot?.invocation_id === invocationId) {
+        const updated = recordDispatchUncertain(latestForAbort.ledger, policy, {
+          invocationId,
+          postStartedAt: null,
+          postFinishedAt: null,
+          now: now(),
+          reason: `${prePostError.code}: ${prePostError.reason}`,
+          candidateRunIds: [],
+        });
+        const note = recordAuditObservation(updated, policy, {
+          invocationId,
+          now: now(),
+          event: "aborted-before-post-zero-dispatches",
+          reason: prePostError.reason,
+        });
+        const cas = await ledgerStore.compareAndSwapLedger({
+          expectedParentSha: latestForAbort.commitSha,
+          nextLedger: note,
+          message: `ci-dispatch: abort before POST (${prePostError.code})`,
+        });
+        if (cas.ok) consumedState.commitSha = cas.commitSha;
+        else persistError = cas.error ?? "pre-post-abort-cas-failed";
+      }
     } catch (error) {
       persistError = error.message;
     }
@@ -1023,12 +1307,12 @@ export async function runDispatchController({
     });
   }
 
-  // Case A: Dispatch returned HTTP 200 with workflow_run_id -> verify run identity via GET.
+  // Case A: Dispatch returned HTTP 200 with workflow_run_id -> verify full identity + attempt=1 via GET.
   if (dispatchResponse?.ok) {
     const runId = dispatchResponse.workflowRunId;
     let identityVerified = false;
     let identityError = null;
-    let verifiedAttempt = 1;
+    let recordedAttempt = 1;
 
     try {
       const getRes = await github.getWorkflowRun(runId);
@@ -1037,17 +1321,18 @@ export async function runDispatchController({
       } else {
         const slotExpected = {
           known_run_id: runId,
-          known_run_attempt: null,
+          known_run_attempt: 1,
           head: consumedState.tuple.head,
           base: consumedState.tuple.base,
           head_ref: consumedState.verification.headRef,
         };
-        const idCheck = verifyRunIdentityForSlot(getRes.run, slotExpected, policy);
+        const idCheck = verifyRunIdentityForSlot(getRes.run, slotExpected, policy, { requireInitialAttemptOne: true });
         if (idCheck.ok) {
           identityVerified = true;
-          verifiedAttempt = getRes.run.run_attempt;
+          recordedAttempt = 1;
         } else {
           identityError = `${idCheck.code}: ${idCheck.reason}`;
+          if (isPositiveSafeInteger(getRes.run.run_attempt)) recordedAttempt = getRes.run.run_attempt;
         }
       }
     } catch (error) {
@@ -1057,7 +1342,7 @@ export async function runDispatchController({
     const updatedLedger = recordDispatchConfirmed(consumedState.ledger, policy, {
       invocationId,
       runId,
-      runAttempt: verifiedAttempt,
+      runAttempt: recordedAttempt,
       postStartedAt,
       postFinishedAt,
       now: now(),
@@ -1093,7 +1378,7 @@ export async function runDispatchController({
       reason: persistError
         ? `Dispatch returned run ${runId} but ledger persistence failed: ${persistError}`
         : identityVerified
-          ? `Dispatched Full CI run ${runId} (attempt ${verifiedAttempt}) and verified run identity`
+          ? `Dispatched Full CI run ${runId} (attempt ${recordedAttempt}) and verified run identity`
           : `Dispatch returned run ${runId} but GET verification failed: ${identityError}`,
       approvalDecision: "approved",
       consumptionDecision: "consumed-permanent",
@@ -1109,17 +1394,23 @@ export async function runDispatchController({
   }
 
   // Case B: Dispatch failed / timed out / 5xx / malformed -> bounded read-only GET reconcile ONLY.
+  // Enforce absolute reconcileDeadlineMs before starting every GET and before every sleep.
   // NEVER auto-retry POST and NEVER auto-attribute even a single candidate run!
   const reconcileDeadlineMs = postFinishedAtMs + policy.max_reconcile_seconds * 1000;
   let candidateRunIds = [];
-  let reconcileNote = dispatchError?.message ?? "dispatch-failed";
+  let reconcileNote = sanitizeBoundedReason(dispatchError?.message ?? "dispatch-failed");
 
   try {
     let attempts = 0;
     const maxPolls = reconcilePollIntervalMs > 0 ? 30 : 1;
     while (attempts < maxPolls) {
+      const beforePollMs = parseStrictIsoUtc(now(), "now");
+      if (beforePollMs >= reconcileDeadlineMs) {
+        reconcileNote = `${reconcileNote}; reconcile deadline reached`;
+        break;
+      }
       attempts += 1;
-      const listRes = await github.listFullWorkflowRuns();
+      const listRes = await github.listFullWorkflowRuns({ deadlineMs: reconcileDeadlineMs });
       if (listRes.complete && Array.isArray(listRes.runs)) {
         candidateRunIds = findCandidateRuns({
           runs: listRes.runs,
@@ -1131,12 +1422,13 @@ export async function runDispatchController({
         });
       }
       if (candidateRunIds.length > 0 || reconcilePollIntervalMs <= 0) break;
-      const currentMs = parseStrictIsoUtc(now(), "now");
-      if (currentMs + reconcilePollIntervalMs > reconcileDeadlineMs) break;
-      await sleep(reconcilePollIntervalMs);
+      const afterPollMs = parseStrictIsoUtc(now(), "now");
+      const remainingMs = reconcileDeadlineMs - afterPollMs;
+      if (remainingMs <= 0) break;
+      await sleep(Math.min(reconcilePollIntervalMs, remainingMs));
     }
   } catch (error) {
-    reconcileNote = `${reconcileNote}; reconcile GET error: ${error.message}`;
+    reconcileNote = sanitizeBoundedReason(`${reconcileNote}; reconcile GET error: ${error.message}`);
   }
 
   const uncertainLedger = recordDispatchUncertain(consumedState.ledger, policy, {

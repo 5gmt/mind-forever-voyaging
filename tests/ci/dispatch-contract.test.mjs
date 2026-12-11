@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { readFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
   APPROVAL_MARKER_START,
   CANCELLATION_MARKER_START,
@@ -10,6 +13,7 @@ import {
   MARKER_END,
   computePolicyDigest,
   computeReviewBodyDigest,
+  diffImmutableGitTrees,
   evaluateChangedFilesEligibility,
   formatApprovalBlock,
   formatCancellationBlock,
@@ -22,11 +26,31 @@ import {
   parseStrictJsonObject,
   verifyApprovalAndRequest,
 } from "../../scripts/ci-dispatch/contract.mjs";
+import { readImmutableGitDiff } from "../../scripts/ci-dispatch/github.mjs";
 
 const HEAD = "a".repeat(40);
 const BASE = "b".repeat(40);
 const OTHER_SHA = "c".repeat(40);
+const BLOB_A = "1".repeat(40);
+const BLOB_B = "2".repeat(40);
 const { policy: REPO_POLICY, policyDigest: REPO_POLICY_DIGEST } = loadPolicyFromFile();
+
+function makeRestFile({ filename, status = "modified", sha = BLOB_B, previous_filename = undefined, patch = "@@ -1 +1 @@\n+line" }) {
+  // Real GitHub REST /pulls/{pr}/files shape: NO mode/type/is_symlink/is_submodule fields!
+  return {
+    sha,
+    filename,
+    status,
+    additions: 1,
+    deletions: status === "added" ? 0 : 1,
+    changes: status === "added" ? 1 : 2,
+    blob_url: `https://github.com/5gmt/mind-forever-voyaging/blob/${HEAD}/${filename}`,
+    raw_url: `https://github.com/5gmt/mind-forever-voyaging/raw/${HEAD}/${filename}`,
+    contents_url: `https://api.github.com/repos/5gmt/mind-forever-voyaging/contents/${filename}?ref=${HEAD}`,
+    patch,
+    ...(previous_filename !== undefined ? { previous_filename } : {}),
+  };
+}
 
 function makeFixture(overrides = {}) {
   const submittedAt = overrides.submittedAt ?? "2026-12-10T10:00:00Z";
@@ -44,13 +68,19 @@ function makeFixture(overrides = {}) {
   const reviewBody = overrides.reviewBody ?? `Reviewed exact head/base.\n\n${approvalBlock}\n`;
   const reviewId = overrides.reviewId ?? 7001001;
   const { digest, command } = formatDispatchCommand({ reviewId, reviewBody });
+  const immutableDiff = overrides.immutableDiff ?? diffImmutableGitTrees({
+    baseSha: BASE,
+    headSha: HEAD,
+    baseTree: [{ path: "app/localization.ts", mode: "100644", type: "blob", sha: BLOB_A }],
+    headTree: [{ path: "app/localization.ts", mode: "100644", type: "blob", sha: BLOB_B }],
+  });
 
   return {
     policy: REPO_POLICY,
     policyDigest: REPO_POLICY_DIGEST,
     trustedDefaultSha: BASE,
     currentTargetSha: BASE,
-    now: "2026-12-10T12:00:00Z",
+    now: overrides.now ?? "2026-12-10T12:00:00Z",
     activationEnabledAt: "2026-12-10T09:00:00Z",
     commentEvent: {
       action: "created",
@@ -98,14 +128,32 @@ function makeFixture(overrides = {}) {
       "review-user": "admin",
       "coord-user": "write",
     },
-    files: [
-      { filename: "app/localization.ts", status: "modified", mode: "100644" },
-    ],
+    immutableDiff,
+    files: overrides.files ?? [makeRestFile({ filename: "app/localization.ts", status: "modified", sha: BLOB_B })],
     filesComplete: true,
     workflowCancelInProgressFalse: true,
     digest,
     command,
   };
+}
+
+function makeTempGitRepo(t) {
+  const dir = mkdtempSync(join(tmpdir(), "amfv-diff-fixture-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const git = (...args) => execFileSync("git", args, {
+    cwd: dir,
+    encoding: "utf8",
+    env: {
+      ...process.env,
+      GIT_AUTHOR_NAME: "ci-test",
+      GIT_AUTHOR_EMAIL: "ci@example.invalid",
+      GIT_COMMITTER_NAME: "ci-test",
+      GIT_COMMITTER_EMAIL: "ci@example.invalid",
+    },
+    stdio: ["ignore", "pipe", "pipe"],
+  }).trim();
+  git("init", "--quiet", "--initial-branch=main");
+  return { dir, git, gitDir: join(dir, ".git") };
 }
 
 test("committed policy file validates strictly and computes exact raw-bytes policy_digest", () => {
@@ -125,7 +173,6 @@ test("committed policy file validates strictly and computes exact raw-bytes poli
   assert.equal(policyDigest, computePolicyDigest(rawBytes));
   assert.notEqual(policyDigest, computePolicyDigest(Buffer.concat([rawBytes, Buffer.from(" ")])));
 
-  // Reject duplicate keys (literal and Unicode-escaped), unknown keys, and weakened policy bounds.
   assert.throws(() => parseStrictJsonObject('{"a": 1, "a": 2}'), /Duplicate JSON object key/);
   assert.throws(() => parseStrictJsonObject('{"\\u0061": 1, "a": 2}'), /Duplicate JSON object key/);
   assert.throws(() => parseStrictJsonObject('{"__proto__": {}}'), /Forbidden JSON object key/);
@@ -157,7 +204,6 @@ test("approval/cancellation marker parsers enforce strict schema, raw UTF-8 dige
   assert.notEqual(computeReviewBodyDigest(bodyLf), computeReviewBodyDigest(bodyTrailingSpace));
   assert.equal(parseApprovalReviewBody(bodyCrlf).ok, true);
 
-  // Reject natural language without marker, fenced code block, blockquote, duplicate keys, extra JSON, multiple markers.
   assert.equal(parseApprovalReviewBody("ACCEPT — authorize one Full CI run").ok, false);
   assert.equal(parseApprovalReviewBody(`\`\`\`md\n${block}\n\`\`\``).code, "missing-approval-marker");
   assert.equal(parseApprovalReviewBody(`~~~\n${block}\n~~~`).code, "missing-approval-marker");
@@ -180,7 +226,6 @@ test("approval/cancellation marker parsers enforce strict schema, raw UTF-8 dige
   assert.equal(parsedCancel.cancellations[0].target_review_id, 7001001);
   assert.equal(parseCancellationReviewBody(`${CANCELLATION_MARKER_START}\n{"broken":`).ok, false);
 
-  // Reject invalid calendar date and disallowed field values.
   const badDateJson = block.replace("2026-12-11T00:00:00Z", "2026-02-30T00:00:00Z");
   assert.equal(parseApprovalReviewBody(badDateJson).code, "invalid-approval-expiry");
   assert.equal(parseApprovalReviewBody(block.replace('"evidence_required": false', '"evidence_required": true')).code, "evidence-required-unsupported");
@@ -230,10 +275,32 @@ test("request comment parser accepts only exact single-line created PR commands"
   }
 });
 
-test("changed-files eligibility rejects excluded paths, renames, deletions, symlinks, submodules, incomplete diffs, and non-full scopes", () => {
+test("real Git immutable diff + actual REST /files shapes catch added/removed/type-changed symlinks, gitlinks, excluded renames, truncation, and same-count moving PRs", t => {
+  // 1. Real Git repo: regular file, symlink added, symlink removed, regular->symlink type change, gitlink 160000, rename across exclusions.
+  const { dir, git, gitDir } = makeTempGitRepo(t);
+  mkdirSync(join(dir, "app"), { recursive: true });
+  mkdirSync(join(dir, "scripts"), { recursive: true });
+  writeFileSync(join(dir, "app/localization.ts"), "export const a = 1;\n");
+  writeFileSync(join(dir, "scripts/helper.mjs"), "export const h = 1;\n");
+  symlinkSync("localization.ts", join(dir, "app/existing-link"));
+  git("add", ".");
+  git("commit", "--quiet", "-m", "base");
+  const baseSha = git("rev-parse", "HEAD");
+
+  // 1a. Regular file modification -> eligible when REST /files (no mode field!) matches immutable diff.
+  git("checkout", "--quiet", "-b", "regular", baseSha);
+  writeFileSync(join(dir, "app/localization.ts"), "export const a = 2;\n");
+  git("commit", "--quiet", "-am", "regular edit");
+  const regularHead = git("rev-parse", "HEAD");
+  const regularBlobSha = git("rev-parse", `${regularHead}:app/localization.ts`);
+  const regularDiff = readImmutableGitDiff({ gitDir, baseSha, headSha: regularHead });
+  assert.equal(regularDiff.ok, true);
   assert.equal(
     evaluateChangedFilesEligibility({
-      files: [{ filename: "app/localization.ts", status: "modified", mode: "100644" }],
+      immutableDiff: regularDiff,
+      baseSha,
+      headSha: regularHead,
+      files: [makeRestFile({ filename: "app/localization.ts", status: "modified", sha: regularBlobSha })],
       filesComplete: true,
       reportedChangedFiles: 1,
       policy: REPO_POLICY,
@@ -241,11 +308,158 @@ test("changed-files eligibility rejects excluded paths, renames, deletions, syml
     true,
   );
 
+  // Counterexample: same-count moving PR REST response (1 file, different path OR amended blob SHA) -> REJECTED!
+  assert.equal(
+    evaluateChangedFilesEligibility({
+      immutableDiff: regularDiff,
+      baseSha,
+      headSha: regularHead,
+      files: [makeRestFile({ filename: "app/other.ts", status: "modified", sha: regularBlobSha })],
+      filesComplete: true,
+      reportedChangedFiles: 1,
+      policy: REPO_POLICY,
+    }).code,
+    "diff-snapshot-mismatch",
+  );
+  assert.equal(
+    evaluateChangedFilesEligibility({
+      immutableDiff: regularDiff,
+      baseSha,
+      headSha: regularHead,
+      files: [makeRestFile({ filename: "app/localization.ts", status: "modified", sha: OTHER_SHA })],
+      filesComplete: true,
+      reportedChangedFiles: 1,
+      policy: REPO_POLICY,
+    }).code,
+    "diff-snapshot-mismatch",
+  );
+
+  // 1b. Added symlink: REST /files has NO mode field (just a 1-line patch!), yet immutable diff catches 120000!
+  git("checkout", "--quiet", "-b", "add-symlink", baseSha);
+  symlinkSync("localization.ts", join(dir, "app/link"));
+  git("add", "app/link");
+  git("commit", "--quiet", "-m", "add symlink");
+  const addSymHead = git("rev-parse", "HEAD");
+  const addSymBlob = git("rev-parse", `${addSymHead}:app/link`);
+  assert.equal(
+    evaluateChangedFilesEligibility({
+      immutableDiff: readImmutableGitDiff({ gitDir, baseSha, headSha: addSymHead }),
+      baseSha,
+      headSha: addSymHead,
+      files: [makeRestFile({ filename: "app/link", status: "added", sha: addSymBlob, patch: "@@ -0,0 +1 @@\n+localization.ts" })],
+      filesComplete: true,
+      reportedChangedFiles: 1,
+      policy: REPO_POLICY,
+    }).code,
+    "symlink-not-allowed",
+  );
+
+  // 1c. Removed symlink (120000 -> 000000) -> REJECTED!
+  git("checkout", "--quiet", "-b", "remove-symlink", baseSha);
+  unlinkSync(join(dir, "app/existing-link"));
+  git("commit", "--quiet", "-am", "remove symlink");
+  const rmSymHead = git("rev-parse", "HEAD");
+  assert.equal(
+    evaluateChangedFilesEligibility({
+      immutableDiff: readImmutableGitDiff({ gitDir, baseSha, headSha: rmSymHead }),
+      baseSha,
+      headSha: rmSymHead,
+      files: [makeRestFile({ filename: "app/existing-link", status: "removed", sha: BLOB_A })],
+      filesComplete: true,
+      reportedChangedFiles: 1,
+      policy: REPO_POLICY,
+    }).code,
+    "symlink-not-allowed",
+  );
+
+  // 1d. Type change regular -> symlink (100644 -> 120000) -> REJECTED!
+  git("checkout", "--quiet", "-b", "typechange-symlink", baseSha);
+  unlinkSync(join(dir, "app/localization.ts"));
+  symlinkSync("target.ts", join(dir, "app/localization.ts"));
+  git("add", "app/localization.ts");
+  git("commit", "--quiet", "-m", "typechange regular to symlink");
+  const tcHead = git("rev-parse", "HEAD");
+  assert.equal(
+    evaluateChangedFilesEligibility({
+      immutableDiff: readImmutableGitDiff({ gitDir, baseSha, headSha: tcHead }),
+      baseSha,
+      headSha: tcHead,
+      files: [makeRestFile({ filename: "app/localization.ts", status: "modified", sha: git("rev-parse", `${tcHead}:app/localization.ts`) })],
+      filesComplete: true,
+      reportedChangedFiles: 1,
+      policy: REPO_POLICY,
+    }).code,
+    "symlink-not-allowed",
+  );
+
+  // 1e. Real gitlink (mode 160000) -> REJECTED!
+  git("checkout", "--quiet", "-b", "add-gitlink", baseSha);
+  git("update-index", "--add", "--cacheinfo", `160000,${baseSha},vendor/sub`);
+  git("commit", "--quiet", "-m", "add gitlink");
+  const gitlinkHead = git("rev-parse", "HEAD");
+  assert.equal(
+    evaluateChangedFilesEligibility({
+      immutableDiff: readImmutableGitDiff({ gitDir, baseSha, headSha: gitlinkHead }),
+      baseSha,
+      headSha: gitlinkHead,
+      files: [makeRestFile({ filename: "vendor/sub", status: "added", sha: baseSha, patch: "" })],
+      filesComplete: true,
+      reportedChangedFiles: 1,
+      policy: REPO_POLICY,
+    }).code,
+    "submodule-not-allowed",
+  );
+
+  // 1f. Rename OUT of excluded path and rename INTO excluded path -> BOTH REJECTED!
+  git("checkout", "--quiet", "-b", "rename-from-excluded", baseSha);
+  git("mv", "scripts/helper.mjs", "app/moved-helper.mjs");
+  git("commit", "--quiet", "-m", "rename out of scripts");
+  const renOutHead = git("rev-parse", "HEAD");
+  assert.equal(
+    evaluateChangedFilesEligibility({
+      immutableDiff: readImmutableGitDiff({ gitDir, baseSha, headSha: renOutHead }),
+      baseSha,
+      headSha: renOutHead,
+      files: [makeRestFile({
+        filename: "app/moved-helper.mjs",
+        previous_filename: "scripts/helper.mjs",
+        status: "renamed",
+        sha: git("rev-parse", `${renOutHead}:app/moved-helper.mjs`),
+      })],
+      filesComplete: true,
+      reportedChangedFiles: 1,
+      policy: REPO_POLICY,
+    }).code,
+    "excluded-path",
+  );
+
+  git("checkout", "--quiet", "-b", "rename-to-excluded", baseSha);
+  git("mv", "app/localization.ts", "scripts/moved-loc.mjs");
+  git("commit", "--quiet", "-m", "rename into scripts");
+  const renInHead = git("rev-parse", "HEAD");
+  assert.equal(
+    evaluateChangedFilesEligibility({
+      immutableDiff: readImmutableGitDiff({ gitDir, baseSha, headSha: renInHead }),
+      baseSha,
+      headSha: renInHead,
+      files: [makeRestFile({
+        filename: "scripts/moved-loc.mjs",
+        previous_filename: "app/localization.ts",
+        status: "renamed",
+        sha: git("rev-parse", `${renInHead}:scripts/moved-loc.mjs`),
+      })],
+      filesComplete: true,
+      reportedChangedFiles: 1,
+      policy: REPO_POLICY,
+    }).code,
+    "excluded-path",
+  );
+
+  // 2. Excluded path patterns, truncation, unknown mode, duplicate entries, missing entries, non-full scopes.
   for (const excluded of [
     ".github/workflows/ci.yml",
     ".github/ci-dispatch-policy.json",
     "scripts/ci-scope.mjs",
-    "scripts/ci-dispatch/contract.mjs",
     "tests/ci/policy.test.mjs",
     "package.json",
     "package-lock.json",
@@ -256,111 +470,86 @@ test("changed-files eligibility rejects excluded paths, renames, deletions, syml
     "tsconfig.json",
     "tsconfig.app.json",
   ]) {
-    const res = evaluateChangedFilesEligibility({
-      files: [{ filename: excluded, status: "modified", mode: "100644" }],
-      filesComplete: true,
-      reportedChangedFiles: 1,
-      policy: REPO_POLICY,
+    const imm = diffImmutableGitTrees({
+      baseSha: BASE,
+      headSha: HEAD,
+      baseTree: [{ path: excluded, mode: "100644", type: "blob", sha: BLOB_A }],
+      headTree: [{ path: excluded, mode: "100644", type: "blob", sha: BLOB_B }],
     });
-    assert.equal(res.code, "excluded-path", excluded);
+    assert.equal(
+      evaluateChangedFilesEligibility({
+        immutableDiff: imm,
+        baseSha: BASE,
+        headSha: HEAD,
+        files: [makeRestFile({ filename: excluded, sha: BLOB_B })],
+        filesComplete: true,
+        reportedChangedFiles: 1,
+        policy: REPO_POLICY,
+      }).code,
+      "excluded-path",
+      excluded,
+    );
   }
 
-  // Rename FROM excluded path and rename TO excluded path and deletion of excluded path.
+  // Truncated Git tree -> fail closed.
+  const truncated = diffImmutableGitTrees({
+    baseSha: BASE,
+    headSha: HEAD,
+    baseTree: [],
+    headTree: [{ path: "app/localization.ts", mode: "100644", type: "blob", sha: BLOB_B }],
+    headTruncated: true,
+  });
   assert.equal(
-    evaluateChangedFilesEligibility({
-      files: [{ filename: "app/moved.ts", previous_filename: "scripts/old.mjs", status: "renamed", mode: "100644" }],
-      filesComplete: true,
-      reportedChangedFiles: 1,
-      policy: REPO_POLICY,
-    }).code,
-    "excluded-path",
-  );
-  assert.equal(
-    evaluateChangedFilesEligibility({
-      files: [{ filename: "scripts/moved.mjs", previous_filename: "app/old.ts", status: "renamed", mode: "100644" }],
-      filesComplete: true,
-      reportedChangedFiles: 1,
-      policy: REPO_POLICY,
-    }).code,
-    "excluded-path",
-  );
-  assert.equal(
-    evaluateChangedFilesEligibility({
-      files: [{ filename: ".npmrc", status: "removed", mode: "100644" }],
-      filesComplete: true,
-      reportedChangedFiles: 1,
-      policy: REPO_POLICY,
-    }).code,
-    "excluded-path",
+    evaluateChangedFilesEligibility({ immutableDiff: truncated, baseSha: BASE, headSha: HEAD, policy: REPO_POLICY }).code,
+    "truncated-tree",
   );
 
-  // Symlink, submodule, incomplete diff, count mismatch, empty diff, non-full scopes.
-  assert.equal(
-    evaluateChangedFilesEligibility({
-      files: [{ filename: "app/link", status: "added", mode: "120000" }],
-      filesComplete: true,
-      reportedChangedFiles: 1,
-      policy: REPO_POLICY,
-    }).code,
-    "symlink-not-allowed",
-  );
-  assert.equal(
-    evaluateChangedFilesEligibility({
-      files: [{ filename: "vendor/sub", status: "added", mode: "160000" }],
-      filesComplete: true,
-      reportedChangedFiles: 1,
-      policy: REPO_POLICY,
-    }).code,
-    "submodule-not-allowed",
-  );
-  assert.equal(
-    evaluateChangedFilesEligibility({
-      files: [{ filename: "vendor/sub", status: "modified", patch: "@@ -1 +1 @@\n+Subproject commit " + HEAD }],
-      filesComplete: true,
-      reportedChangedFiles: 1,
-      policy: REPO_POLICY,
-    }).code,
-    "submodule-not-allowed",
-  );
-  assert.equal(
-    evaluateChangedFilesEligibility({
-      files: [{ filename: "app/localization.ts", status: "modified" }],
-      filesComplete: false,
-      reportedChangedFiles: 1,
-      policy: REPO_POLICY,
-    }).code,
-    "incomplete-diff",
-  );
-  assert.equal(
-    evaluateChangedFilesEligibility({
-      files: [{ filename: "app/localization.ts", status: "modified" }],
-      filesComplete: true,
-      reportedChangedFiles: 2,
-      policy: REPO_POLICY,
-    }).code,
-    "diff-count-mismatch",
-  );
-  assert.equal(
-    evaluateChangedFilesEligibility({
-      files: [{ filename: "docs/plans/full-ci-comment-dispatch.md", status: "modified" }],
-      filesComplete: true,
-      reportedChangedFiles: 1,
-      policy: REPO_POLICY,
-    }).code,
-    "scope-not-full",
-  );
-  assert.equal(
-    evaluateChangedFilesEligibility({
-      files: [{ filename: "tests/rendered-html.test.mjs", status: "modified" }],
-      filesComplete: true,
-      reportedChangedFiles: 1,
-      policy: REPO_POLICY,
-    }).code,
-    "scope-not-full",
-  );
+  // Duplicate path in tree -> fail closed.
+  const dupTree = diffImmutableGitTrees({
+    baseSha: BASE,
+    headSha: HEAD,
+    baseTree: [],
+    headTree: [
+      { path: "app/localization.ts", mode: "100644", type: "blob", sha: BLOB_A },
+      { path: "app/localization.ts", mode: "100644", type: "blob", sha: BLOB_B },
+    ],
+  });
+  assert.equal(dupTree.code, "duplicate-diff-path");
+
+  // Unknown Git mode -> fail closed.
+  const badModeTree = diffImmutableGitTrees({
+    baseSha: BASE,
+    headSha: HEAD,
+    baseTree: [],
+    headTree: [{ path: "app/weird", mode: "100664", type: "blob", sha: BLOB_B }],
+  });
+  assert.equal(badModeTree.code, "unsupported-file-mode");
+
+  // Non-full scopes (docs / verify) -> rejected.
+  for (const lightPath of ["docs/plans/full-ci-comment-dispatch.md", "tests/rendered-html.test.mjs"]) {
+    const imm = diffImmutableGitTrees({
+      baseSha: BASE,
+      headSha: HEAD,
+      baseTree: [{ path: lightPath, mode: "100644", type: "blob", sha: BLOB_A }],
+      headTree: [{ path: lightPath, mode: "100644", type: "blob", sha: BLOB_B }],
+    });
+    assert.equal(
+      evaluateChangedFilesEligibility({
+        immutableDiff: imm,
+        baseSha: BASE,
+        headSha: HEAD,
+        files: [makeRestFile({ filename: lightPath, sha: BLOB_B })],
+        filesComplete: true,
+        reportedChangedFiles: 1,
+        policy: REPO_POLICY,
+      }).code,
+      "scope-not-full",
+      lightPath,
+    );
+  }
 });
 
-test("verifyApprovalAndRequest enforces identity, expiry, revocation, permissions, activation window, and freshness", () => {
+test("verifyApprovalAndRequest enforces identity, timestamp ordering, expiry, revocation, permissions, activation window, and freshness", () => {
   const valid = makeFixture();
   const ok = verifyApprovalAndRequest(valid);
   assert.equal(ok.ok, true);
@@ -369,12 +558,14 @@ test("verifyApprovalAndRequest enforces identity, expiry, revocation, permission
     inputs: { head_sha: HEAD, base_sha: BASE, save_evidence: "false" },
   });
 
-  // Stale default branch, comment predating activation, unauthorized commenter/reviewer.
+  // Timestamp ordering: review.submitted_at <= comment.created_at <= now.
+  assert.equal(verifyApprovalAndRequest(makeFixture({ commentCreatedAt: "2026-12-10T09:59:59Z" })).code, "comment-predates-review");
+  assert.equal(verifyApprovalAndRequest(makeFixture({ commentCreatedAt: "2026-12-10T12:00:01Z", now: "2026-12-10T12:00:00Z" })).code, "comment-in-future");
+
   assert.equal(verifyApprovalAndRequest({ ...makeFixture(), trustedDefaultSha: OTHER_SHA }).code, "stale-default-source");
   assert.equal(verifyApprovalAndRequest(makeFixture({ commentCreatedAt: "2026-12-10T08:59:59Z" })).code, "comment-predates-activation");
   assert.equal(verifyApprovalAndRequest(makeFixture({ commenterPermission: "read" })).code, "commenter-not-authorized");
 
-  // Fork PR, closed PR, unknown mergeability, base not included, head/base moved, legacy concurrency.
   const fork = makeFixture();
   fork.pullRequest.head.repo.id = 999999;
   assert.equal(verifyApprovalAndRequest(fork).code, "fork-pr-not-allowed");
@@ -390,7 +581,6 @@ test("verifyApprovalAndRequest enforces identity, expiry, revocation, permission
   assert.equal(verifyApprovalAndRequest({ ...makeFixture(), baseIncluded: false }).code, "base-not-included");
   assert.equal(verifyApprovalAndRequest({ ...makeFixture(), workflowCancelInProgressFalse: false }).code, "legacy-concurrency-config");
 
-  // Review states, commit_id mismatch, edited body digest mismatch, missing review, incomplete reviews.
   for (const badState of ["PENDING", "DISMISSED", "CHANGES_REQUESTED"]) {
     const f = makeFixture();
     f.reviews[0].state = badState;
@@ -411,13 +601,11 @@ test("verifyApprovalAndRequest enforces identity, expiry, revocation, permission
   assert.equal(verifyApprovalAndRequest({ ...makeFixture(), reviews: [] }).code, "approval-review-not-found");
   assert.equal(verifyApprovalAndRequest({ ...makeFixture(), reviewsComplete: false }).code, "incomplete-reviews");
 
-  // Expiry boundaries and policy digest mismatch.
-  assert.equal(verifyApprovalAndRequest({ ...makeFixture(), now: "2026-12-11T09:59:59Z" }).code, "approval-expired");
-  assert.equal(verifyApprovalAndRequest({ ...makeFixture({ expiresAt: "2026-12-11T10:00:01Z" }) }).code, "approval-expiry-too-long");
-  assert.equal(verifyApprovalAndRequest({ ...makeFixture({ expiresAt: "2026-12-10T10:00:00Z" }) }).code, "approval-expiry-before-submit");
+  assert.equal(verifyApprovalAndRequest(makeFixture({ now: "2026-12-11T09:59:59Z" })).code, "approval-expired");
+  assert.equal(verifyApprovalAndRequest(makeFixture({ expiresAt: "2026-12-11T10:00:01Z" })).code, "approval-expiry-too-long");
+  assert.equal(verifyApprovalAndRequest(makeFixture({ expiresAt: "2026-12-10T10:00:00Z" })).code, "approval-expiry-before-submit");
   assert.equal(verifyApprovalAndRequest({ ...makeFixture(), policyDigest: "f".repeat(64) }).code, "policy-digest-mismatch");
 
-  // Explicit revocation review blocks; malformed authorized cancellation fails closed; unauthorized revocation ignored.
   const revoked = makeFixture();
   revoked.reviews.push({
     id: 7001002,

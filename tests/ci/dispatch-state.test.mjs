@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { fullRunTitle } from "../../scripts/ci-readiness.mjs";
 import { groups } from "../../scripts/ci-e2e.mjs";
-import { loadPolicyFromFile } from "../../scripts/ci-dispatch/contract.mjs";
+import { loadPolicyFromFile, parseStrictIsoUtc } from "../../scripts/ci-dispatch/contract.mjs";
 import {
   assertControllerAttemptAllowed,
   classifyReinvocationSafety,
@@ -19,6 +19,7 @@ import {
   serializeLedger,
   tupleKey,
   validateLedger,
+  verifyRunIdentityForSlot,
 } from "../../scripts/ci-dispatch/state.mjs";
 
 const { policy, policyDigest } = loadPolicyFromFile();
@@ -51,16 +52,18 @@ function makeEnabledLedger(pilotRestriction = null) {
 }
 
 function makeConsumeArgs(overrides = {}) {
+  const submittedAt = overrides.reviewSubmittedAt ?? "2026-12-10T09:50:00Z";
   return {
     policyDigest,
-    now: "2026-12-10T10:00:00Z",
+    now: overrides.now ?? "2026-12-10T10:00:00Z",
     invocationId: overrides.invocationId ?? "inv-1",
     controllerRunId: 50001,
     controllerRunAttempt: overrides.controllerRunAttempt ?? 1,
     controllerSourceSha: BASE,
-    commentId: 90001,
+    commentId: overrides.commentId ?? 90001,
     reviewId: overrides.reviewId ?? 7001001,
     reviewBodyDigest: overrides.reviewBodyDigest ?? "1".repeat(64),
+    reviewSubmittedAtMs: parseStrictIsoUtc(submittedAt, "reviewSubmittedAt"),
     approval: {
       ...(overrides.previousRunId !== undefined ? { previous_run_id: overrides.previousRunId } : {}),
     },
@@ -77,7 +80,9 @@ function makeConsumeArgs(overrides = {}) {
 function makeVerifiedRun(overrides = {}) {
   return {
     id: overrides.id ?? 88001,
-    repository: overrides.repository ?? { id: policy.repository_id, full_name: policy.repository },
+    repository: Object.prototype.hasOwnProperty.call(overrides, "repository")
+      ? overrides.repository
+      : { id: policy.repository_id, full_name: policy.repository },
     path: overrides.path ?? policy.workflow_path,
     event: overrides.event ?? "workflow_dispatch",
     head_sha: overrides.head_sha ?? HEAD,
@@ -87,6 +92,7 @@ function makeVerifiedRun(overrides = {}) {
     conclusion: overrides.conclusion ?? "failure",
     run_attempt: overrides.run_attempt ?? 1,
     run_started_at: overrides.run_started_at ?? "2026-12-10T10:01:00Z",
+    updated_at: overrides.updated_at === undefined ? "2026-12-10T10:25:00Z" : overrides.updated_at,
     html_url: `https://github.com/${policy.repository}/actions/runs/${overrides.id ?? 88001}`,
   };
 }
@@ -96,7 +102,7 @@ function makePassingFullJobs(runAttempt = 1) {
     .map(name => ({ name, conclusion: "success", run_attempt: runAttempt }));
 }
 
-test("ledger validation enforces schema, rejects secrets/corruption, and disableLedger preserves reservations and history", () => {
+test("ledger validation enforces strict bidirectional closure across reserved, uncertain, known, and terminal serialized states", () => {
   const disabled = createDisabledLedger({
     policy,
     policyDigest,
@@ -105,37 +111,73 @@ test("ledger validation enforces schema, rejects secrets/corruption, and disable
   });
   const text = serializeLedger(disabled, policy);
   assert.deepEqual(parseLedgerJson(text, policy), disabled);
-
-  // Disabled ledger refuses consumption.
   assert.equal(consumeApprovalAndReserve(disabled, policy, makeConsumeArgs()).code, "controller-disabled");
 
-  // Unknown activation status, secret fields, and dangling slot references fail closed.
-  const badStatus = structuredClone(disabled);
-  badStatus.activation.status = "paused";
-  assert.throws(() => validateLedger(badStatus, policy), /Unknown ledger activation status/);
-
-  const withSecret = structuredClone(disabled);
-  withSecret.invocations.x = { token: "ghs_leak" };
-  assert.throws(() => validateLedger(withSecret, policy), /Forbidden secret-like field/);
-
-  const danglingSlot = structuredClone(disabled);
-  danglingSlot.active_slot = {
-    invocation_id: "missing",
-    tuple_key: TKEY,
-    review_id: 1,
-    pr: 160,
-    head: HEAD,
-    base: BASE,
-    head_ref: "feat/x",
-    mode: policy.mode,
-    status: "reserved-pre-dispatch",
-    known_run_id: null,
-  };
-  assert.throws(() => validateLedger(danglingSlot, policy), /missing invocation/);
-
-  // disableLedger increments generation and keeps active_slot & consumed_reviews intact.
+  // Build legitimate states across all 4 lifecycle phases.
   const enabled = makeEnabledLedger();
   const reserved = consumeApprovalAndReserve(enabled, policy, makeConsumeArgs()).ledger;
+  const known = recordDispatchConfirmed(reserved, policy, {
+    invocationId: "inv-1",
+    runId: 88001,
+    runAttempt: 1,
+    postStartedAt: "2026-12-10T10:00:01Z",
+    postFinishedAt: "2026-12-10T10:00:02Z",
+    now: "2026-12-10T10:00:03Z",
+    identityVerified: true,
+  });
+  const uncertain = recordDispatchUncertain(reserved, policy, {
+    invocationId: "inv-1",
+    postStartedAt: "2026-12-10T10:00:01Z",
+    postFinishedAt: "2026-12-10T10:00:10Z",
+    now: "2026-12-10T10:00:11Z",
+    reason: "timeout",
+    candidateRunIds: [],
+  });
+  const terminal = reconcileActiveSlotTerminalState(known, policy, {
+    fetchedRun: makeVerifiedRun({ id: 88001, status: "completed", conclusion: "failure" }),
+    now: "2026-12-10T10:30:00Z",
+  }).ledger;
+
+  // All four legitimate serialized states round-trip cleanly.
+  for (const state of [reserved, known, uncertain, terminal]) {
+    assert.deepEqual(parseLedgerJson(serializeLedger(state, policy), policy), state);
+  }
+
+  // P1-B Counterexample 1: set active_slot=null while leaving reserved/uncertain/known records intact -> MUST REJECT!
+  for (const activeState of [reserved, known, uncertain]) {
+    const mutated = JSON.parse(serializeLedger(activeState, policy));
+    mutated.active_slot = null;
+    assert.throws(() => parseLedgerJson(JSON.stringify(mutated), policy), /active_slot is null while active\/unresolved/);
+  }
+
+  // P1-B Counterexample 2: delete consumed_reviews entry from terminal state while leaving history/invocation -> MUST REJECT!
+  {
+    const mutated = JSON.parse(serializeLedger(terminal, policy));
+    delete mutated.consumed_reviews["7001001"];
+    assert.throws(() => parseLedgerJson(JSON.stringify(mutated), policy), /missing consumed/);
+  }
+
+  // Single-field corruption mutations across serialized states must all throw:
+  const mutations = [
+    ["unknown activation status", () => { const m = structuredClone(disabled); m.activation.status = "paused"; return m; }],
+    ["secret-like key", () => { const m = structuredClone(disabled); m.invocations.x = { token: "ghs_leak" }; return m; }],
+    ["mismatched slot head", () => { const m = structuredClone(reserved); m.active_slot.head = OTHER_HEAD; return m; }],
+    ["mismatched slot review_id", () => { const m = structuredClone(reserved); m.active_slot.review_id = 9999; return m; }],
+    ["missing known_run_attempt on known slot", () => { const m = structuredClone(known); m.active_slot.known_run_attempt = null; return m; }],
+    ["mismatched known_run_attempt on invocation vs slot", () => { const m = structuredClone(known); m.invocations["inv-1"].known_run_attempt = 2; return m; }],
+    ["contradictory tuple vs invocation status", () => { const m = structuredClone(known); m.tuples[TKEY].status = "reserved-pre-dispatch"; return m; }],
+    ["contradictory terminal conclusion vs status", () => { const m = structuredClone(terminal); m.tuples[TKEY].latest_run_conclusion = "success"; return m; }],
+    ["mismatched post_inputs head_sha", () => { const m = structuredClone(reserved); m.invocations["inv-1"].post_inputs.inputs.head_sha = OTHER_HEAD; return m; }],
+    ["generation exceeds ledger activation generation", () => { const m = structuredClone(reserved); m.invocations["inv-1"].activation_generation = 99; return m; }],
+    ["mismatched consumed_reviews digest", () => { const m = structuredClone(reserved); m.consumed_reviews["7001001"].body_digest = "9".repeat(64); return m; }],
+    ["terminal missing completed_at", () => { const m = structuredClone(terminal); m.tuples[TKEY].latest_run_completed_at = null; return m; }],
+    ["disabled ledger with enabled_at=null and status=enabled", () => { const m = structuredClone(disabled); m.activation.status = "enabled"; return m; }],
+  ];
+  for (const [label, build] of mutations) {
+    assert.throws(() => validateLedger(build(), policy), label);
+  }
+
+  // disableLedger increments generation and keeps active_slot & consumed_reviews intact.
   const stopped = disableLedger(reserved, policy, { now: "2026-12-10T10:05:00Z" });
   assert.equal(stopped.activation.status, "disabled");
   assert.equal(stopped.activation.generation, enabled.activation.generation + 1);
@@ -143,12 +185,9 @@ test("ledger validation enforces schema, rejects secrets/corruption, and disable
   assert.ok(stopped.consumed_reviews["7001001"]);
 });
 
-test("pilot restriction, permanent consumption, previous_run_id re-approval, and unresolved-state blocking", () => {
+test("pilot restriction, permanent consumption, latestRun previous_run_id re-approval after completion, and unresolved-state blocking", () => {
   const pilotLedger = makeEnabledLedger({ pr: 160, review_id: 7001001, head: HEAD, base: BASE, mode: policy.mode });
-  assert.equal(
-    consumeApprovalAndReserve(pilotLedger, policy, makeConsumeArgs({ reviewId: 7001002 })).code,
-    "pilot-restriction-mismatch",
-  );
+  assert.equal(consumeApprovalAndReserve(pilotLedger, policy, makeConsumeArgs({ reviewId: 7001002 })).code, "pilot-restriction-mismatch");
   assert.equal(
     consumeApprovalAndReserve(pilotLedger, policy, makeConsumeArgs({
       tuple: normalizeTuple({ repository: policy.repository, repositoryId: policy.repository_id, pr: 161, head: HEAD, base: BASE }),
@@ -157,15 +196,12 @@ test("pilot restriction, permanent consumption, previous_run_id re-approval, and
   );
   assert.equal(consumeApprovalAndReserve(pilotLedger, policy, makeConsumeArgs()).ok, true);
 
-  // Unexpected previous_run_id when no prior failure exists.
   const enabled = makeEnabledLedger();
   assert.equal(consumeApprovalAndReserve(enabled, policy, makeConsumeArgs({ previousRunId: 88001 })).code, "unexpected-previous-run-id");
-
-  // Controller attempt != 1 is always forbidden from dispatching.
   assert.equal(assertControllerAttemptAllowed(2).ok, false);
   assert.equal(consumeApprovalAndReserve(enabled, policy, makeConsumeArgs({ controllerRunAttempt: 2 })).code, "controller-rerun-not-allowed");
 
-  // Complete a full cycle ending in failure, then verify re-approval contract.
+  // Run 88001 starts 10:01Z, finishes failure 10:25Z.
   const step1 = consumeApprovalAndReserve(enabled, policy, makeConsumeArgs());
   assert.equal(step1.ok, true);
   const step2 = recordDispatchConfirmed(step1.ledger, policy, {
@@ -178,40 +214,93 @@ test("pilot restriction, permanent consumption, previous_run_id re-approval, and
     identityVerified: true,
   });
   const step3 = reconcileActiveSlotTerminalState(step2, policy, {
-    fetchedRun: makeVerifiedRun({ id: 88001, status: "completed", conclusion: "failure" }),
+    fetchedRun: makeVerifiedRun({ id: 88001, status: "completed", conclusion: "failure", run_started_at: "2026-12-10T10:01:00Z", updated_at: "2026-12-10T10:25:00Z" }),
     now: "2026-12-10T10:30:00Z",
   });
   assert.equal(step3.ok, true);
   assert.equal(step3.released, true);
-  assert.equal(step3.ledger.active_slot, null);
-  // Original review remains permanently consumed even after failure and slot release!
+
+  // Consumed review remains permanent even if body edited.
   assert.equal(
     consumeApprovalAndReserve(step3.ledger, policy, makeConsumeArgs({
       invocationId: "inv-2",
       reviewId: 7001001,
-      reviewBodyDigest: "2".repeat(64), // Even if review body was edited!
+      reviewBodyDigest: "2".repeat(64),
+      reviewSubmittedAt: "2026-12-10T10:26:00Z",
       previousRunId: 88001,
     })).code,
     "approval-already-consumed",
   );
-  // New review without previous_run_id or with wrong previous_run_id is rejected.
+
+  // Missing or mismatched previous_run_id rejected.
   assert.equal(
-    consumeApprovalAndReserve(step3.ledger, policy, makeConsumeArgs({ invocationId: "inv-2", reviewId: 7001002 })).code,
+    consumeApprovalAndReserve(step3.ledger, policy, makeConsumeArgs({
+      invocationId: "inv-2",
+      reviewId: 7001002,
+      reviewSubmittedAt: "2026-12-10T10:26:00Z",
+    })).code,
     "previous-run-id-required",
   );
   assert.equal(
-    consumeApprovalAndReserve(step3.ledger, policy, makeConsumeArgs({ invocationId: "inv-2", reviewId: 7001002, previousRunId: 99999 })).code,
+    consumeApprovalAndReserve(step3.ledger, policy, makeConsumeArgs({
+      invocationId: "inv-2",
+      reviewId: 7001002,
+      reviewSubmittedAt: "2026-12-10T10:26:00Z",
+      previousRunId: 99999,
+    })).code,
     "previous-run-id-mismatch",
   );
-  // New review with exact previous_run_id=88001 succeeds!
+
+  // P1-C: Pre-failure approval (submitted BEFORE or AT 10:25Z completion) MUST BE REJECTED!
+  assert.equal(
+    consumeApprovalAndReserve(step3.ledger, policy, makeConsumeArgs({
+      invocationId: "inv-2",
+      reviewId: 7001002,
+      reviewSubmittedAt: "2026-12-10T10:25:00Z",
+      previousRunId: 88001,
+    })).code,
+    "approval-predates-prior-run-completion",
+  );
+
+  // P1-C: Older lower-ID run (87000) rerun LATER (11:00Z -> 11:20Z) supersedes higher-ID 88001 (10:01Z -> 10:25Z)!
+  const laterLowerIdVisible = {
+    id: 87000,
+    run_attempt: 2,
+    conclusion: "failure",
+    run_started_at: "2026-12-10T11:00:00Z",
+    completed_at: "2026-12-10T11:20:00Z",
+  };
+  assert.equal(
+    consumeApprovalAndReserve(step3.ledger, policy, makeConsumeArgs({
+      invocationId: "inv-2",
+      reviewId: 7001002,
+      reviewSubmittedAt: "2026-12-10T11:25:00Z",
+      previousRunId: 88001, // Stale higher ID!
+      latestVisibleRun: laterLowerIdVisible,
+    })).code,
+    "previous-run-id-mismatch",
+  );
+  assert.equal(
+    consumeApprovalAndReserve(step3.ledger, policy, makeConsumeArgs({
+      invocationId: "inv-2",
+      reviewId: 7001002,
+      reviewSubmittedAt: "2026-12-10T11:25:00Z",
+      previousRunId: 87000, // Exact latest by run_started_at!
+      latestVisibleRun: laterLowerIdVisible,
+    })).ok,
+    true,
+  );
+
+  // Normal post-failure approval submitted after 10:25Z succeeds.
   const step4 = consumeApprovalAndReserve(step3.ledger, policy, makeConsumeArgs({
     invocationId: "inv-2",
     reviewId: 7001002,
+    reviewSubmittedAt: "2026-12-10T10:26:00Z",
     previousRunId: 88001,
   }));
   assert.equal(step4.ok, true);
 
-  // Uncertain dispatch keeps slot held and cannot be cleared by a new approval.
+  // Uncertain dispatch keeps slot held; new approval cannot override unresolved state.
   const uncertain = recordDispatchUncertain(step4.ledger, policy, {
     invocationId: "inv-2",
     postStartedAt: "2026-12-10T10:31:00Z",
@@ -221,21 +310,40 @@ test("pilot restriction, permanent consumption, previous_run_id re-approval, and
     candidateRunIds: [88002],
   });
   assert.equal(
-    consumeApprovalAndReserve(uncertain, policy, makeConsumeArgs({ invocationId: "inv-3", reviewId: 7001003, previousRunId: 88001 })).code,
+    consumeApprovalAndReserve(uncertain, policy, makeConsumeArgs({
+      invocationId: "inv-3",
+      reviewId: 7001003,
+      reviewSubmittedAt: "2026-12-10T10:35:00Z",
+      previousRunId: 88001,
+    })).code,
     "slot-busy-or-unresolved",
   );
 });
 
-test("terminal slot release requires verified run identity; 404, mismatch, non-terminal, and elapsed time never release", () => {
+test("run identity verification requires repository fields, initial attempt=1, and terminal timestamps before slot release", () => {
   const enabled = makeEnabledLedger();
   const reserved = consumeApprovalAndReserve(enabled, policy, makeConsumeArgs()).ledger;
-  // Unsent reserved-pre-dispatch cannot be auto-released even hours later.
   assert.equal(
     reconcileActiveSlotTerminalState(reserved, policy, {
       fetchedRun: makeVerifiedRun(),
       now: "2026-12-12T00:00:00Z",
     }).code,
     "unresolved-active-slot",
+  );
+
+  // P1-B: Initial confirmation MUST require run_attempt === 1 AND explicit repository.id + repository.full_name!
+  const initialSlot = { known_run_id: 88001, known_run_attempt: 1, head: HEAD, base: BASE, head_ref: "feat/story-copy" };
+  assert.equal(
+    verifyRunIdentityForSlot(makeVerifiedRun({ run_attempt: 2 }), initialSlot, policy, { requireInitialAttemptOne: true }).code,
+    "run-initial-attempt-mismatch",
+  );
+  assert.equal(
+    verifyRunIdentityForSlot(makeVerifiedRun({ repository: undefined }), initialSlot, policy, { requireInitialAttemptOne: true }).code,
+    "run-repo-id-mismatch",
+  );
+  assert.equal(
+    verifyRunIdentityForSlot(makeVerifiedRun({ repository: { id: policy.repository_id } }), initialSlot, policy, { requireInitialAttemptOne: true }).code,
+    "run-repo-name-mismatch",
   );
 
   const dispatched = recordDispatchConfirmed(reserved, policy, {
@@ -248,7 +356,7 @@ test("terminal slot release requires verified run identity; 404, mismatch, non-t
     identityVerified: true,
   });
 
-  // 404 / fetch error never releases.
+  // 404, non-terminal, missing repository, missing/inconsistent terminal timestamps, or identity mismatch never release.
   assert.equal(
     reconcileActiveSlotTerminalState(dispatched, policy, {
       fetchedRun: null,
@@ -257,7 +365,6 @@ test("terminal slot release requires verified run identity; 404, mismatch, non-t
     }).code,
     "known-run-get-failed",
   );
-  // In-progress run never releases.
   assert.equal(
     reconcileActiveSlotTerminalState(dispatched, policy, {
       fetchedRun: makeVerifiedRun({ status: "in_progress", conclusion: null }),
@@ -265,15 +372,18 @@ test("terminal slot release requires verified run identity; 404, mismatch, non-t
     }).code,
     "known-run-still-active",
   );
-  // Any run identity mismatch refuses release.
   for (const badField of [
     { id: 88002 },
+    { repository: null },
+    { repository: { id: policy.repository_id } },
     { path: ".github/workflows/ci-fast.yml" },
     { event: "pull_request" },
     { head_sha: OTHER_HEAD },
     { head_branch: "other-branch" },
     { display_title: fullRunTitle(HEAD, OTHER_HEAD) },
     { run_attempt: 2 },
+    { updated_at: null },
+    { updated_at: "2026-12-10T10:00:00Z" }, // updated_at < run_started_at (10:01Z)
   ]) {
     const res = reconcileActiveSlotTerminalState(dispatched, policy, {
       fetchedRun: makeVerifiedRun(badField),
@@ -284,8 +394,8 @@ test("terminal slot release requires verified run identity; 404, mismatch, non-t
   }
 });
 
-test("evaluateExistingRunsGate blocks repo-wide busy runs, reuses ci-readiness acceptance, and refuses fallback to older success", () => {
-  // Busy run on another PR or old head blocks dispatch.
+test("evaluateExistingRunsGate matches readiness ordering, blocks ambiguous same-head titles and broken successes, and never falls back to older success", () => {
+  // Busy run on another PR/head blocks dispatch.
   assert.equal(
     evaluateExistingRunsGate({
       policy,
@@ -314,7 +424,7 @@ test("evaluateExistingRunsGate blocks repo-wide busy runs, reuses ci-readiness a
   );
 
   // Latest run already passes scripts/ci-readiness.mjs -> redundant dispatch rejected.
-  const passingRun = makeVerifiedRun({ id: 88010, status: "completed", conclusion: "success" });
+  const passingRun = makeVerifiedRun({ id: 88010, status: "completed", conclusion: "success", run_started_at: "2026-12-10T10:01:00Z", updated_at: "2026-12-10T10:25:00Z" });
   assert.equal(
     evaluateExistingRunsGate({
       policy,
@@ -328,39 +438,73 @@ test("evaluateExistingRunsGate blocks repo-wide busy runs, reuses ci-readiness a
     "already-accepted-full-run",
   );
 
-  // Older success + newer failure -> NEVER falls back to older success; exposes latest failed run ID!
-  const laterFailedRun = makeVerifiedRun({
-    id: 88011,
+  // P1-C: Completed success with incomplete/inconsistent jobs -> fail closed (NOT implicit retry permission!).
+  assert.equal(
+    evaluateExistingRunsGate({
+      policy,
+      tuple: TUPLE,
+      prNumber: 160,
+      visibleFullRuns: [passingRun],
+      runsComplete: true,
+      latestTupleRunJobs: makePassingFullJobs(1).slice(1), // Missing changes job!
+      jobsComplete: true,
+    }).code,
+    "ambiguous-completed-success-run",
+  );
+
+  // P1-C: Later same-head run targeting a different base/title -> conservatively rejected!
+  const laterWrongBase = makeVerifiedRun({
+    id: 88015,
     status: "completed",
     conclusion: "failure",
-    run_started_at: "2026-12-10T11:00:00Z",
+    display_title: fullRunTitle(HEAD, OTHER_HEAD),
+    run_started_at: "2026-12-10T11:30:00Z",
+    updated_at: "2026-12-10T11:45:00Z",
+  });
+  assert.equal(
+    evaluateExistingRunsGate({
+      policy,
+      tuple: TUPLE,
+      prNumber: 160,
+      visibleFullRuns: [passingRun, laterWrongBase],
+      runsComplete: true,
+      latestTupleRunJobs: makePassingFullJobs(1),
+      jobsComplete: true,
+    }).code,
+    "ambiguous-same-head-run-title",
+  );
+
+  // P1-C: Older lower-ID run rerun LATER than a newer higher-ID success -> selects the rerun failure (no fallback to older success)!
+  const lowerIdLaterRerun = makeVerifiedRun({
+    id: 88005,
+    run_attempt: 2,
+    status: "completed",
+    conclusion: "failure",
+    run_started_at: "2026-12-10T12:00:00Z",
+    updated_at: "2026-12-10T12:20:00Z",
   });
   const gate = evaluateExistingRunsGate({
     policy,
     tuple: TUPLE,
     prNumber: 160,
-    visibleFullRuns: [passingRun, laterFailedRun],
+    visibleFullRuns: [passingRun, lowerIdLaterRerun],
     runsComplete: true,
     latestTupleRunJobs: makePassingFullJobs(1),
     jobsComplete: true,
   });
   assert.equal(gate.ok, true);
-  assert.equal(gate.latestVisibleRun.id, 88011);
-  assert.equal(gate.latestVisibleRun.conclusion, "failure");
+  assert.equal(gate.latestVisibleRun.id, 88005);
+  assert.equal(gate.latestVisibleRun.completed_at, "2026-12-10T12:20:00Z");
 });
 
 test("classifyReinvocationSafety distinguishes pre-consumption cancellation from post-consumption uncertainty", () => {
   const enabled = makeEnabledLedger();
-  // Controller cancelled by single-pending replacement BEFORE CAS commit: ledger proves unconsumed.
   const preCancel = classifyReinvocationSafety(enabled, policy, { reviewId: 7001001, tupleKey: TKEY });
   assert.equal(preCancel.safeToReRequest, true);
   assert.equal(preCancel.classification, "unconsumed-confirmed");
 
-  // Controller interrupted AFTER CAS consumption: re-request MUST be blocked!
   const postConsume = consumeApprovalAndReserve(enabled, policy, makeConsumeArgs()).ledger;
   assert.equal(classifyReinvocationSafety(postConsume, policy, { reviewId: 7001001, tupleKey: TKEY }).safeToReRequest, false);
   assert.equal(classifyReinvocationSafety(postConsume, policy, { reviewId: 7001002, tupleKey: TKEY }).safeToReRequest, false);
-
-  // Unreadable/corrupt ledger: fail closed (never assume unconsumed).
   assert.equal(classifyReinvocationSafety(null, policy, { reviewId: 7001001, tupleKey: TKEY }).classification, "unknown-ledger-blocked");
 });

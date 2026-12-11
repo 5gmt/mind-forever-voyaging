@@ -641,64 +641,344 @@ export function matchExcludedPath(filePath, excludedPatterns) {
   return false;
 }
 
+const REGULAR_FILE_MODES = new Set(["100644", "100755"]);
+const SUPPORTED_TREE_MODES = new Set(["040000", "100644", "100755", "120000", "160000"]);
+const SUPPORTED_DIFF_STATUSES = new Set(["added", "removed", "modified", "typechange"]);
+const SUPPORTED_REST_FILE_STATUSES = new Set(["added", "modified", "removed", "renamed", "changed"]);
+const ZERO_MODE = "000000";
+
+export function sanitizeBoundedReason(text, maxLen = 240) {
+  const raw = typeof text === "string" ? text : String(text ?? "");
+  const cleaned = raw.replace(/[\r\n\t]+/g, " ").replace(/[^\x20-\x7e]/g, "?").trim();
+  if (cleaned.length <= maxLen) return cleaned;
+  return `${cleaned.slice(0, Math.max(0, maxLen - 3))}...`;
+}
+
+function indexImmutableTree(entries, label) {
+  if (!Array.isArray(entries)) {
+    return { ok: false, code: "invalid-tree", reason: `${label} tree entries must be an array` };
+  }
+  const map = new Map();
+  for (const item of entries) {
+    if (!item || typeof item !== "object") {
+      return { ok: false, code: "invalid-tree-entry", reason: `${label} tree contains malformed entry` };
+    }
+    if (item.mode === "040000") {
+      if (item.type !== "tree") {
+        return { ok: false, code: "invalid-tree-entry", reason: `${label} tree mode 040000 has non-tree type ${String(item.type)}` };
+      }
+      continue;
+    }
+    if (!isValidRepoRelativePath(item.path)) {
+      return { ok: false, code: "invalid-diff-path", reason: `Invalid path in ${label} tree: ${String(item.path)}` };
+    }
+    if (!SUPPORTED_TREE_MODES.has(item.mode)) {
+      return { ok: false, code: "unsupported-file-mode", reason: `Unsupported mode ${String(item.mode)} for ${item.path}` };
+    }
+    const expectedType = item.mode === "160000" ? "commit" : "blob";
+    if (item.type !== expectedType) {
+      return {
+        ok: false,
+        code: "invalid-tree-entry",
+        reason: `Mode ${item.mode} for ${item.path} expects type ${expectedType} (got ${String(item.type)})`,
+      };
+    }
+    if (!isSha(item.sha)) {
+      return { ok: false, code: "invalid-tree-entry", reason: `Invalid SHA for ${item.path} in ${label} tree` };
+    }
+    if (map.has(item.path)) {
+      return { ok: false, code: "duplicate-diff-path", reason: `Duplicate path ${item.path} in ${label} tree` };
+    }
+    map.set(item.path, { path: item.path, mode: item.mode, type: item.type, sha: item.sha });
+  }
+  return { ok: true, map };
+}
+
+/**
+ * Computes a complete, immutable, rename-uncollapsed diff between two Git tree
+ * snapshots for fixed (baseSha, headSha). Fails closed on truncation, duplicate
+ * paths, or unknown Git modes/types. Never checks out or executes PR code.
+ */
+export function diffImmutableGitTrees({
+  baseSha,
+  headSha,
+  baseTree,
+  headTree,
+  baseTruncated = false,
+  headTruncated = false,
+}) {
+  if (!isSha(baseSha) || !isSha(headSha)) {
+    return { ok: false, complete: false, code: "invalid-diff-shas", reason: "Immutable tree diff requires valid baseSha and headSha" };
+  }
+  if (baseTruncated === true || headTruncated === true) {
+    return { ok: false, complete: false, code: "truncated-tree", reason: "Git tree listing was truncated; refusing incomplete diff" };
+  }
+  const baseIdx = indexImmutableTree(baseTree, "base");
+  if (!baseIdx.ok) return { ...baseIdx, complete: false };
+  const headIdx = indexImmutableTree(headTree, "head");
+  if (!headIdx.ok) return { ...headIdx, complete: false };
+
+  const allPaths = [...new Set([...baseIdx.map.keys(), ...headIdx.map.keys()])].sort();
+  const entries = [];
+  for (const path of allPaths) {
+    const b = baseIdx.map.get(path) ?? null;
+    const h = headIdx.map.get(path) ?? null;
+    if (!b && h) {
+      entries.push({ path, status: "added", oldMode: ZERO_MODE, newMode: h.mode, oldSha: null, newSha: h.sha });
+    } else if (b && !h) {
+      entries.push({ path, status: "removed", oldMode: b.mode, newMode: ZERO_MODE, oldSha: b.sha, newSha: null });
+    } else if (b && h && (b.sha !== h.sha || b.mode !== h.mode || b.type !== h.type)) {
+      const typeChanged = (REGULAR_FILE_MODES.has(b.mode) !== REGULAR_FILE_MODES.has(h.mode)) || b.type !== h.type;
+      entries.push({
+        path,
+        status: typeChanged ? "typechange" : "modified",
+        oldMode: b.mode,
+        newMode: h.mode,
+        oldSha: b.sha,
+        newSha: h.sha,
+      });
+    }
+  }
+
+  return {
+    ok: true,
+    complete: true,
+    source: "immutable-git-trees",
+    baseSha,
+    headSha,
+    entries,
+  };
+}
+
+/**
+ * Parses `git diff-tree -r --raw --no-renames -z <baseSha> <headSha>` output
+ * into the canonical immutable diff structure without checking out PR code.
+ */
+export function parseRawGitDiffTreeZ({ baseSha, headSha, rawOutput }) {
+  if (!isSha(baseSha) || !isSha(headSha)) {
+    return { ok: false, complete: false, code: "invalid-diff-shas", reason: "Raw git diff requires valid baseSha and headSha" };
+  }
+  if (typeof rawOutput !== "string") {
+    return { ok: false, complete: false, code: "invalid-raw-diff", reason: "Raw git diff output must be a string" };
+  }
+  if (rawOutput.length === 0) {
+    return { ok: true, complete: true, source: "git-diff-tree-raw-z", baseSha, headSha, entries: [] };
+  }
+  if (!rawOutput.endsWith("\0")) {
+    return { ok: false, complete: false, code: "truncated-raw-diff", reason: "Raw git diff output is not NUL-terminated" };
+  }
+  const tokens = rawOutput.slice(0, -1).split("\0");
+  if (tokens.length % 2 !== 0) {
+    return { ok: false, complete: false, code: "malformed-raw-diff", reason: "Raw git diff has unbalanced header/path records" };
+  }
+
+  const seenPaths = new Set();
+  const entries = [];
+  const statusMap = { A: "added", D: "removed", M: "modified", T: "typechange" };
+  for (let i = 0; i < tokens.length; i += 2) {
+    const header = tokens[i];
+    const path = tokens[i + 1];
+    const match = /^:([0-7]{6}) ([0-7]{6}) ([0-9a-f]{40}) ([0-9a-f]{40}) ([ADMT])$/.exec(header);
+    if (!match) {
+      return { ok: false, complete: false, code: "malformed-raw-diff", reason: `Unsupported raw diff header: ${sanitizeBoundedReason(header, 80)}` };
+    }
+    const [, oldMode, newMode, oldShaRaw, newShaRaw, statusCode] = match;
+    if (!isValidRepoRelativePath(path)) {
+      return { ok: false, complete: false, code: "invalid-diff-path", reason: `Invalid path in raw diff: ${sanitizeBoundedReason(path, 80)}` };
+    }
+    if (seenPaths.has(path)) {
+      return { ok: false, complete: false, code: "duplicate-diff-path", reason: `Duplicate path in raw diff: ${path}` };
+    }
+    seenPaths.add(path);
+    const oldSha = /^0{40}$/.test(oldShaRaw) ? null : oldShaRaw;
+    const newSha = /^0{40}$/.test(newShaRaw) ? null : newShaRaw;
+    entries.push({
+      path,
+      status: statusMap[statusCode],
+      oldMode,
+      newMode,
+      oldSha,
+      newSha,
+    });
+  }
+
+  return {
+    ok: true,
+    complete: true,
+    source: "git-diff-tree-raw-z",
+    baseSha,
+    headSha,
+    entries,
+  };
+}
+
+function validateFileModePair(entry) {
+  const { path, status, oldMode, newMode } = entry;
+  if (!SUPPORTED_DIFF_STATUSES.has(status)) {
+    return { ok: false, code: "unsupported-diff-status", reason: `Unsupported diff status ${String(status)} for ${path}` };
+  }
+  const modes = [oldMode, newMode];
+  if (modes.includes("120000")) {
+    return { ok: false, code: "symlink-not-allowed", reason: `Symlink change is excluded from automatic dispatch: ${path}` };
+  }
+  if (modes.includes("160000")) {
+    return { ok: false, code: "submodule-not-allowed", reason: `Gitlink/submodule change is excluded from automatic dispatch: ${path}` };
+  }
+  if (status === "added") {
+    if (oldMode !== ZERO_MODE || !REGULAR_FILE_MODES.has(newMode)) {
+      return { ok: false, code: "unsupported-file-mode", reason: `Added entry ${path} has non-regular mode (${oldMode} -> ${newMode})` };
+    }
+  } else if (status === "removed") {
+    if (!REGULAR_FILE_MODES.has(oldMode) || newMode !== ZERO_MODE) {
+      return { ok: false, code: "unsupported-file-mode", reason: `Removed entry ${path} has non-regular mode (${oldMode} -> ${newMode})` };
+    }
+  } else {
+    if (!REGULAR_FILE_MODES.has(oldMode) || !REGULAR_FILE_MODES.has(newMode)) {
+      return { ok: false, code: "unsupported-file-mode", reason: `Changed entry ${path} has non-regular mode (${oldMode} -> ${newMode})` };
+    }
+  }
+  return { ok: true };
+}
+
+/**
+ * Evaluates diff eligibility from immutable (baseSha, headSha) Git tree/diff
+ * metadata (establishing exact old/new modes) and cross-checks real REST
+ * /pulls/{pr}/files shapes against the immutable snapshot so a moving PR or
+ * missing/duplicate entry fails closed.
+ */
 export function evaluateChangedFilesEligibility({
-  files,
-  filesComplete,
-  reportedChangedFiles,
+  immutableDiff,
+  baseSha,
+  headSha,
+  files = null,
+  filesComplete = null,
+  reportedChangedFiles = null,
   policy,
 }) {
-  if (filesComplete !== true) {
-    return { ok: false, code: "incomplete-diff", reason: "Changed files listing was incomplete or truncated" };
-  }
-  if (!Array.isArray(files) || files.length === 0) {
-    return { ok: false, code: "empty-diff", reason: "Pull request has no verifiable changed files" };
-  }
-  if (!isPositiveSafeInteger(reportedChangedFiles) || reportedChangedFiles !== files.length) {
+  if (!immutableDiff || typeof immutableDiff !== "object" || immutableDiff.ok === false || immutableDiff.complete !== true) {
     return {
       ok: false,
-      code: "diff-count-mismatch",
-      reason: `PR changed_files (${String(reportedChangedFiles)}) does not match fetched file count (${files.length})`,
+      code: immutableDiff?.code ?? "incomplete-diff",
+      reason: immutableDiff?.reason ?? "Immutable head/base diff metadata is missing or incomplete",
     };
   }
+  if (!isSha(baseSha) || !isSha(headSha) || immutableDiff.baseSha !== baseSha || immutableDiff.headSha !== headSha) {
+    return {
+      ok: false,
+      code: "diff-sha-mismatch",
+      reason: "Immutable diff base/head SHAs do not match reviewed PR base/head SHAs",
+    };
+  }
+  if (!Array.isArray(immutableDiff.entries) || immutableDiff.entries.length === 0) {
+    return { ok: false, code: "empty-diff", reason: "Immutable head/base diff contains no changed files" };
+  }
 
-  const allPaths = [];
+  const immutableByPath = new Map();
   const excludedMatches = [];
-  for (const entry of files) {
+  for (const entry of immutableDiff.entries) {
     if (!entry || typeof entry !== "object") {
-      return { ok: false, code: "invalid-diff-entry", reason: "Malformed changed file entry" };
+      return { ok: false, code: "invalid-diff-entry", reason: "Malformed immutable diff entry" };
     }
-    if (
-      entry.mode === "120000" ||
-      entry.previous_mode === "120000" ||
-      entry.type === "symlink" ||
-      entry.is_symlink === true
-    ) {
-      return { ok: false, code: "symlink-not-allowed", reason: `Symlink change is excluded from automatic dispatch: ${String(entry.filename)}` };
+    if (!isValidRepoRelativePath(entry.path)) {
+      return { ok: false, code: "invalid-diff-path", reason: `Invalid file path in immutable diff: ${String(entry.path)}` };
     }
-    if (
-      entry.mode === "160000" ||
-      entry.previous_mode === "160000" ||
-      entry.type === "submodule" ||
-      entry.is_submodule === true ||
-      (typeof entry.patch === "string" && /(?:^|\n)[+-]Subproject commit [0-9a-f]{40}/.test(entry.patch))
-    ) {
-      return { ok: false, code: "submodule-not-allowed", reason: `Submodule change is excluded from automatic dispatch: ${String(entry.filename)}` };
+    if (immutableByPath.has(entry.path)) {
+      return { ok: false, code: "duplicate-diff-path", reason: `Duplicate path in immutable diff: ${entry.path}` };
+    }
+    const modeCheck = validateFileModePair(entry);
+    if (!modeCheck.ok) return modeCheck;
+    if (entry.status !== "removed" && !isSha(entry.newSha)) {
+      return { ok: false, code: "invalid-diff-entry", reason: `Missing valid newSha for ${entry.path}` };
+    }
+    if (entry.status !== "added" && !isSha(entry.oldSha)) {
+      return { ok: false, code: "invalid-diff-entry", reason: `Missing valid oldSha for ${entry.path}` };
+    }
+    immutableByPath.set(entry.path, entry);
+    if (matchExcludedPath(entry.path, policy.excluded_paths)) {
+      excludedMatches.push(entry.path);
+    }
+  }
+
+  // Cross-check real REST /pulls/{pr}/files snapshot when provided (actual REST shape has no mode field).
+  if (files !== null) {
+    if (filesComplete !== true || !Array.isArray(files) || files.length === 0) {
+      return { ok: false, code: "incomplete-diff", reason: "PR REST changed files listing was incomplete or empty" };
+    }
+    if (!isPositiveSafeInteger(reportedChangedFiles) || reportedChangedFiles !== files.length) {
+      return {
+        ok: false,
+        code: "diff-count-mismatch",
+        reason: `PR changed_files (${String(reportedChangedFiles)}) does not match fetched REST file count (${files.length})`,
+      };
+    }
+    const restPaths = new Set();
+    const seenRestFilenames = new Set();
+    for (const restEntry of files) {
+      if (!restEntry || typeof restEntry !== "object") {
+        return { ok: false, code: "invalid-diff-entry", reason: "Malformed REST changed file entry" };
+      }
+      if (!SUPPORTED_REST_FILE_STATUSES.has(restEntry.status)) {
+        return { ok: false, code: "unsupported-diff-status", reason: `Unsupported REST file status: ${String(restEntry.status)}` };
+      }
+      if (!isValidRepoRelativePath(restEntry.filename)) {
+        return { ok: false, code: "invalid-diff-path", reason: `Invalid REST filename: ${String(restEntry.filename)}` };
+      }
+      if (seenRestFilenames.has(restEntry.filename)) {
+        return { ok: false, code: "duplicate-diff-path", reason: `Duplicate REST filename: ${restEntry.filename}` };
+      }
+      seenRestFilenames.add(restEntry.filename);
+      restPaths.add(restEntry.filename);
+
+      const immNew = immutableByPath.get(restEntry.filename);
+      if (!immNew) {
+        return {
+          ok: false,
+          code: "diff-snapshot-mismatch",
+          reason: `REST PR file ${restEntry.filename} is absent from immutable (${baseSha.slice(0, 7)}..${headSha.slice(0, 7)}) diff`,
+        };
+      }
+      if (restEntry.status !== "removed" && isSha(restEntry.sha) && immNew.newSha !== restEntry.sha) {
+        return {
+          ok: false,
+          code: "diff-snapshot-mismatch",
+          reason: `REST PR file ${restEntry.filename} blob SHA disagrees with immutable head tree`,
+        };
+      }
+      if (restEntry.status === "renamed") {
+        if (!isValidRepoRelativePath(restEntry.previous_filename)) {
+          return { ok: false, code: "invalid-diff-path", reason: `Renamed REST entry missing valid previous_filename for ${restEntry.filename}` };
+        }
+        restPaths.add(restEntry.previous_filename);
+        const immOld = immutableByPath.get(restEntry.previous_filename);
+        if (!immOld || immOld.status !== "removed") {
+          return {
+            ok: false,
+            code: "diff-snapshot-mismatch",
+            reason: `REST rename source ${restEntry.previous_filename} disagrees with immutable diff`,
+          };
+        }
+      } else if (restEntry.previous_filename !== undefined && restEntry.previous_filename !== null) {
+        if (!isValidRepoRelativePath(restEntry.previous_filename)) {
+          return { ok: false, code: "invalid-diff-path", reason: `Invalid previous_filename for ${restEntry.filename}` };
+        }
+        restPaths.add(restEntry.previous_filename);
+      }
     }
 
-    if (!isValidRepoRelativePath(entry.filename)) {
-      return { ok: false, code: "invalid-diff-path", reason: `Invalid file path in diff: ${String(entry.filename)}` };
+    if (restPaths.size !== immutableByPath.size) {
+      return {
+        ok: false,
+        code: "diff-snapshot-mismatch",
+        reason: `REST PR files path set (${restPaths.size}) does not match immutable diff path set (${immutableByPath.size})`,
+      };
     }
-    allPaths.push(entry.filename);
-    if (matchExcludedPath(entry.filename, policy.excluded_paths)) {
-      excludedMatches.push(entry.filename);
-    }
-    if (entry.previous_filename !== undefined && entry.previous_filename !== null) {
-      if (!isValidRepoRelativePath(entry.previous_filename)) {
-        return { ok: false, code: "invalid-diff-path", reason: `Invalid previous_filename in diff: ${String(entry.previous_filename)}` };
-      }
-      allPaths.push(entry.previous_filename);
-      if (matchExcludedPath(entry.previous_filename, policy.excluded_paths)) {
-        excludedMatches.push(entry.previous_filename);
+    for (const p of immutableByPath.keys()) {
+      if (!restPaths.has(p)) {
+        return {
+          ok: false,
+          code: "diff-snapshot-mismatch",
+          reason: `Immutable diff path ${p} missing from REST PR files listing`,
+        };
       }
     }
   }
@@ -712,6 +992,7 @@ export function evaluateChangedFilesEligibility({
     };
   }
 
+  const allPaths = [...immutableByPath.keys()];
   const scope = classifyPaths(allPaths);
   if (scope !== "full") {
     return {
@@ -739,14 +1020,23 @@ export function verifyApprovalAndRequest({
   reviews,
   reviewsComplete,
   reviewPermissionsByLogin,
-  files,
-  filesComplete,
+  immutableDiff,
+  files = null,
+  filesComplete = null,
   workflowCancelInProgressFalse = true,
 }) {
   const nowMs = typeof now === "number" ? now : parseStrictIsoUtc(now, "now");
 
   const parsedCommand = parseDispatchComment(commentEvent);
   if (!parsedCommand.ok) return parsedCommand;
+
+  if (parsedCommand.createdAtMs > nowMs) {
+    return {
+      ok: false,
+      code: "comment-in-future",
+      reason: "Request comment created_at is after current clock time",
+    };
+  }
 
   if (!isSha(trustedDefaultSha) || !isSha(currentTargetSha) || trustedDefaultSha !== currentTargetSha) {
     return {
@@ -860,6 +1150,13 @@ export function verifyApprovalAndRequest({
   } catch (error) {
     return { ok: false, code: "invalid-review-submitted-at", reason: error.message };
   }
+  if (submittedAtMs > parsedCommand.createdAtMs) {
+    return {
+      ok: false,
+      code: "comment-predates-review",
+      reason: "Request comment created_at precedes approval review submitted_at",
+    };
+  }
 
   if (typeof targetReview.body !== "string") {
     return { ok: false, code: "missing-review-body", reason: "Approval review body is missing" };
@@ -946,6 +1243,9 @@ export function verifyApprovalAndRequest({
   }
 
   const diffCheck = evaluateChangedFilesEligibility({
+    immutableDiff,
+    baseSha: currentTargetSha,
+    headSha: pullRequest.head.sha,
     files,
     filesComplete,
     reportedChangedFiles: pullRequest.changed_files,
