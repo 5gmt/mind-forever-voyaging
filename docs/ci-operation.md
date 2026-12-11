@@ -101,6 +101,36 @@ default branch 上の `.github/workflows/ci-dispatch.yml`（`CI dispatch`）と 
   - 受付停止は非 force 更新で `activation.status = "disabled"` を記録し、既存の消費履歴・run ID・予約を消さず、進行中の controller / Full を自動 cancel しない。
 - **C1-4 移行前提**: 状態 branch `ci-dispatch-state` の disabled 初期化、隔離 fixture での実 GitHub API 権限・非 force 競合確認、および通常 PR 1 件に限定した `pilot_restriction` 付き初回起動は、対象・回数・予算を特定した個別の実行承認後に実施する。
 
+### C1-4 導入・検証・切戻し手順（既存純粋関数と CAS client を使用、JSON 手編集禁止）
+
+1. **隔離 API・CAS probe（C1-4A0: `.github/workflows/ci-dispatch-probe.yml`）**
+   - `workflow_dispatch` 専用（単一入力 `expected_source_sha` のみ）、1 run × 1 job × 上限 3 分（probe step 2 分・内部絶対締切 90 秒）、別 concurrency group（`ci-dispatch-probe-${{ github.repository }}`、`cancel-in-progress: false`・既定 `queue`）。
+   - job の `GITHUB_TOKEN` は `contents: write`・`actions: read`・`pull-requests: read`・`issues: read` に限定（`actions: write` や長期資格情報・artifact は持たない）。本番 `.github/ci-dispatch-policy.json` は変更せず、固定 fixture branch `refs/heads/ci-dispatch-probe-158` のみ差し替えた試験用 policy copy とその digest を記録する。
+   - `scripts/ci-dispatch/probe.mjs` は `GITHUB_RUN_ATTEMPT === "1"`・`GITHUB_WORKFLOW_SHA === GITHUB_SHA === expected_source_sha`・clean trusted checkout を確認し、本番 controller が使用する全読取り API（default branch ref・PR・ancestry compare・recursive immutable tree diff・reviews・files・collaborator permission・workflow runs 一覧・run・jobs）を固定履歴 PR #160 と `ci.yml` に対して検証する。transport 層 allowlist で method・URL に加えて **mutation body・固定 fixture ref・単一通常ファイル（`dispatch-ledger.json`, `100644`, `base_tree` なし）・orphan root (`parents: []`、GET で親 0 件も実検証) / CAS 単一親 S (`parents: [S]`・候補 SHA 非重複)・`force: false`** を強制し、ヘッダから応答本文完読・直接 root/parent 照会まで共有締切とバイト上限を保持する。GET 最大 128・mutation 最大 12 と絶対締切を並行 CAS A/B 間で共有し、`PATCH` の HTTP 422 は bounded GET で ref 前進を確認するまで後続の待機 mutation を止め、未前進・検証失敗・409/5xx・不正応答・transport 例外・予算超過を検知した瞬間に追加 mutation・再試行を停止する（既に送出済みの in-flight 通信は遡及取消できないため、停止は後続の新規送出遮断として扱う）。root ref 作成や CAS で応答不明となった場合も、観測済み object/ref SHA と request ID を保持したまま残余予算内で read-only GET 照合を行い、自動削除・再試行は行わない。
+   - 既存 fixture ref が既に存在する場合は削除・リセット・別名再試行を行わず即停止する。試験完了後も成功・失敗にかかわらず `refs/heads/ci-dispatch-probe-158` は証跡として残す。`actions: write` による実 `workflow_dispatch` 可否は本 probe では確認せず、後続の C1-4B pilot で確認する。
+
+2. **実イベント試験に使うコメント投稿資格情報と `GITHUB_TOKEN` 再帰抑止の違い**
+   - GitHub Actions の既定 `GITHUB_TOKEN` を使って作成した `issue_comment` イベントは、GitHub 側の再帰起動抑止仕様により新しい workflow run（`.github/workflows/ci-dispatch.yml`）を起動しない。
+   - したがって、C1-4A1（未初期化 `state-branch-uninitialized` / 無効 `controller-disabled` の実イベント拒否確認）および C1-4B（初回 pilot 要求・再投稿負例）で新規コメントを投稿する際は、workflow 内の `GITHUB_TOKEN` ではなく、リポジトリ権限を持つ担当者アカウントの対話的資格情報（Web UI または権限付き `gh` CLI 等）を使用する。
+   - 一方、起動された controller 自身の API 読取り・状態 branch 非 force 更新・単発 dispatch は workflow 内の scoped `GITHUB_TOKEN` が実行するため、コメント投稿資格情報と controller 実行権限の検証対象を混同しない。
+
+3. **本番台帳の disabled 初期化（C1-4A1、隔離 probe 成功後に 1 回のみ実施）**
+   - 事前確認で `refs/heads/ci-dispatch-state` の不存在を確認する（既存なら停止し、再初期化しない）。
+   - 信頼済み default-branch checkout から `loadPolicyFromFile` → `createDisabledLedger({ policy, policyDigest, adoptedSourceSha, now })` → `serializeLedger` で台帳を生成し、単一通常ファイル（`dispatch-ledger.json`、mode `100644`、`base_tree` なし）の tree と `parents: []` の orphan root commit を作成して `POST /repos/<owner>/<repo>/git/refs`（`ref: "refs/heads/ci-dispatch-state"`）を 1 回だけ実行する。
+   - ref 作成の応答が不明な場合は、作成済みかを GET で照合するまで再 POST しない。作成後は本番 `createGitHubDispatchClient.readLedger()` で remote bytes・schema・`generation === 0`・`enabled_at === null`・`active_slot === null`・空の 3 履歴マップを照合する。
+
+4. **限定 enable（C1-4B: 通常 PR 1 件が確定した後に実施）**
+   - 本番台帳を `readLedger()` で読み出し、既存 `enableLedger(ledger, policy, { policyDigest, adoptedSourceSha, now, pilotRestriction })` を呼ぶ。初回運用では `pilotRestriction` の **5 項目すべて（`pr`・`review_id`・`head`・`base`・`mode: "full-no-evidence-v1"`）を必須指定**し、PR のみ指定や `null` を許可しない。`generation` は取得した台帳からの関数遷移に従い手動で上書きしない。
+   - `validateLedger` で検証のうえ既存 `compareAndSwapLedger`（非 force）で反映し、GET で読み戻して一致を確認してから調整担当が `formatDispatchCommand({ reviewId, reviewBody })` の生成文字列を改変せず 1 回投稿する。
+
+5. **再投稿負例と履歴保持 closeout（C1-4B）**
+   - 初回 controller の終了後、同一要求の新規コメントによる再投稿負例（追加 dispatch=0、消費 review 数・既知 Full run 数の不変確認）は **可能な限り実 Full の終端後に実施**する（Full 実行中なら `known-run-still-active`、終端後なら既消費等の拒否になるため単一の reason code に決め打ちせず、元 controller の rerun は行わない）。
+   - closeout は残存・待機中 controller がないことを確認したうえで本番台帳を読み直す。
+     - `active_slot` が既知 run を保持したまま残っている場合: GET した exact run を `reconcileActiveSlotTerminalState` へ渡して identity・attempt・終端を検証し、続けて `disableLedger` を適用して単一の非 force `compareAndSwapLedger` で終端反映と受付停止を公開する。
+     - すでに再投稿時の照合等で `active_slot === null` へ正常解放済みの場合: `tuples` / `invocations` / `consumed_reviews` に記録された終端結果と `latest_run_id` を確認したうえで、そのまま `disableLedger` を非 force `compareAndSwapLedger` で適用する。
+   - いずれの経路でも `consumed_reviews`・`tuples`・`invocations`・`known_run_id` の履歴を保持し、台帳を空へ戻さない。終端確認できないまま緊急停止する必要がある場合は `disableLedger` のみを CAS し、`active_slot` と履歴を保持する（disabled 化は未解決枠の解除を意味しない）。
+   - 本番台帳初期化・限定 enable・closeout の JSON は手編集せず、信頼済み checkout の `scripts/ci-dispatch/` 純粋関数（`createDisabledLedger` / `enableLedger` / `reconcileActiveSlotTerminalState` / `disableLedger` / `validateLedger` / `serializeLedger`）と `createGitHubDispatchClient` を用いて生成・検証する。
+
 ## ブラウザー検証の分配
 
 完全検証は `verify` の成功後、独立した10 runnerで実行する。
