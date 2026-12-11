@@ -11,7 +11,7 @@
 既存レビューに exact PR / head / base / mode を示す機械可読な実行承認欄を追加し、別の調整担当による PR コメントを合図として、default branch 上の起動制御（controller）が照合・一回限りの承認消費を経て正式 Full（`save_evidence=false` 固定）を `workflow_dispatch` で起動する **C1** を採択する。
 
 - コメント単独では承認にならない。承認契約と原子的消費を省いた単純な slash command、自然文の自動承認解釈は採択しない。
-- **現在の状態（C1-1 統合済み・C1-2/C1-3 実装済み・未有効化）**: `.github/workflows/ci.yml` の競合設定（C1-1 / PR #159 統合済み）に続き、委譲ポリシー（`.github/ci-dispatch-policy.json`）、承認・取消・コメント parser と不変 diff 検証（`scripts/ci-dispatch/contract.mjs`）、永続台帳の純粋状態遷移（`scripts/ci-dispatch/state.mjs`）、固定 API クライアント・非 force CAS・at-most-once 制御（`scripts/ci-dispatch/github.mjs`）、default-branch 信頼実行 CLI（`scripts/ci-dispatch/cli.mjs`）、および無効既定の controller workflow（`.github/workflows/ci-dispatch.yml`）と信頼境界試験（`tests/ci/dispatch-*.test.mjs`）を実装した。**状態 branch（`ci-dispatch-state`）は未初期化・受付状態は未有効化**であり、現行の正式 Full 起動は引き続きレビュー担当の手動 `workflow_dispatch` のみ。実 API 境界確認・状態 branch 初期化・通常 PR 1 件の限定有効化は C1-4 の個別承認まで実施しない。
+- **現在の状態（C1-1/C1-2/C1-3 統合済み・C1-4A0 準備中・未有効化）**: [PR #159](https://github.com/5gmt/mind-forever-voyaging/pull/159)（C1-1、merge `7632f8e94564eca70bbb7feac4b6b02f1f27c6df`）および [PR #160](https://github.com/5gmt/mind-forever-voyaging/pull/160)（C1-2/C1-3、merge `15bf3f1825eb37fb1ea1030e131a26aeb5cf96fd`、最終手動 Full [#48726702144](https://github.com/5gmt/mind-forever-voyaging/actions/runs/48726702144) / attempt 1、merge 後 Fast [#48731123972](https://github.com/5gmt/mind-forever-voyaging/actions/runs/48731123972)）を統合済みである。C1-4A0（準備 PR）では既存 controller・本番 policy・正式 Full を変更せず、隔離 3 分 API/CAS probe（`.github/workflows/ci-dispatch-probe.yml`・`scripts/ci-dispatch/probe.mjs`・`tests/ci/dispatch-probe.test.mjs`）と C1-4 運用手順を追加する。**本番状態 branch（`ci-dispatch-state`）は未初期化・受付状態は未有効化**であり、実 `GITHUB_TOKEN` 権限・実 ref CAS・実イベント拒否・本番初期化（C1-4A1）および通常 PR 1 件の限定 pilot（C1-4B）はいずれも未実測・個別承認待ちである。
 
 ### 全段階共通の固定条件
 
@@ -29,11 +29,11 @@
 C1 の初期 profile はリポジトリ全体で自動 Full 一件までであり、複数 pending を保持する予約システムを必要としないため、以下の設計判断を採択する。
 
 - **C1-1（`ci.yml`）**: 既存 group（`${{ github.workflow }}-${{ github.ref }}`）を維持し、`cancel-in-progress: false` のみを設定する。`queue` は既定値（`single`: 進行中 1 件 + pending 最大 1 件）を使用する。`ci-fast.yml` の更新追従用 `cancel-in-progress: true` は変更しない。
-- **C1-3（controller workflow）**: 正式 Full とは別の repository 固定 concurrency group とし、同様に `cancel-in-progress: false` のみ・`queue` 既定値（`single`）を使用する。
+- **C1-3（controller workflow）**: 正式 Full とは別の repository 固定 concurrency group とし、対象 job（`dispatch-full`）へ同様に `cancel-in-progress: false` のみ・`queue` 既定値（`single`）を使用する。
 - **workflow linter**: 公式 `rhysd/actionlint` の checksum 固定（`scripts/lint-workflows.sh`）を維持する。`actionlint` の ignore 追加、第三者 fork への切替、独自 YAML validator の追加は今回は行わない。将来の `queue: max` 採用は公式 upstream の対応後に別途判断する。
 - **残る挙動と区別**:
   - 同じ新設定（`cancel-in-progress: false`）を持つ run 同士では、後続 run によって進行中 run が自動 cancel されない。一方、旧設定（`cancel-in-progress: true`）の run と混在する間はこの抑止を保証できない。
-  - `queue` が既定値（`single`）であるため、進行中 1 件に加えて pending 1 件が待機している状態へさらに後続 run が入ると、既存の pending 1 件が cancel・置換される挙動が残る。
+  - `queue` が既定値（`single`）であるため、進行中 1 件に加えて pending 1 件が待機している状態へさらに後続 run が入ると、既存の pending 1 件が cancel・置換される挙動が残る（single pending の置換挙動は公式仕様に依拠し、実測済みとは扱わない）。
   - C1-3 の controller では、**承認消費前に pending 置換等で cancel された場合**と、**承認消費後・dispatch 応答不明の場合**を区別する。永続台帳で未消費を確認できない場合は再要求を許さない。
 - 永続台帳（独立 data-only branch 上の versioned JSON）、単一非 force fast-forward ref 更新による原子的消費、at-most-once の送信許可、応答不明時の停止規則は維持する。
 
@@ -65,16 +65,17 @@ C1 の初期 profile はリポジトリ全体で自動 Full 一件までであ�
 
 ## 5. 段階分割・依存関係・提出単位（C1-1〜C1-4）
 
-原則として **2 本の実装 PR** と、運用受入を記録する文書 PR に分割する。C1-2 と C1-3 は別の作業・レビュー区切りとし、C1-2 の中間レビュー完了まで live controller を接続しない（同じ Draft PR に順番に積むことで、台帳だけの中間段階に最終 Full を追加しない。レビュー可能な規模を超える場合は分割し追加 Full 費用を明示する）。
+C1-1〜C1-3（PR #159・PR #160）の統合後、C1-4 は **C1-4A0（隔離 probe と手順の準備 PR）→ C1-4A1（実イベント拒否・隔離 probe・本番 disabled 初期化）→ C1-4B（通常 PR 1 件の限定 pilot と履歴保持 closeout）** の順に進める。最初の pilot 終了後は disabled へ戻し、常時有効化・対象拡大は別判断とする。
 
 | 段階 | 成果 | 提出単位 | 依存・ゲート | 正式 Full の扱い |
 | --- | --- | --- | --- | --- |
-| C1-1 | `ci.yml` の `cancel-in-progress: false`（既定 `queue`）、workflow 方針試験、計画・運用・状況文書同期 | PR 1（実装 PR） | なし。公式 `actionlint` 維持 | PR 1 の最終 head / base に対し独立レビュー後に手動 Full |
-| C1-2 | 委譲 policy、承認/コメント parser、永続台帳の純粋状態遷移、bare Git 非 force 競合・障害注入試験（live 接続なし） | PR 2 前半（ここで中間レビュー） | C1-1 設計（ローカル作業は別作業領域で先行可） | 中間レビューでは要求しない |
-| C1-3 | default-branch controller workflow（`cancel-in-progress: false`・既定 `queue`、無効状態既定）接続、信頼境界試験、運用文書同期 | PR 2 後半（無効状態で統合） | C1-2 中間レビュー完了、PR 1 統合済み | PR 2 自身は CI 制御変更のため手動 Full で受入（自機構を使わない） |
-| C1-4 | 状態 branch の disabled 初期化、隔離実 API 権限/競合確認、通常 PR 1 件での初回限定起動・停止復旧確認・受入記録 | 運用受入 + 文書 PR | PR 2 統合、対象・予算を特定した個別の実行承認 | 対象となる通常 PR 本来の最終 Full 1 回に相乗り（文書 PR 単独には追加 Full 不要） |
+| C1-1 | `ci.yml` の `cancel-in-progress: false`（既定 `queue`）、workflow 方針試験、計画・運用・状況文書同期 | [PR #159](https://github.com/5gmt/mind-forever-voyaging/pull/159)（統合済み） | なし。公式 `actionlint` 維持 | 統合済み |
+| C1-2 / C1-3 | 委譲 policy、承認/コメント parser、不変 diff/mode 検証、双方向閉包台帳、bare Git 競合・障害注入、default-branch controller workflow（無効既定）と信頼境界試験 | [PR #160](https://github.com/5gmt/mind-forever-voyaging/pull/160)（統合済み、無効状態） | C1-2 中間ゲート通過・独立統合レビュー・手動 Full [#48726702144](https://github.com/5gmt/mind-forever-voyaging/actions/runs/48726702144) | 統合済み（手動 Full 受入） |
+| C1-4A0 | 隔離 3 分 API/CAS probe（`.github/workflows/ci-dispatch-probe.yml`・`scripts/ci-dispatch/probe.mjs`・`tests/ci/dispatch-probe.test.mjs`）、禁止境界試験、初期化/限定 enable/履歴保持 closeout 運用手順同期 | 準備 PR（CI 制御変更） | PR #160 統合済み。既存 controller・本番 policy・正式 Full は未変更 | CI 制御変更のため準備 PR の最終 head/base に対し独立レビュー後に手動 Full 1 回 |
+| C1-4A1 | 未初期化・disabled の実イベント拒否確認（非 `GITHUB_TOKEN` 資格情報でコメント投稿）、隔離 probe 1 回実行、本番 `ci-dispatch-state` の disabled 初期化と独立確認 | パケット A（個別実行承認） | C1-4A0 統合済み、対象 source/policy/fixture 不在確定 | 正式 Full 0 件（3 短期 job のみ） |
+| C1-4B | 除外パスを含まない通常 PR 1 件に対する exact 5 項目 `pilotRestriction` 限定 enable、1 回起動・終端後再投稿負例（追加 dispatch=0）・正式 Full 受入・履歴保持 disabled closeout と受入文書 PR | パケット B（個別実行承認）+ 受入文書 PR | C1-4A1 受入済み、適切な通常 PR の選定 | 当該通常 PR 本来の最終 Full 1 回に相乗り（純粋な Docs 受入文書 PR には追加 Full 不要） |
 
-状態記録は、C1-3 統合完了時に「実装済み・未有効化」、C1-4 完了時に「初期 profile の運用受入済み」とする。C1-4 の完了条件がすべて揃うまで #158 を運用完了として close しない。
+状態記録は、C1-3 統合完了時に「実装済み・未有効化」、C1-4A1/B の全完了条件が揃った時点で「初期 profile の運用受入済み（受付停止中）」とする。C1-4 の完了条件がすべて揃うまで #158 を運用完了として close しない。
 
 ## 6. F1 (#151) / S1 (#152) との関係
 
