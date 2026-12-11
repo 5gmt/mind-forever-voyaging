@@ -495,6 +495,44 @@ test("evaluateExistingRunsGate matches readiness ordering, blocks ambiguous same
   assert.equal(gate.ok, true);
   assert.equal(gate.latestVisibleRun.id, 88005);
   assert.equal(gate.latestVisibleRun.completed_at, "2026-12-10T12:20:00Z");
+
+  // P1-C residual: Malformed run listing entries (missing path/status/id/event/head_sha/run_attempt or wrong repo) must fail closed, never be silently filtered away!
+  const malformedEntries = [
+    null,
+    "not-an-object",
+    { ...makeVerifiedRun({ status: "in_progress", conclusion: null }), path: undefined },
+    makeVerifiedRun({ status: "", conclusion: null }),
+    makeVerifiedRun({ id: 0, status: "in_progress", conclusion: null }),
+    makeVerifiedRun({ event: "", status: "in_progress", conclusion: null }),
+    makeVerifiedRun({ head_sha: "not-a-sha", status: "in_progress", conclusion: null }),
+    makeVerifiedRun({ run_attempt: 0, status: "in_progress", conclusion: null }),
+  ];
+  for (const badEntry of malformedEntries) {
+    assert.equal(
+      evaluateExistingRunsGate({
+        policy,
+        tuple: TUPLE,
+        prNumber: 160,
+        visibleFullRuns: [badEntry],
+        runsComplete: true,
+        latestTupleRunJobs: [],
+        jobsComplete: true,
+      }).code,
+      "malformed-run-entry",
+    );
+  }
+  assert.equal(
+    evaluateExistingRunsGate({
+      policy,
+      tuple: TUPLE,
+      prNumber: 160,
+      visibleFullRuns: [makeVerifiedRun({ repository: { id: 999999, full_name: "other/repo" } })],
+      runsComplete: true,
+      latestTupleRunJobs: [],
+      jobsComplete: true,
+    }).code,
+    "run-repository-mismatch",
+  );
 });
 
 test("classifyReinvocationSafety distinguishes pre-consumption cancellation from post-consumption uncertainty", () => {

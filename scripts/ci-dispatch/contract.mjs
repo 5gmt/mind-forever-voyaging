@@ -704,14 +704,19 @@ export function diffImmutableGitTrees({
   headSha,
   baseTree,
   headTree,
-  baseTruncated = false,
-  headTruncated = false,
+  baseTruncated,
+  headTruncated,
 }) {
   if (!isSha(baseSha) || !isSha(headSha)) {
     return { ok: false, complete: false, code: "invalid-diff-shas", reason: "Immutable tree diff requires valid baseSha and headSha" };
   }
-  if (baseTruncated === true || headTruncated === true) {
-    return { ok: false, complete: false, code: "truncated-tree", reason: "Git tree listing was truncated; refusing incomplete diff" };
+  if (baseTruncated !== false || headTruncated !== false) {
+    return {
+      ok: false,
+      complete: false,
+      code: "truncated-tree",
+      reason: "Git tree listing truncated flag must be explicitly false; refusing incomplete or unverified diff",
+    };
   }
   const baseIdx = indexImmutableTree(baseTree, "base");
   if (!baseIdx.ok) return { ...baseIdx, complete: false };
@@ -843,8 +848,9 @@ function validateFileModePair(entry) {
 /**
  * Evaluates diff eligibility from immutable (baseSha, headSha) Git tree/diff
  * metadata (establishing exact old/new modes) and cross-checks real REST
- * /pulls/{pr}/files shapes against the immutable snapshot so a moving PR or
- * missing/duplicate entry fails closed.
+ * /pulls/{pr}/files shapes against the immutable snapshot so a moving PR,
+ * missing/mismatched SHA, contradictory status, or duplicate/missing entry
+ * fails closed.
  */
 export function evaluateChangedFilesEligibility({
   immutableDiff,
@@ -911,10 +917,11 @@ export function evaluateChangedFilesEligibility({
         reason: `PR changed_files (${String(reportedChangedFiles)}) does not match fetched REST file count (${files.length})`,
       };
     }
-    const restPaths = new Set();
+    const coveredPaths = new Set();
     const seenRestFilenames = new Set();
+    const seenRenameSources = new Set();
     for (const restEntry of files) {
-      if (!restEntry || typeof restEntry !== "object") {
+      if (!restEntry || typeof restEntry !== "object" || Array.isArray(restEntry)) {
         return { ok: false, code: "invalid-diff-entry", reason: "Malformed REST changed file entry" };
       }
       if (!SUPPORTED_REST_FILE_STATUSES.has(restEntry.status)) {
@@ -923,32 +930,49 @@ export function evaluateChangedFilesEligibility({
       if (!isValidRepoRelativePath(restEntry.filename)) {
         return { ok: false, code: "invalid-diff-path", reason: `Invalid REST filename: ${String(restEntry.filename)}` };
       }
+      if (!isSha(restEntry.sha)) {
+        return {
+          ok: false,
+          code: "invalid-diff-sha",
+          reason: `REST changed file ${restEntry.filename} is missing a valid blob SHA`,
+        };
+      }
       if (seenRestFilenames.has(restEntry.filename)) {
         return { ok: false, code: "duplicate-diff-path", reason: `Duplicate REST filename: ${restEntry.filename}` };
       }
       seenRestFilenames.add(restEntry.filename);
-      restPaths.add(restEntry.filename);
 
-      const immNew = immutableByPath.get(restEntry.filename);
-      if (!immNew) {
+      const immTarget = immutableByPath.get(restEntry.filename);
+      if (!immTarget) {
         return {
           ok: false,
           code: "diff-snapshot-mismatch",
           reason: `REST PR file ${restEntry.filename} is absent from immutable (${baseSha.slice(0, 7)}..${headSha.slice(0, 7)}) diff`,
         };
       }
-      if (restEntry.status !== "removed" && isSha(restEntry.sha) && immNew.newSha !== restEntry.sha) {
+      if (coveredPaths.has(restEntry.filename)) {
         return {
           ok: false,
-          code: "diff-snapshot-mismatch",
-          reason: `REST PR file ${restEntry.filename} blob SHA disagrees with immutable head tree`,
+          code: "duplicate-diff-path",
+          reason: `REST PR file ${restEntry.filename} conflicts with another entry or rename endpoint`,
         };
       }
+
       if (restEntry.status === "renamed") {
-        if (!isValidRepoRelativePath(restEntry.previous_filename)) {
-          return { ok: false, code: "invalid-diff-path", reason: `Renamed REST entry missing valid previous_filename for ${restEntry.filename}` };
+        if (!isValidRepoRelativePath(restEntry.previous_filename) || restEntry.previous_filename === restEntry.filename) {
+          return {
+            ok: false,
+            code: "invalid-diff-path",
+            reason: `Renamed REST entry missing valid distinct previous_filename for ${restEntry.filename}`,
+          };
         }
-        restPaths.add(restEntry.previous_filename);
+        if (seenRenameSources.has(restEntry.previous_filename) || coveredPaths.has(restEntry.previous_filename)) {
+          return {
+            ok: false,
+            code: "duplicate-diff-path",
+            reason: `Contradictory or duplicate rename endpoint: ${restEntry.previous_filename}`,
+          };
+        }
         const immOld = immutableByPath.get(restEntry.previous_filename);
         if (!immOld || immOld.status !== "removed") {
           return {
@@ -957,23 +981,91 @@ export function evaluateChangedFilesEligibility({
             reason: `REST rename source ${restEntry.previous_filename} disagrees with immutable diff`,
           };
         }
-      } else if (restEntry.previous_filename !== undefined && restEntry.previous_filename !== null) {
-        if (!isValidRepoRelativePath(restEntry.previous_filename)) {
-          return { ok: false, code: "invalid-diff-path", reason: `Invalid previous_filename for ${restEntry.filename}` };
+        if (immTarget.status !== "added") {
+          return {
+            ok: false,
+            code: "diff-status-mismatch",
+            reason: `REST rename target ${restEntry.filename} disagrees with immutable status (${immTarget.status})`,
+          };
         }
-        restPaths.add(restEntry.previous_filename);
+        if (immTarget.newSha !== restEntry.sha) {
+          return {
+            ok: false,
+            code: "diff-snapshot-mismatch",
+            reason: `REST renamed file ${restEntry.filename} blob SHA disagrees with immutable head tree`,
+          };
+        }
+        seenRenameSources.add(restEntry.previous_filename);
+        coveredPaths.add(restEntry.previous_filename);
+        coveredPaths.add(restEntry.filename);
+      } else {
+        if (restEntry.previous_filename !== undefined && restEntry.previous_filename !== null) {
+          return {
+            ok: false,
+            code: "diff-status-mismatch",
+            reason: `Non-renamed REST entry ${restEntry.filename} (${restEntry.status}) unexpectedly carried previous_filename`,
+          };
+        }
+        if (restEntry.status === "added") {
+          if (immTarget.status !== "added") {
+            return {
+              ok: false,
+              code: "diff-status-mismatch",
+              reason: `REST status added for ${restEntry.filename} disagrees with immutable status ${immTarget.status}`,
+            };
+          }
+          if (immTarget.newSha !== restEntry.sha) {
+            return {
+              ok: false,
+              code: "diff-snapshot-mismatch",
+              reason: `REST added file ${restEntry.filename} blob SHA disagrees with immutable head tree`,
+            };
+          }
+        } else if (restEntry.status === "removed") {
+          if (immTarget.status !== "removed") {
+            return {
+              ok: false,
+              code: "diff-status-mismatch",
+              reason: `REST status removed for ${restEntry.filename} disagrees with immutable status ${immTarget.status}`,
+            };
+          }
+          if (immTarget.oldSha !== restEntry.sha) {
+            return {
+              ok: false,
+              code: "diff-snapshot-mismatch",
+              reason: `REST removed file ${restEntry.filename} blob SHA disagrees with immutable base tree`,
+            };
+          }
+        } else {
+          // "modified" or "changed" (e.g., regular-file mode 100644 <-> 100755 change)
+          if (immTarget.status !== "modified") {
+            return {
+              ok: false,
+              code: "diff-status-mismatch",
+              reason: `REST status ${restEntry.status} for ${restEntry.filename} disagrees with immutable status ${immTarget.status}`,
+            };
+          }
+          if (immTarget.newSha !== restEntry.sha) {
+            return {
+              ok: false,
+              code: "diff-snapshot-mismatch",
+              reason: `REST ${restEntry.status} file ${restEntry.filename} blob SHA disagrees with immutable head tree`,
+            };
+          }
+        }
+        coveredPaths.add(restEntry.filename);
       }
     }
 
-    if (restPaths.size !== immutableByPath.size) {
+    if (coveredPaths.size !== immutableByPath.size) {
       return {
         ok: false,
         code: "diff-snapshot-mismatch",
-        reason: `REST PR files path set (${restPaths.size}) does not match immutable diff path set (${immutableByPath.size})`,
+        reason: `REST PR files path set (${coveredPaths.size}) does not match immutable diff path set (${immutableByPath.size})`,
       };
     }
     for (const p of immutableByPath.keys()) {
-      if (!restPaths.has(p)) {
+      if (!coveredPaths.has(p)) {
         return {
           ok: false,
           code: "diff-snapshot-mismatch",
@@ -1004,6 +1096,86 @@ export function evaluateChangedFilesEligibility({
   }
 
   return { ok: true, scope, paths: allPaths };
+}
+
+/**
+ * Compact read-only verification of current target branch SHA, pull request
+ * state/identity/refs, and live head branch ref SHA against the already
+ * consumed tuple immediately before final ledger admission and POST.
+ */
+export function verifyCurrentPrSnapshot({
+  policy,
+  trustedDefaultSha,
+  currentTargetSha,
+  pullRequest,
+  currentHeadBranchSha,
+  expectedPrNumber,
+  expectedHead,
+  expectedBase,
+  expectedHeadRef,
+}) {
+  if (!isSha(trustedDefaultSha) || !isSha(currentTargetSha) || trustedDefaultSha !== currentTargetSha) {
+    return {
+      ok: false,
+      code: "stale-default-source",
+      reason: "Controller default-branch SHA does not match current target branch SHA",
+    };
+  }
+  if (currentTargetSha !== expectedBase) {
+    return {
+      ok: false,
+      code: "target-branch-advanced",
+      reason: "Current target branch SHA moved after consumption",
+    };
+  }
+  if (!pullRequest || typeof pullRequest !== "object" || Array.isArray(pullRequest)) {
+    return { ok: false, code: "missing-pull-request", reason: "Pull request metadata missing at final check" };
+  }
+  if (pullRequest.number !== expectedPrNumber) {
+    return { ok: false, code: "pr-number-mismatch", reason: "PR metadata number mismatch at final check" };
+  }
+  if (
+    pullRequest.base?.repo?.id !== policy.repository_id ||
+    pullRequest.base?.repo?.full_name !== policy.repository
+  ) {
+    return { ok: false, code: "repository-mismatch", reason: "PR base repository mismatch at final check" };
+  }
+  if (
+    pullRequest.head?.repo?.id !== policy.repository_id ||
+    pullRequest.head?.repo?.full_name !== policy.repository
+  ) {
+    return { ok: false, code: "fork-pr-not-allowed", reason: "PR head repository mismatch at final check" };
+  }
+  if (pullRequest.state !== "open") {
+    return { ok: false, code: "pr-not-open", reason: `PR is no longer open (state=${String(pullRequest.state)})` };
+  }
+  if (pullRequest.mergeable !== true) {
+    return {
+      ok: false,
+      code: "pr-not-mergeable",
+      reason: `PR mergeability is not confirmed true (mergeable=${String(pullRequest.mergeable)})`,
+    };
+  }
+  if (pullRequest.base?.ref !== policy.target_branch) {
+    return { ok: false, code: "target-branch-mismatch", reason: "PR base ref no longer matches target branch" };
+  }
+  if (pullRequest.base?.sha !== expectedBase) {
+    return { ok: false, code: "base-sha-mismatch", reason: "PR base SHA moved after consumption" };
+  }
+  if (pullRequest.head?.sha !== expectedHead) {
+    return { ok: false, code: "head-sha-moved", reason: "PR head SHA moved after consumption" };
+  }
+  if (pullRequest.head?.ref !== expectedHeadRef) {
+    return { ok: false, code: "head-ref-moved", reason: "PR head branch ref changed after consumption" };
+  }
+  if (!isSha(currentHeadBranchSha) || currentHeadBranchSha !== expectedHead) {
+    return {
+      ok: false,
+      code: "head-branch-ref-moved",
+      reason: "Live PR head branch ref no longer points to approved head SHA",
+    };
+  }
+  return { ok: true };
 }
 
 export function verifyApprovalAndRequest({

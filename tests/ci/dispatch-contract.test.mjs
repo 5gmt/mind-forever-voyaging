@@ -73,6 +73,8 @@ function makeFixture(overrides = {}) {
     headSha: HEAD,
     baseTree: [{ path: "app/localization.ts", mode: "100644", type: "blob", sha: BLOB_A }],
     headTree: [{ path: "app/localization.ts", mode: "100644", type: "blob", sha: BLOB_B }],
+    baseTruncated: false,
+    headTruncated: false,
   });
 
   return {
@@ -475,6 +477,8 @@ test("real Git immutable diff + actual REST /files shapes catch added/removed/ty
       headSha: HEAD,
       baseTree: [{ path: excluded, mode: "100644", type: "blob", sha: BLOB_A }],
       headTree: [{ path: excluded, mode: "100644", type: "blob", sha: BLOB_B }],
+      baseTruncated: false,
+      headTruncated: false,
     });
     assert.equal(
       evaluateChangedFilesEligibility({
@@ -491,18 +495,25 @@ test("real Git immutable diff + actual REST /files shapes catch added/removed/ty
     );
   }
 
-  // Truncated Git tree -> fail closed.
-  const truncated = diffImmutableGitTrees({
-    baseSha: BASE,
-    headSha: HEAD,
-    baseTree: [],
-    headTree: [{ path: "app/localization.ts", mode: "100644", type: "blob", sha: BLOB_B }],
-    headTruncated: true,
-  });
-  assert.equal(
-    evaluateChangedFilesEligibility({ immutableDiff: truncated, baseSha: BASE, headSha: HEAD, policy: REPO_POLICY }).code,
-    "truncated-tree",
-  );
+  // Truncated OR missing/non-boolean truncated flag -> fail closed.
+  for (const badTrunc of [
+    { baseTruncated: false, headTruncated: true },
+    { baseTruncated: undefined, headTruncated: false },
+    { baseTruncated: false, headTruncated: null },
+    { baseTruncated: "false", headTruncated: false },
+  ]) {
+    const truncated = diffImmutableGitTrees({
+      baseSha: BASE,
+      headSha: HEAD,
+      baseTree: [],
+      headTree: [{ path: "app/localization.ts", mode: "100644", type: "blob", sha: BLOB_B }],
+      ...badTrunc,
+    });
+    assert.equal(
+      evaluateChangedFilesEligibility({ immutableDiff: truncated, baseSha: BASE, headSha: HEAD, policy: REPO_POLICY }).code,
+      "truncated-tree",
+    );
+  }
 
   // Duplicate path in tree -> fail closed.
   const dupTree = diffImmutableGitTrees({
@@ -513,6 +524,8 @@ test("real Git immutable diff + actual REST /files shapes catch added/removed/ty
       { path: "app/localization.ts", mode: "100644", type: "blob", sha: BLOB_A },
       { path: "app/localization.ts", mode: "100644", type: "blob", sha: BLOB_B },
     ],
+    baseTruncated: false,
+    headTruncated: false,
   });
   assert.equal(dupTree.code, "duplicate-diff-path");
 
@@ -522,8 +535,203 @@ test("real Git immutable diff + actual REST /files shapes catch added/removed/ty
     headSha: HEAD,
     baseTree: [],
     headTree: [{ path: "app/weird", mode: "100664", type: "blob", sha: BLOB_B }],
+    baseTruncated: false,
+    headTruncated: false,
   });
   assert.equal(badModeTree.code, "unsupported-file-mode");
+
+  // Real-shaped REST /pulls/{pr}/files cross-check: SHA required, removed SHA verified, status correspondence, rename contradictions.
+  const modImm = diffImmutableGitTrees({
+    baseSha: BASE,
+    headSha: HEAD,
+    baseTree: [{ path: "app/localization.ts", mode: "100644", type: "blob", sha: BLOB_A }],
+    headTree: [{ path: "app/localization.ts", mode: "100644", type: "blob", sha: BLOB_B }],
+    baseTruncated: false,
+    headTruncated: false,
+  });
+  // Missing or malformed REST sha -> rejected.
+  assert.equal(
+    evaluateChangedFilesEligibility({
+      immutableDiff: modImm,
+      baseSha: BASE,
+      headSha: HEAD,
+      files: [{ ...makeRestFile({ filename: "app/localization.ts" }), sha: undefined }],
+      filesComplete: true,
+      reportedChangedFiles: 1,
+      policy: REPO_POLICY,
+    }).code,
+    "invalid-diff-sha",
+  );
+  assert.equal(
+    evaluateChangedFilesEligibility({
+      immutableDiff: modImm,
+      baseSha: BASE,
+      headSha: HEAD,
+      files: [{ ...makeRestFile({ filename: "app/localization.ts" }), sha: "not-a-sha" }],
+      filesComplete: true,
+      reportedChangedFiles: 1,
+      policy: REPO_POLICY,
+    }).code,
+    "invalid-diff-sha",
+  );
+  // Status mismatch: REST claims added when immutable diff says modified -> rejected.
+  assert.equal(
+    evaluateChangedFilesEligibility({
+      immutableDiff: modImm,
+      baseSha: BASE,
+      headSha: HEAD,
+      files: [makeRestFile({ filename: "app/localization.ts", status: "added", sha: BLOB_B })],
+      filesComplete: true,
+      reportedChangedFiles: 1,
+      policy: REPO_POLICY,
+    }).code,
+    "diff-status-mismatch",
+  );
+  // Non-renamed carrying previous_filename -> rejected.
+  assert.equal(
+    evaluateChangedFilesEligibility({
+      immutableDiff: modImm,
+      baseSha: BASE,
+      headSha: HEAD,
+      files: [makeRestFile({ filename: "app/localization.ts", status: "modified", sha: BLOB_B, previous_filename: "app/old.ts" })],
+      filesComplete: true,
+      reportedChangedFiles: 1,
+      policy: REPO_POLICY,
+    }).code,
+    "diff-status-mismatch",
+  );
+  // Unknown REST status -> rejected.
+  assert.equal(
+    evaluateChangedFilesEligibility({
+      immutableDiff: modImm,
+      baseSha: BASE,
+      headSha: HEAD,
+      files: [makeRestFile({ filename: "app/localization.ts", status: "copied", sha: BLOB_B })],
+      filesComplete: true,
+      reportedChangedFiles: 1,
+      policy: REPO_POLICY,
+    }).code,
+    "unsupported-diff-status",
+  );
+
+  // Removed file: valid oldSha accepted; wrong sha or mismatched status rejected.
+  const delImm = diffImmutableGitTrees({
+    baseSha: BASE,
+    headSha: HEAD,
+    baseTree: [{ path: "app/old.ts", mode: "100644", type: "blob", sha: BLOB_A }],
+    headTree: [],
+    baseTruncated: false,
+    headTruncated: false,
+  });
+  assert.equal(
+    evaluateChangedFilesEligibility({
+      immutableDiff: delImm,
+      baseSha: BASE,
+      headSha: HEAD,
+      files: [makeRestFile({ filename: "app/old.ts", status: "removed", sha: BLOB_A })],
+      filesComplete: true,
+      reportedChangedFiles: 1,
+      policy: REPO_POLICY,
+    }).ok,
+    true,
+  );
+  assert.equal(
+    evaluateChangedFilesEligibility({
+      immutableDiff: delImm,
+      baseSha: BASE,
+      headSha: HEAD,
+      files: [makeRestFile({ filename: "app/old.ts", status: "removed", sha: BLOB_B })],
+      filesComplete: true,
+      reportedChangedFiles: 1,
+      policy: REPO_POLICY,
+    }).code,
+    "diff-snapshot-mismatch",
+  );
+  assert.equal(
+    evaluateChangedFilesEligibility({
+      immutableDiff: delImm,
+      baseSha: BASE,
+      headSha: HEAD,
+      files: [makeRestFile({ filename: "app/old.ts", status: "modified", sha: BLOB_A })],
+      filesComplete: true,
+      reportedChangedFiles: 1,
+      policy: REPO_POLICY,
+    }).code,
+    "diff-status-mismatch",
+  );
+
+  // Regular-file chmod (100644 -> 100755) with REST status "changed" and matching SHA -> accepted.
+  const chmodImm = diffImmutableGitTrees({
+    baseSha: BASE,
+    headSha: HEAD,
+    baseTree: [{ path: "app/helper.ts", mode: "100644", type: "blob", sha: BLOB_A }],
+    headTree: [{ path: "app/helper.ts", mode: "100755", type: "blob", sha: BLOB_A }],
+    baseTruncated: false,
+    headTruncated: false,
+  });
+  assert.equal(
+    evaluateChangedFilesEligibility({
+      immutableDiff: chmodImm,
+      baseSha: BASE,
+      headSha: HEAD,
+      files: [makeRestFile({ filename: "app/helper.ts", status: "changed", sha: BLOB_A })],
+      filesComplete: true,
+      reportedChangedFiles: 1,
+      policy: REPO_POLICY,
+    }).ok,
+    true,
+  );
+
+  // Contradictory/duplicate rename endpoints -> rejected.
+  const renameImm = diffImmutableGitTrees({
+    baseSha: BASE,
+    headSha: HEAD,
+    baseTree: [{ path: "app/from.ts", mode: "100644", type: "blob", sha: BLOB_A }],
+    headTree: [
+      { path: "app/to1.ts", mode: "100644", type: "blob", sha: BLOB_A },
+      { path: "app/to2.ts", mode: "100644", type: "blob", sha: BLOB_B },
+    ],
+    baseTruncated: false,
+    headTruncated: false,
+  });
+  assert.equal(
+    evaluateChangedFilesEligibility({
+      immutableDiff: renameImm,
+      baseSha: BASE,
+      headSha: HEAD,
+      files: [
+        makeRestFile({ filename: "app/to1.ts", status: "renamed", previous_filename: "app/from.ts", sha: BLOB_A }),
+        makeRestFile({ filename: "app/to2.ts", status: "renamed", previous_filename: "app/from.ts", sha: BLOB_B }),
+      ],
+      filesComplete: true,
+      reportedChangedFiles: 2,
+      policy: REPO_POLICY,
+    }).code,
+    "duplicate-diff-path",
+  );
+  const singleRenameImm = diffImmutableGitTrees({
+    baseSha: BASE,
+    headSha: HEAD,
+    baseTree: [{ path: "app/from.ts", mode: "100644", type: "blob", sha: BLOB_A }],
+    headTree: [{ path: "app/to1.ts", mode: "100644", type: "blob", sha: BLOB_A }],
+    baseTruncated: false,
+    headTruncated: false,
+  });
+  assert.equal(
+    evaluateChangedFilesEligibility({
+      immutableDiff: singleRenameImm,
+      baseSha: BASE,
+      headSha: HEAD,
+      files: [
+        makeRestFile({ filename: "app/from.ts", status: "removed", sha: BLOB_A }),
+        makeRestFile({ filename: "app/to1.ts", status: "renamed", previous_filename: "app/from.ts", sha: BLOB_A }),
+      ],
+      filesComplete: true,
+      reportedChangedFiles: 2,
+      policy: REPO_POLICY,
+    }).code,
+    "duplicate-diff-path",
+  );
 
   // Non-full scopes (docs / verify) -> rejected.
   for (const lightPath of ["docs/plans/full-ci-comment-dispatch.md", "tests/rendered-html.test.mjs"]) {
@@ -532,6 +740,8 @@ test("real Git immutable diff + actual REST /files shapes catch added/removed/ty
       headSha: HEAD,
       baseTree: [{ path: lightPath, mode: "100644", type: "blob", sha: BLOB_A }],
       headTree: [{ path: lightPath, mode: "100644", type: "blob", sha: BLOB_B }],
+      baseTruncated: false,
+      headTruncated: false,
     });
     assert.equal(
       evaluateChangedFilesEligibility({

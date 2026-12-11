@@ -62,6 +62,8 @@ function makeDefaultImmutableDiff(baseSha, headSha, filename = "app/localization
     headSha,
     baseTree: [{ path: filename, mode: "100644", type: "blob", sha: BLOB_OLD }],
     headTree: [{ path: filename, mode: "100644", type: "blob", sha }],
+    baseTruncated: false,
+    headTruncated: false,
   });
 }
 
@@ -141,22 +143,36 @@ function makeMockGitHub({
   immutableDiffByKey = {},
   runs = [],
   jobsByRunId = {},
+  targetSha = BASE,
+  branchShaByRef = {},
+  onGetImmutableDiff,
   dispatchHandler,
   getRunHandler,
   listRunsHandler,
 }) {
   let dispatchCalls = 0;
   let nextRunId = 990001;
+  let currentTargetSha = targetSha;
   const dispatchedInputs = [];
 
   return {
     get dispatchCalls() { return dispatchCalls; },
     dispatchedInputs,
     runs,
-    async getTargetBranchSha() { return BASE; },
+    setTargetSha(nextSha) { currentTargetSha = nextSha; },
+    setBranchSha(ref, nextSha) { branchShaByRef[ref] = nextSha; },
+    async getTargetBranchSha() { return currentTargetSha; },
+    async getBranchSha(branchName) {
+      if (branchName === policy.target_branch) return currentTargetSha;
+      if (Object.prototype.hasOwnProperty.call(branchShaByRef, branchName)) return branchShaByRef[branchName];
+      const matchingPr = Object.values(prs).find(p => p.head?.ref === branchName);
+      if (matchingPr) return matchingPr.head.sha;
+      throw new Error(`Unknown branch ref ${branchName}`);
+    },
     async getPullRequest(prNumber) { return structuredClone(prs[prNumber]); },
     async isBaseIncluded() { return true; },
     async getImmutableDiff(baseSha, headSha) {
+      if (onGetImmutableDiff) await onGetImmutableDiff({ baseSha, headSha });
       const key = `${baseSha}..${headSha}`;
       if (immutableDiffByKey[key]) return structuredClone(immutableDiffByKey[key]);
       // Derive from the matching PR's regular file entry by default.
@@ -606,6 +622,11 @@ test("post-consumption revalidation catches busy/new-success/new-failure runs, d
     "manual-run-busy",
     "run-became-accepted-success",
     "newer-failed-run-superseded",
+    "malformed-run-during-pre-post",
+    "empty-commit-during-second-snapshot",
+    "pr-closed-during-final-runs",
+    "target-advanced-during-final-runs",
+    "head-branch-ref-moved-during-final-runs",
     "disabled-during-recheck",
     "expired-at-final-admission",
   ];
@@ -618,12 +639,39 @@ test("post-consumption revalidation catches busy/new-success/new-failure runs, d
     const runs = [];
     const jobsByRunId = {};
     let currentTime = "2026-12-10T11:01:00Z";
+    let diffCalls = 0;
+    let listRunsCalls = 0;
     const github = makeMockGitHub({
       prs,
       reviewsByPr,
       filesByPr: { 160: [makeRealRestFile("app/localization.ts")] },
       runs,
       jobsByRunId,
+      onGetImmutableDiff: async () => {
+        diffCalls += 1;
+        // Concrete P1-C race: DURING the second snapshot's getImmutableDiff (AFTER getPullRequest returned old HEAD_1),
+        // an empty commit advances PR head & branch ref to HEAD_2 while the diff/REST files remain identical!
+        if (mutation === "empty-commit-during-second-snapshot" && diffCalls === 2) {
+          prs[160].head.sha = HEAD_2;
+          github.setBranchSha("feat/pr-160", HEAD_2);
+        }
+      },
+      listRunsHandler: async () => {
+        listRunsCalls += 1;
+        // Concrete P1-C races: PR closes, target advances, or live head branch ref moves DURING final runs lookup!
+        if (listRunsCalls === 2) {
+          if (mutation === "pr-closed-during-final-runs") {
+            prs[160].state = "closed";
+          }
+          if (mutation === "target-advanced-during-final-runs") {
+            github.setTargetSha(HEAD_2);
+          }
+          if (mutation === "head-branch-ref-moved-during-final-runs") {
+            github.setBranchSha("feat/pr-160", HEAD_2);
+          }
+        }
+        return { runs: structuredClone(runs), complete: true };
+      },
     });
 
     const res = await runDispatchController({
@@ -660,6 +708,15 @@ test("post-consumption revalidation catches busy/new-success/new-failure runs, d
               conclusion: null,
               run_attempt: 1,
               run_started_at: "2026-12-10T11:00:30Z",
+            });
+          }
+          if (mutation === "malformed-run-during-pre-post") {
+            runs.push({
+              id: 98009,
+              // Missing path and status: must fail closed, never be filtered away!
+              event: "workflow_dispatch",
+              head_sha: HEAD_2,
+              run_attempt: 1,
             });
           }
           if (mutation === "run-became-accepted-success") {
@@ -998,5 +1055,92 @@ test("GitHub REST client enforces fixed origin, API 2026-03-10, redirect/204/bod
     assert.equal(res.conflict, expectedConflict, label);
     assert.equal(res.uncertain, expectedUncertain, label);
     assert.equal(res.ok, !expectedConflict && !expectedUncertain, label);
+  }
+
+  // 7. P1-A residual: real client getImmutableDiff requires explicit truncated===false, commit/tree SHA identity, and tree array shape.
+  const baseTreeSha = "7".repeat(40);
+  const headTreeSha = "8".repeat(40);
+  const wrongSha = "9".repeat(40);
+  const makeImmutableClient = ({
+    baseCommit = { sha: BASE, tree: { sha: baseTreeSha } },
+    headCommit = { sha: HEAD_1, tree: { sha: headTreeSha } },
+    baseTree = { sha: baseTreeSha, truncated: false, tree: [{ path: "app/localization.ts", mode: "100644", type: "blob", sha: BLOB_OLD }] },
+    headTree = { sha: headTreeSha, truncated: false, tree: [{ path: "app/localization.ts", mode: "100644", type: "blob", sha: BLOB_NEW }] },
+  } = {}) => createGitHubDispatchClient({
+    policy,
+    token: "tok",
+    fetchImpl: async url => {
+      if (url.endsWith(`/git/commits/${BASE}`)) return makeResponse(200, baseCommit);
+      if (url.endsWith(`/git/commits/${HEAD_1}`)) return makeResponse(200, headCommit);
+      if (url.endsWith(`/git/trees/${baseTreeSha}?recursive=1`)) return makeResponse(200, baseTree);
+      if (url.endsWith(`/git/trees/${headTreeSha}?recursive=1`)) return makeResponse(200, headTree);
+      throw new Error(`Unexpected URL ${url}`);
+    },
+  });
+
+  // Valid immutable client response passes.
+  assert.equal((await makeImmutableClient().getImmutableDiff(BASE, HEAD_1)).ok, true);
+  // Missing / null / non-boolean truncated -> fail closed.
+  assert.equal((await makeImmutableClient({ headTree: { sha: headTreeSha, tree: [] } }).getImmutableDiff(BASE, HEAD_1)).code, "truncated-tree");
+  assert.equal((await makeImmutableClient({ baseTree: { sha: baseTreeSha, truncated: null, tree: [] } }).getImmutableDiff(BASE, HEAD_1)).code, "truncated-tree");
+  assert.equal((await makeImmutableClient({ headTree: { sha: headTreeSha, truncated: "false", tree: [] } }).getImmutableDiff(BASE, HEAD_1)).code, "truncated-tree");
+  // Mismatched returned commit SHA -> fail closed.
+  assert.equal((await makeImmutableClient({ headCommit: { sha: wrongSha, tree: { sha: headTreeSha } } }).getImmutableDiff(BASE, HEAD_1)).code, "commit-identity-mismatch");
+  // Mismatched returned tree SHA -> fail closed.
+  assert.equal((await makeImmutableClient({ headTree: { sha: wrongSha, truncated: false, tree: [] } }).getImmutableDiff(BASE, HEAD_1)).code, "tree-identity-mismatch");
+  // Non-array tree -> fail closed.
+  assert.equal((await makeImmutableClient({ headTree: { sha: headTreeSha, truncated: false, tree: { invalid: true } } }).getImmutableDiff(BASE, HEAD_1)).code, "invalid-tree");
+
+  // 8. P2 residual: stalled reader.cancel() on response overflow finishes within bounded cap (does not hang).
+  const stalledCancelClient = createGitHubDispatchClient({
+    policy,
+    token: "tok",
+    requestTimeoutMs: 5000,
+    maxResponseBytes: 16,
+    fetchImpl: async () => ({
+      status: 200,
+      headers: { get: () => null },
+      body: {
+        getReader() {
+          return {
+            async read() { return { done: false, value: Buffer.from("x".repeat(64)) }; },
+            cancel() { return new Promise(() => {}); }, // Never resolves!
+            releaseLock() {},
+          };
+        },
+      },
+    }),
+  });
+  const tStart = Date.now();
+  await assert.rejects(() => stalledCancelClient.getTargetBranchSha(), /exceeded maximum 16 bytes/);
+  assert.ok(Date.now() - tStart < 1500, "overflow with stalled reader.cancel() must return promptly");
+
+  // 9. P2 residual: raw transport error text / secret-like content is NEVER persisted into the ledger.
+  {
+    const { store, enable } = setupBareLedger(t);
+    await enable();
+    const rev = makeApprovalReview({ pr: 160, head: HEAD_1, reviewId: 7895 });
+    const github = makeMockGitHub({
+      prs: { 160: makePr(160, HEAD_1, "feat/pr-160") },
+      reviewsByPr: { 160: [rev.review] },
+      filesByPr: { 160: [makeRealRestFile("app/localization.ts")] },
+      dispatchHandler: async () => {
+        const err = new Error("transport leak Bearer ghs_secret_token_never_persist raw body");
+        err.networkError = true;
+        err.uncertain = true;
+        throw err;
+      },
+    });
+    const res = await runDispatchController({
+      policy, policyDigest, trustedDefaultSha: BASE,
+      controllerRunId: 53998, controllerRunAttempt: 1, controllerSourceSha: BASE,
+      invocationId: "inv-safe-error-persist", commentEvent: rev.commentEvent,
+      github, ledgerStore: store, now: () => "2026-12-10T11:01:00Z",
+    });
+    assert.equal(res.code, "dispatch-uncertain");
+    const persistedJson = JSON.stringify(store.readLedger().ledger);
+    assert.equal(persistedJson.includes("ghs_secret_token_never_persist"), false);
+    assert.equal(persistedJson.includes("Bearer"), false);
+    assert.equal(persistedJson.includes("network-transport-error"), true);
   }
 });

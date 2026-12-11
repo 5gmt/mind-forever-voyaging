@@ -925,7 +925,48 @@ export function evaluateExistingRunsGate({
     };
   }
 
-  const fullRuns = visibleFullRuns.filter(r => r && r.path === policy.workflow_path);
+  const fullRuns = [];
+  for (const r of visibleFullRuns) {
+    if (!r || typeof r !== "object" || Array.isArray(r)) {
+      return {
+        ok: false,
+        code: "malformed-run-entry",
+        reason: "Visible workflow runs listing contains a non-object entry",
+      };
+    }
+    if (
+      !isPositiveSafeInteger(r.id) ||
+      typeof r.status !== "string" || r.status.length === 0 ||
+      typeof r.path !== "string" || r.path.length === 0 ||
+      typeof r.event !== "string" || r.event.length === 0 ||
+      !isSha(r.head_sha) ||
+      !isPositiveSafeInteger(r.run_attempt)
+    ) {
+      return {
+        ok: false,
+        code: "malformed-run-entry",
+        reason: "Visible workflow run entry is missing required id, status, path, event, head_sha, or run_attempt",
+      };
+    }
+    if (r.repository !== undefined) {
+      if (
+        !r.repository ||
+        typeof r.repository !== "object" ||
+        r.repository.id !== policy.repository_id ||
+        r.repository.full_name !== policy.repository
+      ) {
+        return {
+          ok: false,
+          code: "run-repository-mismatch",
+          reason: `Visible workflow run ${r.id} repository metadata does not match policy`,
+        };
+      }
+    }
+    if (r.path === policy.workflow_path) {
+      fullRuns.push(r);
+    }
+  }
+
   const nonTerminal = fullRuns.filter(r => r.status !== "completed");
   if (nonTerminal.length > 0) {
     return {
@@ -942,9 +983,6 @@ export function evaluateExistingRunsGate({
     r.event === "workflow_dispatch",
   );
   for (const r of headRuns) {
-    if (!isPositiveSafeInteger(r.id) || !isPositiveSafeInteger(r.run_attempt)) {
-      return { ok: false, code: "ambiguous-run-history", reason: "Visible Full run lacks valid id or run_attempt" };
-    }
     try {
       parseStrictIsoUtc(r.run_started_at, "run.run_started_at");
     } catch {

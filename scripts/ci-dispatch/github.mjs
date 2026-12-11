@@ -15,6 +15,7 @@ import {
   parseStrictJson,
   sanitizeBoundedReason,
   verifyApprovalAndRequest,
+  verifyCurrentPrSnapshot,
 } from "./contract.mjs";
 import {
   assertControllerAttemptAllowed,
@@ -38,8 +39,28 @@ const MAX_FILE_PAGES = 30;
 const MAX_RUN_PAGES = 5;
 const MAX_JOB_PAGES = 5;
 const DEFAULT_MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
+const MAX_STREAM_CANCEL_WAIT_MS = 250;
 const CANDIDATE_WINDOW_LEAD_MS = 60_000;
 const CANDIDATE_WINDOW_LAG_MS = 300_000;
+
+/**
+ * Maps arbitrary transport/runtime errors to controlled, fixed ASCII reason
+ * codes safe for persistent ledger storage (never persisting raw exception
+ * text or untrusted HTTP response bodies).
+ */
+export function classifySafeErrorReason(error, fallbackCode = "transport-error") {
+  if (!error || typeof error !== "object") return fallbackCode;
+  if (typeof error.reasonCode === "string" && /^[a-z0-9][a-z0-9._:-]{0,63}$/.test(error.reasonCode)) {
+    return error.reasonCode;
+  }
+  if (error.deadlineExceeded) return "reconcile-deadline-exceeded";
+  if (error.bodyLimitExceeded) return "response-body-limit-exceeded";
+  if (error.redirectRejected) return Number.isInteger(error.status) ? `redirect-rejected-${error.status}` : "redirect-rejected";
+  if (Number.isInteger(error.status)) return `http-status-${error.status}`;
+  if (error.name === "AbortError" || error.timedOut) return "request-timeout";
+  if (error.networkError) return "network-transport-error";
+  return fallbackCode;
+}
 
 function hasNextLink(linkHeader) {
   return typeof linkHeader === "string" && /<[^>]+>;\s*rel="next"/.test(linkHeader);
@@ -62,14 +83,23 @@ function assertFixedApiUrl(baseUrl, path) {
 /**
  * Reads response body while holding the active AbortSignal timeout and enforcing
  * a hard byte ceiling so slow or unbounded response bodies cannot escape budget.
+ * Stream cancellation on overflow is bounded and abort-aware.
  */
 async function readResponseTextBounded(response, maxBytes, signal) {
   if (signal?.aborted) {
-    throw signal.reason instanceof Error ? signal.reason : new Error("Request aborted");
+    const err = signal.reason instanceof Error ? signal.reason : new Error("Request aborted");
+    err.timedOut = true;
+    err.reasonCode = "request-timeout";
+    throw err;
   }
 
   const raceAbort = promise => new Promise((resolve, reject) => {
-    const onAbort = () => reject(signal.reason instanceof Error ? signal.reason : new Error("Request timed out during body read"));
+    const onAbort = () => {
+      const err = signal.reason instanceof Error ? signal.reason : new Error("Request timed out during body read");
+      err.timedOut = true;
+      err.reasonCode = "request-timeout";
+      reject(err);
+    };
     if (signal?.aborted) return onAbort();
     signal?.addEventListener("abort", onAbort, { once: true });
     promise.then(
@@ -89,9 +119,21 @@ async function readResponseTextBounded(response, maxBytes, signal) {
         const buf = Buffer.from(value);
         total += buf.byteLength;
         if (total > maxBytes) {
-          try { await reader.cancel(); } catch { /* Best-effort stream cancel on cap overflow. */ }
+          // Best-effort, bounded, abort-aware stream cancel so an overflowing/stalled body cannot hang.
+          let cancelTimer = null;
+          try {
+            const cancelDone = Promise.resolve().then(() => reader.cancel()).catch(() => {});
+            const cancelCap = new Promise(resolve => {
+              cancelTimer = setTimeout(resolve, MAX_STREAM_CANCEL_WAIT_MS);
+              cancelTimer.unref?.();
+            });
+            await raceAbort(Promise.race([cancelDone, cancelCap])).catch(() => {});
+          } finally {
+            if (cancelTimer !== null) clearTimeout(cancelTimer);
+          }
           const err = new Error(`Response body exceeded maximum ${maxBytes} bytes`);
           err.bodyLimitExceeded = true;
+          err.reasonCode = "response-body-limit-exceeded";
           throw err;
         }
         chunks.push(buf);
@@ -106,6 +148,7 @@ async function readResponseTextBounded(response, maxBytes, signal) {
   if (Buffer.byteLength(text, "utf8") > maxBytes) {
     const err = new Error(`Response body exceeded maximum ${maxBytes} bytes`);
     err.bodyLimitExceeded = true;
+    err.reasonCode = "response-body-limit-exceeded";
     throw err;
   }
   return text;
@@ -155,6 +198,7 @@ export function createGitHubDispatchClient({
       if (remaining <= 0) {
         const err = new Error(`GitHub ${method} ${path} skipped: reconciliation deadline exhausted`);
         err.deadlineExceeded = true;
+        err.reasonCode = "reconcile-deadline-exceeded";
         err.uncertain = method !== "GET";
         throw err;
       }
@@ -171,10 +215,12 @@ export function createGitHubDispatchClient({
     if (body !== undefined) headers["Content-Type"] = "application/json";
 
     const controller = new AbortController();
-    const timer = setTimeout(
-      () => controller.abort(new Error(`Request timed out after ${effectiveTimeoutMs}ms`)),
-      effectiveTimeoutMs,
-    );
+    const timer = setTimeout(() => {
+      const timeoutErr = new Error(`Request timed out after ${effectiveTimeoutMs}ms`);
+      timeoutErr.timedOut = true;
+      timeoutErr.reasonCode = "request-timeout";
+      controller.abort(timeoutErr);
+    }, effectiveTimeoutMs);
 
     let response;
     let text;
@@ -192,6 +238,7 @@ export function createGitHubDispatchClient({
         const err = new Error(`GitHub ${method} ${path} rejected HTTP redirect (${response.status})`);
         err.redirectRejected = true;
         err.status = response.status;
+        err.reasonCode = `redirect-rejected-${response.status}`;
         err.uncertain = method !== "GET";
         throw err;
       }
@@ -200,9 +247,16 @@ export function createGitHubDispatchClient({
       text = await readResponseTextBounded(response, maxResponseBytes, controller.signal);
     } catch (error) {
       if (error.redirectRejected) throw error;
+      const reasonCode = error.bodyLimitExceeded
+        ? "response-body-limit-exceeded"
+        : (error.timedOut || controller.signal.aborted)
+          ? "request-timeout"
+          : "network-transport-error";
       const err = new Error(sanitizeBoundedReason(`GitHub ${method} ${path} transport/timeout error: ${error.message}`));
       err.networkError = true;
+      err.timedOut = Boolean(error.timedOut || controller.signal.aborted);
       err.bodyLimitExceeded = Boolean(error.bodyLimitExceeded);
+      err.reasonCode = reasonCode;
       err.uncertain = true;
       throw err;
     } finally {
@@ -221,6 +275,7 @@ export function createGitHubDispatchClient({
     if (!allowStatuses.includes(response.status)) {
       const err = new Error(`GitHub ${method} ${path} failed with HTTP ${response.status}`);
       err.status = response.status;
+      err.reasonCode = `http-status-${response.status}`;
       err.uncertain = method !== "GET" && response.status >= 500;
       throw err;
     }
@@ -314,12 +369,23 @@ export function createGitHubDispatchClient({
       return res.json;
     },
 
-    async getTargetBranchSha(opts = {}) {
-      const encoded = policy.target_branch.split("/").map(encodeURIComponent).join("/");
+    async getBranchSha(branchName, opts = {}) {
+      if (typeof branchName !== "string" || branchName.length === 0 || branchName.includes("..")) {
+        throw new Error("Invalid branch name");
+      }
+      const encoded = branchName.split("/").map(encodeURIComponent).join("/");
       const res = await apiRequest("GET", `${repoPrefix}/git/ref/heads/${encoded}`, opts);
+      const returnedRef = res.json?.ref;
       const sha = res.json?.object?.sha;
-      if (!isSha(sha)) throw new Error("Invalid target branch SHA from GitHub API");
+      if (returnedRef !== undefined && returnedRef !== `refs/heads/${branchName}`) {
+        throw new Error("Branch ref response identity mismatch from GitHub API");
+      }
+      if (!isSha(sha)) throw new Error("Invalid branch SHA from GitHub API");
       return sha;
+    },
+
+    async getTargetBranchSha(opts = {}) {
+      return this.getBranchSha(policy.target_branch, opts);
     },
 
     async isBaseIncluded(baseSha, headSha, opts = {}) {
@@ -330,7 +396,8 @@ export function createGitHubDispatchClient({
 
     /**
      * Fetches the two immutable Git trees for exact (baseSha, headSha) and
-     * computes a complete mode-preserving diff. Fails closed on tree truncation.
+     * computes a complete mode-preserving diff. Verifies returned commit/tree
+     * SHAs against requested objects, array shape, and explicit truncated===false.
      */
     async getImmutableDiff(baseSha, headSha, opts = {}) {
       if (!isSha(baseSha) || !isSha(headSha)) {
@@ -340,6 +407,14 @@ export function createGitHubDispatchClient({
         apiRequest("GET", `${repoPrefix}/git/commits/${baseSha}`, opts),
         apiRequest("GET", `${repoPrefix}/git/commits/${headSha}`, opts),
       ]);
+      if (baseCommitRes.json?.sha !== baseSha || headCommitRes.json?.sha !== headSha) {
+        return {
+          ok: false,
+          complete: false,
+          code: "commit-identity-mismatch",
+          reason: "Returned Git commit SHA did not match requested immutable base/head SHA",
+        };
+      }
       const baseTreeSha = baseCommitRes.json?.tree?.sha;
       const headTreeSha = headCommitRes.json?.tree?.sha;
       if (!isSha(baseTreeSha) || !isSha(headTreeSha)) {
@@ -349,13 +424,37 @@ export function createGitHubDispatchClient({
         apiRequest("GET", `${repoPrefix}/git/trees/${baseTreeSha}?recursive=1`, opts),
         apiRequest("GET", `${repoPrefix}/git/trees/${headTreeSha}?recursive=1`, opts),
       ]);
+      if (baseTreeRes.json?.sha !== baseTreeSha || headTreeRes.json?.sha !== headTreeSha) {
+        return {
+          ok: false,
+          complete: false,
+          code: "tree-identity-mismatch",
+          reason: "Returned Git tree SHA did not match requested commit tree SHA",
+        };
+      }
+      if (!Array.isArray(baseTreeRes.json?.tree) || !Array.isArray(headTreeRes.json?.tree)) {
+        return {
+          ok: false,
+          complete: false,
+          code: "invalid-tree",
+          reason: "Git tree response did not contain a valid tree array",
+        };
+      }
+      if (baseTreeRes.json?.truncated !== false || headTreeRes.json?.truncated !== false) {
+        return {
+          ok: false,
+          complete: false,
+          code: "truncated-tree",
+          reason: "Git tree response truncated flag was not explicitly false; failing closed",
+        };
+      }
       return diffImmutableGitTrees({
         baseSha,
         headSha,
-        baseTree: baseTreeRes.json?.tree,
-        headTree: headTreeRes.json?.tree,
-        baseTruncated: baseTreeRes.json?.truncated === true,
-        headTruncated: headTreeRes.json?.truncated === true,
+        baseTree: baseTreeRes.json.tree,
+        headTree: headTreeRes.json.tree,
+        baseTruncated: false,
+        headTruncated: false,
       });
     },
 
@@ -728,9 +827,12 @@ function findCandidateRuns({ runs, policy, tuple, headRef, postStartedAtMs, post
 
 async function fetchRunsGateState({ github, policy, tuple, prNumber }) {
   const runsRes = await github.listFullWorkflowRuns();
-  const fullRuns = (runsRes.runs ?? []).filter(r => r && r.path === policy.workflow_path);
+  const rawRuns = Array.isArray(runsRes.runs) ? runsRes.runs : [];
+  const fullRuns = rawRuns.filter(r => r && typeof r === "object" && r.path === policy.workflow_path);
   const headRuns = fullRuns.filter(r => r.head_sha === tuple.head && r.event === "workflow_dispatch");
-  const validTimedHeadRuns = headRuns.filter(r => r.run_started_at && !Number.isNaN(Date.parse(r.run_started_at)));
+  const validTimedHeadRuns = headRuns.filter(
+    r => isPositiveSafeInteger(r.id) && isPositiveSafeInteger(r.run_attempt) && r.run_started_at && !Number.isNaN(Date.parse(r.run_started_at)),
+  );
   const latestHeadRun = latestRun(validTimedHeadRuns);
   const expectedTitle = fullRunTitle(tuple.head, tuple.base);
 
@@ -945,7 +1047,7 @@ export async function runDispatchController({
         if (runRes.ok) fetchedRun = runRes.run;
         else fetchError = runRes.error;
       } catch (error) {
-        fetchError = error.message;
+        fetchError = classifySafeErrorReason(error, "run-get-transport-error");
       }
       const recon = reconcileActiveSlotTerminalState(currentLedger, policy, {
         fetchedRun,
@@ -1134,9 +1236,10 @@ export async function runDispatchController({
   }
 
   // Rule 2: Post-consumption full revalidation (PR/review/diff, visible runs, prior terminal run,
-  // AND final ledger generation/slot + fresh clock check immediately before POST).
-  // Never revert consumption on failure!
+  // compact final target+PR+head-branch ref check, AND final ledger slot/invocation binding +
+  // fresh clock check immediately before POST). Never revert consumption on failure!
   let prePostError = null;
+  const expectedTupleKey = tupleKey(consumedState.tuple);
   try {
     // 2a. Re-fetch PR, target SHA, immutable diff, reviews, permissions, cancellation.
     const recheck = await loadAndVerifySnapshot(consumedState.activationEnabledAt);
@@ -1185,6 +1288,41 @@ export async function runDispatchController({
       }
     }
 
+    if (hooks.afterPrePostRunsBeforeFinalRefRead) {
+      await hooks.afterPrePostRunsBeforeFinalRefRead({
+        commitSha: consumedState.commitSha,
+        ledger: consumedState.ledger,
+        invocationId,
+      });
+    }
+
+    // 2c. Compact final read-only ref + PR check AFTER slow snapshot/runs reads to catch
+    // empty-commit head advance, PR close/unmergeable, or target advance during revalidation.
+    if (!prePostError) {
+      const [finalTargetSha, finalPr, finalHeadBranchSha] = await Promise.all([
+        github.getTargetBranchSha(),
+        github.getPullRequest(consumedState.tuple.pr),
+        github.getBranchSha(consumedState.verification.headRef),
+      ]);
+      const finalRefCheck = verifyCurrentPrSnapshot({
+        policy,
+        trustedDefaultSha,
+        currentTargetSha: finalTargetSha,
+        pullRequest: finalPr,
+        currentHeadBranchSha: finalHeadBranchSha,
+        expectedPrNumber: consumedState.tuple.pr,
+        expectedHead: consumedState.tuple.head,
+        expectedBase: consumedState.tuple.base,
+        expectedHeadRef: consumedState.verification.headRef,
+      });
+      if (!finalRefCheck.ok) {
+        prePostError = {
+          code: `pre-post-final-${finalRefCheck.code}`,
+          reason: `Pre-POST final ref/PR check failed: ${finalRefCheck.reason}`,
+        };
+      }
+    }
+
     if (hooks.afterPrePostChecksBeforeFinalLedgerRead) {
       await hooks.afterPrePostChecksBeforeFinalLedgerRead({
         commitSha: consumedState.commitSha,
@@ -1193,21 +1331,50 @@ export async function runDispatchController({
       });
     }
 
-    // 2c. Final admission gate IMMEDIATELY before POST: re-read ledger + check fresh clock!
+    // 2d. Final admission gate IMMEDIATELY before POST: re-read ledger, bind exact slot +
+    // invocation identity/tuple/digest/post_inputs, and check fresh clock!
     if (!prePostError) {
       const finalLedgerRes = await ledgerStore.readLedger();
       consumedState.commitSha = finalLedgerRes.commitSha;
       consumedState.ledger = finalLedgerRes.ledger;
-      if (
-        finalLedgerRes.ledger.activation.status !== "enabled" ||
-        finalLedgerRes.ledger.activation.generation !== consumedState.activationGeneration ||
-        finalLedgerRes.ledger.activation.policy_digest !== policyDigest ||
-        finalLedgerRes.ledger.active_slot?.invocation_id !== invocationId ||
-        finalLedgerRes.ledger.active_slot?.status !== "reserved-pre-dispatch"
-      ) {
+      const slot = finalLedgerRes.ledger.active_slot;
+      const inv = finalLedgerRes.ledger.invocations?.[invocationId];
+      const consumed = finalLedgerRes.ledger.consumed_reviews?.[String(consumedState.verification.review.id)];
+      const expectedInputs = consumedState.verification.postInputs;
+      const slotAndInvocationMatch =
+        finalLedgerRes.ledger.activation.status === "enabled" &&
+        finalLedgerRes.ledger.activation.generation === consumedState.activationGeneration &&
+        finalLedgerRes.ledger.activation.policy_digest === policyDigest &&
+        slot !== null &&
+        slot.invocation_id === invocationId &&
+        slot.status === "reserved-pre-dispatch" &&
+        slot.tuple_key === expectedTupleKey &&
+        slot.review_id === consumedState.verification.review.id &&
+        slot.pr === consumedState.tuple.pr &&
+        slot.head === consumedState.tuple.head &&
+        slot.base === consumedState.tuple.base &&
+        slot.head_ref === consumedState.verification.headRef &&
+        slot.mode === policy.mode &&
+        inv !== undefined &&
+        inv.status === "reserved-pre-dispatch" &&
+        inv.tuple_key === expectedTupleKey &&
+        inv.review_id === consumedState.verification.review.id &&
+        inv.review_body_digest === consumedState.verification.review.bodyDigest &&
+        inv.activation_generation === consumedState.activationGeneration &&
+        inv.post_inputs?.ref === expectedInputs.ref &&
+        inv.post_inputs?.inputs?.head_sha === expectedInputs.inputs.head_sha &&
+        inv.post_inputs?.inputs?.base_sha === expectedInputs.inputs.base_sha &&
+        inv.post_inputs?.inputs?.save_evidence === expectedInputs.inputs.save_evidence &&
+        consumed !== undefined &&
+        consumed.invocation_id === invocationId &&
+        consumed.tuple_key === expectedTupleKey &&
+        consumed.body_digest === consumedState.verification.review.bodyDigest &&
+        consumed.dispatch_status === "reserved-pre-dispatch";
+
+      if (!slotAndInvocationMatch) {
         prePostError = {
           code: "pre-post-activation-or-slot-changed",
-          reason: "Controller activation status/generation/policy or active slot changed before POST",
+          reason: "Controller activation status/generation/policy or active slot/invocation identity changed before POST",
         };
       } else {
         const finalNowMs = parseStrictIsoUtc(now(), "now");
@@ -1227,7 +1394,7 @@ export async function runDispatchController({
   } catch (error) {
     prePostError = {
       code: "pre-post-recheck-failed",
-      reason: `Pre-POST re-verification error: ${error.message}`,
+      reason: `Pre-POST re-verification error: ${classifySafeErrorReason(error, "recheck-transport-error")}`,
     };
   }
 
@@ -1257,10 +1424,10 @@ export async function runDispatchController({
           message: `ci-dispatch: abort before POST (${prePostError.code})`,
         });
         if (cas.ok) consumedState.commitSha = cas.commitSha;
-        else persistError = cas.error ?? "pre-post-abort-cas-failed";
+        else persistError = cas.conflict ? "pre-post-abort-cas-conflict" : "pre-post-abort-cas-failed";
       }
     } catch (error) {
-      persistError = error.message;
+      persistError = classifySafeErrorReason(error, "pre-post-abort-persist-error");
     }
 
     return buildResult({
@@ -1336,7 +1503,7 @@ export async function runDispatchController({
         }
       }
     } catch (error) {
-      identityError = `run-get-error: ${error.message}`;
+      identityError = `run-get-error:${classifySafeErrorReason(error, "run-get-transport-error")}`;
     }
 
     const updatedLedger = recordDispatchConfirmed(consumedState.ledger, policy, {
@@ -1359,9 +1526,9 @@ export async function runDispatchController({
         message: `ci-dispatch: record run ${runId} (${identityVerified ? "verified" : "unverified"})`,
       });
       if (persistCas.ok) finalCommitSha = persistCas.commitSha;
-      else persistError = persistCas.error ?? "persist-cas-failed";
+      else persistError = persistCas.conflict ? "persist-cas-conflict" : "persist-cas-failed";
     } catch (error) {
-      persistError = error.message;
+      persistError = classifySafeErrorReason(error, "persist-cas-error");
     }
 
     if (hooks.afterPersist) {
@@ -1398,7 +1565,7 @@ export async function runDispatchController({
   // NEVER auto-retry POST and NEVER auto-attribute even a single candidate run!
   const reconcileDeadlineMs = postFinishedAtMs + policy.max_reconcile_seconds * 1000;
   let candidateRunIds = [];
-  let reconcileNote = sanitizeBoundedReason(dispatchError?.message ?? "dispatch-failed");
+  let reconcileNote = classifySafeErrorReason(dispatchError, "dispatch-failed");
 
   try {
     let attempts = 0;
@@ -1406,7 +1573,7 @@ export async function runDispatchController({
     while (attempts < maxPolls) {
       const beforePollMs = parseStrictIsoUtc(now(), "now");
       if (beforePollMs >= reconcileDeadlineMs) {
-        reconcileNote = `${reconcileNote}; reconcile deadline reached`;
+        reconcileNote = `${reconcileNote};reconcile-deadline-reached`;
         break;
       }
       attempts += 1;
@@ -1428,7 +1595,7 @@ export async function runDispatchController({
       await sleep(Math.min(reconcilePollIntervalMs, remainingMs));
     }
   } catch (error) {
-    reconcileNote = sanitizeBoundedReason(`${reconcileNote}; reconcile GET error: ${error.message}`);
+    reconcileNote = `${reconcileNote};reconcile-get:${classifySafeErrorReason(error, "reconcile-get-error")}`;
   }
 
   const uncertainLedger = recordDispatchUncertain(consumedState.ledger, policy, {
@@ -1449,9 +1616,9 @@ export async function runDispatchController({
       message: `ci-dispatch: record uncertain dispatch (${tupleKey(consumedState.tuple)})`,
     });
     if (persistCas.ok) finalCommitSha = persistCas.commitSha;
-    else persistError = persistCas.error ?? "uncertain-persist-cas-failed";
+    else persistError = persistCas.conflict ? "uncertain-persist-cas-conflict" : "uncertain-persist-cas-failed";
   } catch (error) {
-    persistError = error.message;
+    persistError = classifySafeErrorReason(error, "uncertain-persist-error");
   }
 
   return buildResult({
